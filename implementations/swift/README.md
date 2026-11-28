@@ -1,3 +1,14 @@
 # Swift implementation
 
-This directory is the bootstrap workspace for the second Maxxing implementation. Use the macOS Command Line Tools Swift compiler. The C# engine verifies the initial Swift candidate before handing execution to Swift.
+The native Swift executable was bootstrapped by the C# Maxxing queue. The landing ran the Swift compiler and native Git fixture inside the workspace sandbox, passed independent review, and reran health checks before updating the isolated target ref.
+
+Build and run from the repository root using the macOS Command Line Tools:
+
+```sh
+mkdir -p implementations/swift/bin
+/Library/Developer/CommandLineTools/usr/bin/swiftc \
+  -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk \
+  implementations/swift/src/Maxxing/*.swift \
+  -o implementations/swift/bin/maxxing-swift
+implementations/swift/bin/maxxing-swift selfcheck
+```

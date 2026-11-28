@@ -6,6 +6,7 @@ namespace Maxxing;
 internal sealed class CliInference : IInference
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromMinutes(2);
+    private static readonly JsonDocumentOptions EventJson = new() { AllowDuplicateProperties = false };
 
     public async Task<string> CompleteAsync(ModelRoute route, string prompt)
     {
@@ -87,9 +88,16 @@ internal sealed class CliInference : IInference
                     continue;
                 }
 
-                using var document = JsonDocument.Parse(line);
+                using var document = JsonDocument.Parse(line, EventJson);
                 var entry = document.RootElement;
-                if (entry.GetProperty("type").GetString() != "assistant.message")
+                var type = entry.GetProperty("type").GetString()
+                    ?? throw new ProviderUnavailableException("Copilot reported a null event type.");
+                if (type.StartsWith("tool.", StringComparison.Ordinal))
+                {
+                    throw new ProviderUnavailableException("Copilot reported a tool execution event.");
+                }
+
+                if (type != "assistant.message")
                 {
                     continue;
                 }

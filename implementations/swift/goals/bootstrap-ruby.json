@@ -1,0 +1,39 @@
+{
+  "openAiCallsPerDay": 1,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "ruby-native-entry",
+      "ambitionId": "multilingual-self-host",
+      "title": "Bootstrap the native Ruby Maxxing executable",
+      "body": "Create a dependency-free Ruby entry point at main.rb compatible with system Ruby 2.6. Support selfcheck, --help and --version. The selfcheck creates a unique temporary Git repository, initializes with no template, commits one fixture file with fixture-local identity and hooks disabled, verifies its exact committed stdout via git show, prints PASS RubyGitFixture and selfcheck passed on success, and fails nonzero on errors. Use standard libraries and argv-based subprocess calls without a shell, time-bounded execution, and cleanup. Clear GIT_* environment overrides, disable system/global Git config, and use no remotes or credentials. --version prints maxxing-ruby 0.1.0. Unexpected arguments fail with exit 2. Ruby itself executes the fixture. Return one JSON edit with old:null. The Swift gate runs Ruby syntax validation and Ruby selfcheck.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/main.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        }
+      ]
+    }
+  ],
+  "language": "ruby"
+}

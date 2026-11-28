@@ -36,6 +36,21 @@ internal static class SelfCheckInference
         var eventLog = """{"type":"assistant.message","data":{"model":"builder-two","content":"{\"old\":\"first\\nsecond\"}","toolRequests":[]}}""";
         Require(CliInference.ReadCopilotReply(eventLog, Copilot.Model) == """{"old":"first\nsecond"}""",
             "Copilot's JSONL adapter altered a literal newline escape.");
+
+        var toolEvent = """{"type":"tool.execution_start","data":{}}""" + "\n";
+        var duplicate = """{"type":"tool.execution_start","type":"session.start","data":{}}""" + "\n";
+        foreach (var invalid in new[] { toolEvent + eventLog, duplicate + eventLog })
+        {
+            try
+            {
+                CliInference.ReadCopilotReply(invalid, Copilot.Model);
+                throw new InvalidOperationException("Copilot's JSONL adapter accepted an invalid event.");
+            }
+            catch (ProviderUnavailableException)
+            {
+                // A valid final message does not make an earlier invalid event acceptable.
+            }
+        }
         Console.WriteLine("PASS InferenceRouting");
     }
 

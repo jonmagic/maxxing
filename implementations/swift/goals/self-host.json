@@ -1,0 +1,104 @@
+{
+  "openAiCallsPerDay": 1,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "swift-cli-help-alias",
+      "ambitionId": "multilingual-self-host",
+      "title": "Add the help alias through the native Swift queue",
+      "body": "Accept the single argument help as an alias for --help, with identical stdout and exit code zero. Preserve --help, --version, selfcheck and run-queue behavior. Use one exact JSON edit in main.swift to update the existing dispatch in place.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/main.swift"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-swift 0.1.0"
+        },
+        {
+          "args": [
+            "help"
+          ],
+          "expectedOutput": "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
+        },
+        {
+          "args": [
+            "--help"
+          ],
+          "expectedOutput": "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
+        }
+      ]
+    },
+    {
+      "id": "swift-disjoint-edits",
+      "ambitionId": "multilingual-self-host",
+      "title": "Support disjoint exact edits in a Swift candidate file",
+      "body": "Allow multiple edits to the same existing authorized source file when each old fragment matches exactly once in the original snapshot and the original byte ranges are disjoint. Compute all matches against the original bytes and apply in descending byte order. Reject overlapping, ambiguous and duplicate ranges before writing any file. Preserve one old:null creation per absent file and reject mixing creations with replacements on a path. Preserve path, strict JSON, snapshot and staged scope checks. Update the builder prompt to advertise this policy. Add a deterministic selfcheck fixture for successful disjoint replacements and blocked overlap, called from the existing native queue selfcheck. Limit changes to NativeQueue.swift.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/NativeQueue.swift"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-swift 0.1.0"
+        }
+      ]
+    },
+    {
+      "id": "swift-retry-candidate",
+      "ambitionId": "multilingual-self-host",
+      "title": "Give the Swift engine one evidence-guided candidate retry",
+      "body": "After a deterministic gate failure or a valid negative reviewer verdict, retry that goal once in a new detached worktree. Feed bounded verbatim gate evidence or the reviewer reason to the next builder as untrusted data. Keep the original contract and behavior hash unchanged. Review the new exact diff independently again. Preserve both attempts in evidence. Check the shared OpenAI allowance for each provider call. Stop after the second failure and preserve the target ref. Never retry a changed base, a health or CAS failure, or an invalid reviewer verdict. Add a deterministic selfcheck fixture for retry eligibility and the one-retry ceiling. Use disjoint exact edits as needed and preserve every existing safety gate.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/NativeQueue.swift"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-swift 0.1.0"
+        }
+      ]
+    },
+    {
+      "id": "swift-ruby-bootstrap-adapter",
+      "ambitionId": "multilingual-self-host",
+      "title": "Let the Swift engine build and verify Ruby bootstrap goals",
+      "body": "Add an optional JSON language setting defaulting to swift. Support exactly swift and ruby via a fixed language profile, with source roots implementations/swift/src/Maxxing/ and implementations/ruby/src/Maxxing/ respectively. The selected profile determines the only editable source extension and directory, while context and edits must use exact path, symlink, protected selfcheck and case rules. A Ruby gate verifies all Ruby files with /usr/bin/ruby --disable=gems -c in deterministic byte order and runs main.rb selfcheck and contract checks via /usr/bin/ruby --disable=gems in the same network-denied sandbox with clean environment. The Swift gate and default behavior remain unchanged. Do not accept arbitrary executables, shell commands, roots or extensions. Add a deterministic native fixture covering the profile rules and Ruby command construction. NativeQueue.swift may use multiple disjoint replacements after the preceding goal. No Ruby files are written by this goal. A Ruby bootstrap may create its fixed source directory inside the disposable worktree when missing, only by creating missing known path components without following symlinks or case aliases. Preserve tracked-only reads and exact file creation semantics. Do not create the directory in the human checkout or bare repo.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/NativeQueue.swift"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-swift 0.1.0"
+        }
+      ]
+    }
+  ]
+}

@@ -30,6 +30,8 @@ internal static class SelfCheck
             await VerifyAsync(fixtures.FullName, Scenario.FailedHealth, "health-failed");
             await VerifyAsync(fixtures.FullName, Scenario.StaleTip, "advance-failed");
             await SelfCheckInference.RunAsync(fixtures.FullName);
+            VerifySourceScopes();
+            await VerifyScopedGuidesAsync(fixtures.FullName);
             fixtures.Delete(recursive: true);
             Console.WriteLine("selfcheck passed");
             return 0;
@@ -95,7 +97,7 @@ internal static class SelfCheck
                 "The reviewer received an unverified candidate.");
             return Task.FromResult(scenario switch
             {
-                Scenario.RejectReview => """{"approved":false}""",
+                Scenario.RejectReview => """{"approved":false,"reason":"Fixture rejection"}""",
                 Scenario.MalformedReview => """{"approved":true,"approved":false}""",
                 _ => """{"approved":true}""",
             });
@@ -151,6 +153,59 @@ internal static class SelfCheck
         }
 
         Console.WriteLine($"PASS {scenario}");
+    }
+
+    private static void VerifySourceScopes()
+    {
+        var item = new WorkItem("source-scope", "selfcheck", "Check source scopes", "Fixture contract",
+            ["implementations/csharp/src/Maxxing/Program.cs", "implementations/swift/src/Maxxing/main.swift"],
+            ["implementations/swift/src/Maxxing/SelfCheck.swift"], []);
+        SourceEdits.ValidatePaths(item);
+
+        foreach (var path in new[]
+        {
+            "implementations/swift/src/Maxxing/../main.swift",
+            "implementations/swift/src/Maxxing/main.cs",
+            "implementations/swift/src/Maxxing/SelfCheck.swift",
+            "implementations/swift/src/Maxxing/main.swift\n",
+        })
+        {
+            try
+            {
+                SourceEdits.ValidatePaths(item with { EditableFiles = [path], ContextFiles = [] });
+            }
+            catch (InvalidOperationException)
+            {
+                continue;
+            }
+            throw new InvalidOperationException($"Source scope accepted a disallowed path {path}.");
+        }
+        Console.WriteLine("PASS SourceScopes");
+    }
+
+    private static async Task VerifyScopedGuidesAsync(string fixtures)
+    {
+        const string project = "implementations/csharp/src/Maxxing";
+        var root = Directory.CreateDirectory(Path.Combine(fixtures, "guides")).FullName;
+        Directory.CreateDirectory(Path.Combine(root, project));
+        Directory.CreateDirectory(Path.Combine(root, "implementations/swift"));
+        var expected = new[] { "AGENTS.md", "implementations/csharp/AGENTS.md", $"{project}/AGENTS.md" };
+        foreach (var guide in expected.Append("implementations/swift/AGENTS.md"))
+        {
+            await File.WriteAllTextAsync(Path.Combine(root, guide), guide);
+        }
+        var git = new Git(root);
+        await git.RunAsync("init", "--template=");
+        await git.RunAsync("add", "--all");
+        await File.WriteAllTextAsync(Path.Combine(root, "implementations/csharp/src/AGENTS.md"), "untracked");
+
+        var item = new WorkItem("guidance", "selfcheck", "Check guidance scope", "Fixture contract",
+            [$"{project}/Program.cs"], [], []);
+        var prompt = await SourceEdits.BuildPromptAsync(root, item, new Goal(item.Id, item.AmbitionId, item.Title, item.Body));
+        using var document = System.Text.Json.JsonDocument.Parse(prompt[(prompt.LastIndexOf('\n') + 1)..]);
+        var actual = document.RootElement.GetProperty("guides").EnumerateObject().Select(guide => guide.Name);
+        Require(actual.SequenceEqual(expected), "Builder guidance omitted a tracked ancestor or included an unrelated guide.");
+        Console.WriteLine("PASS ScopedAgentGuides");
     }
 
     private static void Require(bool condition, string message)
