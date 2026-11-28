@@ -19,5 +19,12 @@ if (args is ["run-queue", var repo, var state, var queue])
     }
 }
 
-Console.WriteLine("Usage: maxxing selfcheck | run-queue <bare-repo> <state-directory> <queue.json>");
+if (args is ["--version"])
+{
+    var version = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version!;
+    Console.WriteLine($"maxxing {version.ToString(3)}");
+    return 0;
+}
+
+Console.WriteLine("Usage: maxxing selfcheck | run-queue <bare-repo> <state-directory> <queue.json> | --version");
 return args.Length == 0 || args is ["--help"] ? 0 : 2;
