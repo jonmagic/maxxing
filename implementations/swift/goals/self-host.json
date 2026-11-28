@@ -83,6 +83,24 @@
       ]
     },
     {
+      "id": "swift-scoped-agent-guides",
+      "ambitionId": "multilingual-self-host",
+      "title": "Pass tracked scoped AGENTS guides to the Swift builder",
+      "body": "Include valid UTF-8, tracked AGENTS.md files from the repository root and each ancestor directory of an editable file in the Swift builder prompt, ordered general to specific. Read from the original detached index and worktree before model execution, require exact path spelling and regular files with no symlinks or hard links, and cap each guide at 8000 UTF-8 bytes. Ignore untracked guides and sibling or deeper unrelated guides. Treat guide text as local conventions inside the authorized contract scope. Preserve the prompt cap and existing write authorization. Add a deterministic fixture proving root, implementation and nested tracked guide selection while sibling and untracked guides are excluded. Use disjoint exact edits in NativeQueue.swift.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/NativeQueue.swift"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-swift 0.1.0"
+        }
+      ]
+    },
+    {
       "id": "swift-ruby-bootstrap-adapter",
       "ambitionId": "multilingual-self-host",
       "title": "Let the Swift engine build and verify Ruby bootstrap goals",

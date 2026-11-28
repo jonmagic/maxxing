@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ]; then
     exit 2
 fi
 runner=$1
+implementation=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 fixture=$(mktemp -d)
 trap 'status=$?; if [ "$status" -eq 0 ]; then rm -rf "$fixture"; else echo "Swift queue fixture retained at $fixture" >&2; fi' EXIT
 mkdir -p "$fixture/seed/implementations/swift/src/Maxxing" "$fixture/bin"
@@ -20,41 +21,10 @@ git -C "$fixture/target.git" remote remove origin
 git -C "$fixture/target.git" config user.name Fixture
 git -C "$fixture/target.git" config user.email fixture@example.invalid
 
-cat > "$fixture/bin/copilot" <<'AGENT'
-#!/bin/sh
-set -eu
-cat >/dev/null
-while [ "$#" -gt 0 ] && [ "$1" != "--model" ]; do shift; done
-printf '%s\n' "$2" >> "$(dirname "$0")/calls"
-case "$2" in
-    fixture-builder)
-        printf '%s\n' '{"type":"assistant.message","data":{"model":"fixture-builder","toolRequests":[],"content":"{\"edits\":[{\"path\":\"implementations/swift/src/Maxxing/main.swift\",\"old\":\"maxxing-swift 0.1.0\",\"new\":\"maxxing-swift 0.1.1\"}]}"}}'
-        ;;
-    fixture-review)
-        printf '%s\n' '{"type":"assistant.message","data":{"model":"fixture-review","toolRequests":[],"content":"{\"approved\":true}"}}'
-        ;;
-    *) exit 1 ;;
-esac
-AGENT
+cp "$implementation/fixtures/copilot-fixture.sh" "$fixture/bin/copilot"
 chmod +x "$fixture/bin/copilot"
 
-cat > "$fixture/goal.json" <<'GOAL'
-{
-  "openAiCallsPerDay": 0,
-  "openAiBuilder": { "provider": "openai", "model": "fixture-openai", "effort": "low" },
-  "copilotBuilder": { "provider": "copilot", "model": "fixture-builder", "effort": "low" },
-  "copilotReviewer": { "provider": "copilot", "model": "fixture-review", "effort": "low" },
-  "goals": [{
-    "id": "swift-native-queue-fixture",
-    "ambitionId": "multilingual-self-host",
-    "title": "Update the fixture CLI version",
-    "body": "Report version maxxing-swift 0.1.1.",
-    "editableFiles": ["implementations/swift/src/Maxxing/main.swift"],
-    "contextFiles": [],
-    "checks": [{ "args": ["--version"], "expectedOutput": "maxxing-swift 0.1.1" }]
-  }]
-}
-GOAL
+cp "$implementation/fixtures/queue.json" "$fixture/goal.json"
 
 export PATH="$fixture/bin:$PATH"
 before=$(git -C "$fixture/target.git" rev-parse refs/heads/main)
