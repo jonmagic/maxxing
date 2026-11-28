@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Text.Json;
 
 namespace Maxxing;
 
@@ -55,9 +56,10 @@ internal sealed class CliInference : IInference
         return result with { Output = File.Exists(answer) ? await File.ReadAllTextAsync(answer) : "" };
     }
 
-    private static Task<CommandResult> CopilotAsync(string scratch, ModelRoute route, string prompt) =>
-        Command.RunAsync(scratch, "copilot",
-            ["--silent", "--stream", "off", "--no-color", "--no-auto-update", "--no-custom-instructions",
+    private static async Task<CommandResult> CopilotAsync(string scratch, ModelRoute route, string prompt)
+    {
+        var result = await Command.RunAsync(scratch, "copilot",
+            ["--silent", "--output-format", "json", "--stream", "off", "--no-color", "--no-auto-update", "--no-custom-instructions",
                 "--no-bash-env", "--no-ask-user", "--disable-builtin-mcps", "--sync-session=off",
                 "--available-tools=maxxing_no_tools", "--deny-tool=shell", "--deny-tool=read", "--deny-tool=write", "--deny-tool=url", "--deny-tool=memory", "--disallow-temp-dir",
                 "--model", route.Model, "--reasoning-effort", route.Effort, "--max-ai-credits", "30"],
@@ -69,6 +71,46 @@ internal sealed class CliInference : IInference
                 start.Environment["COPILOT_PLUGIN_DIR_ONLY"] = "true";
                 start.Environment["COPILOT_DISABLE_LOGIN_SHELL_ENV"] = "true";
             });
+        return result.ExitCode == 0 ? result with { Output = ReadCopilotReply(result.Output, route.Model) } : result;
+    }
+
+    internal static string ReadCopilotReply(string output, string model)
+    {
+        string? reply = null;
+        using var lines = new StringReader(output);
+        try
+        {
+            while (lines.ReadLine() is { } line)
+            {
+                if (string.IsNullOrWhiteSpace(line))
+                {
+                    continue;
+                }
+
+                using var document = JsonDocument.Parse(line);
+                var entry = document.RootElement;
+                if (entry.GetProperty("type").GetString() != "assistant.message")
+                {
+                    continue;
+                }
+
+                var message = entry.GetProperty("data");
+                if (reply is not null || message.GetProperty("model").GetString() != model ||
+                    message.GetProperty("toolRequests").GetArrayLength() != 0)
+                {
+                    throw new ProviderUnavailableException("Copilot did not return a single response from the configured model without tools.");
+                }
+
+                reply = message.GetProperty("content").GetString();
+            }
+        }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException)
+        {
+            throw new ProviderUnavailableException("Copilot returned malformed JSONL.");
+        }
+
+        return reply ?? "";
+    }
 
     private static void KeepEnvironment(IDictionary<string, string?> environment, params string[] credentials)
     {

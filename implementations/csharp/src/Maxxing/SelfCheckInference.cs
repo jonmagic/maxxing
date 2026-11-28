@@ -33,6 +33,9 @@ internal static class SelfCheckInference
             "Copilot overflow lacked an independent model.");
         Require(File.ReadLines(ledger).Count() == 2, "Review spent the OpenAI allowance.");
 
+        var eventLog = """{"type":"assistant.message","data":{"model":"builder-two","content":"{\"old\":\"first\\nsecond\"}","toolRequests":[]}}""";
+        Require(CliInference.ReadCopilotReply(eventLog, Copilot.Model) == """{"old":"first\nsecond"}""",
+            "Copilot's JSONL adapter altered a literal newline escape.");
         Console.WriteLine("PASS InferenceRouting");
     }
 
