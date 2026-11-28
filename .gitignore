@@ -1,0 +1,8 @@
+.DS_Store
+.env
+.env.local
+.copilot/session-state/
+[Bb]in/
+[Oo]bj/
+.vs/
+/implementations/csharp/.maxxing/

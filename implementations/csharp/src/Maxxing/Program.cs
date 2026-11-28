@@ -1,0 +1,23 @@
+using Maxxing;
+
+if (args is ["selfcheck"])
+{
+    return await SelfCheck.RunAsync();
+}
+
+if (args is ["run-queue", var repo, var state, var queue])
+{
+    try
+    {
+        return await GoalQueue.RunAsync(repo, state, queue, new CliInference());
+    }
+    catch (Exception error) when (error is InvalidOperationException or IOException or TimeoutException
+        or System.Text.Json.JsonException or ProviderUnavailableException)
+    {
+        Console.Error.WriteLine($"queue stopped: {error.Message}");
+        return 1;
+    }
+}
+
+Console.WriteLine("Usage: maxxing selfcheck | run-queue <bare-repo> <state-directory> <queue.json>");
+return args.Length == 0 || args is ["--help"] ? 0 : 2;

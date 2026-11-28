@@ -1,0 +1,44 @@
+{
+  "openAiCallsPerDay": 1,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-6.2-astra", "effort": "low" },
+  "goals": [
+    {
+      "id": "cli-version",
+      "ambitionId": "self-host",
+      "title": "Report the Maxxing CLI version",
+      "body": "Handle the single argument --version with exit code zero and exactly one stdout line in the form maxxing MAJOR.MINOR.PATCH. Obtain the version from the running assembly. Update the usage line by adding ' | --version' at the end. Preserve existing dispatch and exit codes.",
+      "editableFiles": ["implementations/csharp/src/Maxxing/Program.cs"],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": ["run", "--no-build", "--project", "implementations/csharp/src/Maxxing", "--", "--version"],
+          "expectedOutput": "maxxing 1.0.0"
+        }
+      ]
+    },
+    {
+      "id": "cli-help-alias",
+      "ambitionId": "self-host",
+      "title": "Support help as a Maxxing CLI command",
+      "body": "Accept the single argument help as an alias for --help, with identical stdout and exit code zero. Keep --help, --version, unknown-command behavior, and the current usage text.",
+      "editableFiles": ["implementations/csharp/src/Maxxing/Program.cs"],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": ["run", "--no-build", "--project", "implementations/csharp/src/Maxxing", "--", "help"],
+          "expectedOutput": "Usage: maxxing selfcheck | run-queue <bare-repo> <state-directory> <queue.json> | --version"
+        },
+        {
+          "args": ["run", "--no-build", "--project", "implementations/csharp/src/Maxxing", "--", "--help"],
+          "expectedOutput": "Usage: maxxing selfcheck | run-queue <bare-repo> <state-directory> <queue.json> | --version"
+        },
+        {
+          "args": ["run", "--no-build", "--project", "implementations/csharp/src/Maxxing", "--", "--version"],
+          "expectedOutput": "maxxing 1.0.0"
+        }
+      ]
+    }
+  ]
+}

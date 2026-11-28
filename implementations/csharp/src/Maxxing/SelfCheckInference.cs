@@ -1,0 +1,67 @@
+namespace Maxxing;
+
+internal static class SelfCheckInference
+{
+    private static readonly ModelRoute OpenAi = new("openai", "builder-one", "low");
+    private static readonly ModelRoute Copilot = new("copilot", "builder-two", "low");
+    private static readonly ModelRoute Reviewer = new("copilot", "reviewer", "low");
+
+    public static async Task RunAsync(string fixtures)
+    {
+        var root = Directory.CreateDirectory(Path.Combine(fixtures, "inference")).FullName;
+        var ledger = Path.Combine(root, "reservations");
+        var log = Path.Combine(root, "routing.jsonl");
+        var clock = new FixtureClock();
+        var provider = new FixtureInference();
+        InferenceRouter Router(int calls) => new(provider, OpenAi, Copilot, Reviewer,
+            new OpenAiAllowance(ledger, calls, clock), log);
+
+        var initial = Router(1);
+        Require((await initial.BuildAsync("contract one")).Route == OpenAi, "OpenAI was not preferred.");
+        Require((await initial.ReviewAsync("independent evidence", OpenAi)).Route == Reviewer, "Wrong reviewer.");
+        Require((await Router(1).BuildAsync("contract two")).Route == Copilot, "Allowance did not persist.");
+        Require(provider.Calls.SequenceEqual([OpenAi, Reviewer, Copilot]), "Unexpected inference route.");
+
+        clock.UtcNow = clock.UtcNow.AddHours(24);
+        provider.FailOpenAi = true;
+        var next = Router(3);
+        Require((await next.BuildAsync("contract three")).Route == Copilot, "Provider failure did not overflow.");
+        Require((await next.BuildAsync("contract four")).Route == Copilot, "Provider cooldown was ignored.");
+        Require(provider.Calls.TakeLast(3).SequenceEqual([OpenAi, Copilot, Copilot]), "Unexpected fallback order.");
+        Require(File.ReadLines(ledger).Count() == 2, "Failed OpenAI call did not consume a reservation.");
+        Require((await next.ReviewAsync("independent evidence two", Copilot)).Route == Reviewer,
+            "Copilot overflow lacked an independent model.");
+        Require(File.ReadLines(ledger).Count() == 2, "Review spent the OpenAI allowance.");
+
+        Console.WriteLine("PASS InferenceRouting");
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new InvalidOperationException(message);
+        }
+    }
+
+    private sealed class FixtureClock : TimeProvider
+    {
+        public DateTimeOffset UtcNow { get; set; } = new(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        public override DateTimeOffset GetUtcNow() => UtcNow;
+    }
+
+    private sealed class FixtureInference : IInference
+    {
+        public bool FailOpenAi { get; set; }
+        public List<ModelRoute> Calls { get; } = [];
+
+        public Task<string> CompleteAsync(ModelRoute route, string prompt)
+        {
+            Calls.Add(route);
+            return route == OpenAi && FailOpenAi
+                ? Task.FromException<string>(new ProviderUnavailableException("fixture outage"))
+                : Task.FromResult("fixture answer");
+        }
+    }
+}

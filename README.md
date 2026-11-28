@@ -1,0 +1,9 @@
+# maxxing
+
+Maxxing is an experiment in building a continuous software engine in multiple languages. The engine takes a bounded goal contract through isolated implementation, independent verification, and safe Git landing.
+
+| Implementation | Status |
+| --- | --- |
+| [C#](implementations/csharp/README.md) | Local landing proof with `selfcheck` |
+
+New implementations live in `implementations/<language>/` and own their toolchains. The [continuous software engine specification](https://thisistheway.to/engine/llms-full.txt) describes the shared behavior and adversarial proof obligations. Cross-language fixtures can live at the root once a second implementation needs them.
