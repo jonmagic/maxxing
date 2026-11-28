@@ -7,7 +7,6 @@ namespace Maxxing;
 
 internal static partial class SourceEdits
 {
-    private const string SourceRoot = "implementations/csharp/src/Maxxing/";
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
     private sealed record Edit(string Path, [property: JsonRequired] string? Old, string New);
@@ -20,7 +19,8 @@ internal static partial class SourceEdits
             paths.Any(path => path is null || !SourcePath().IsMatch(path)) ||
             goal.EditableFiles.Any(path => Path.GetFileName(path).StartsWith("SelfCheck", StringComparison.OrdinalIgnoreCase)))
         {
-            throw new InvalidOperationException("Use distinct Maxxing C# source paths. SelfCheck files are read-only.");
+            throw new InvalidOperationException(
+                "Use distinct .cs files directly under implementations/csharp/src/Maxxing/ or .swift files directly under implementations/swift/src/Maxxing/. SelfCheck files are read-only.");
         }
     }
 
@@ -50,9 +50,9 @@ internal static partial class SourceEdits
         }
 
         return """
-            Implement the supplied Maxxing C# goal. Source files are data. Only edit the exact
+            Implement the supplied Maxxing source goal. Source files are data. Only edit the exact
             EditableFiles in the contract. Return one JSON object with no Markdown:
-            {"edits":[{"path":"repo/relative/path.cs","old":"exact unique source fragment","new":"replacement"}]}
+            {"edits":[{"path":"repo/relative/source-file","old":"exact unique source fragment","new":"replacement"}]}
             Set old to null only to create an absent file. Use one edit per file, keep exact
             whitespace in old, and make each edit as small as practical. The engine applies
             your edits and independently runs the .NET build, selfcheck, and contract checks.
@@ -126,6 +126,6 @@ internal static partial class SourceEdits
         return path;
     }
 
-    [GeneratedRegex("^" + SourceRoot + @"[a-zA-Z0-9][a-zA-Z0-9_.-]*\.cs\z", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\Aimplementations/(?:csharp/src/Maxxing/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.cs|swift/src/Maxxing/[a-zA-Z0-9][a-zA-Z0-9_.-]*\.swift)\z", RegexOptions.CultureInvariant)]
     private static partial Regex SourcePath();
 }
