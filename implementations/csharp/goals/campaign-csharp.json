@@ -1,0 +1,31 @@
+{
+  "openAiCallsPerDay": 1,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "campaign-swift-source-scope",
+      "ambitionId": "multilingual-self-host",
+      "title": "Allow bounded Swift edits for the first handoff",
+      "body": "Extend SourceEdits to permit single-file Swift source paths under implementations/swift/src/Maxxing/ as editable or read-only context. It must still require exact path spelling, reject symlinks, traversal and paths outside the two source roots, and protect SelfCheck source files in both languages. Preserve old C# contracts and JSON edit semantics. Change the builder prompt to describe a Maxxing source goal instead of a C# goal. Replace the C#-only invalid-path message with accurate guidance. Do not change gate commands or queue routing. Return a single exact edit covering the section from the current SourceRoot declaration through the existing GeneratedRegex SourcePath declaration, updating the existing declaration in place. The prior attempt failed because it added a second SourcePath declaration and kept the original one. Ensure the result has exactly one SourcePath declaration and no references to a removed constant.",
+      "editableFiles": [
+        "implementations/csharp/src/Maxxing/SourceEdits.cs"
+      ],
+      "contextFiles": [],
+      "checks": []
+    }
+  ]
+}

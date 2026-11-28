@@ -1,0 +1,75 @@
+{
+  "openAiCallsPerDay": 1,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "swift-command-adapter",
+      "ambitionId": "multilingual-self-host",
+      "title": "Add the Swift native subprocess adapter",
+      "body": "Create NativeCommand.swift. Define NativeCommandResult with exitCode:Int32, output:String and error:String, and NativeCommand.run(directory: URL, executable: String, arguments: [String], environment: [String:String], input: String? = nil, timeout: TimeInterval = 90) throws -> NativeCommandResult. Use Foundation Process, no shell, explicit environment, temp file-backed stdout/stderr/stdin to avoid deadlock, and a finite monotonic deadline. Close file handles and remove your capture directory on all paths. TERM then KILL a timed-out process if it has not exited and throw on timeout. Add NativeCommand.git(directory: URL, arguments: [String]) throws -> String that uses /usr/bin/env git, absence of inherited GIT_* variables, no system or global Git config and -c core.hooksPath=/dev/null -c commit.gpgSign=false, and throws on nonzero. Use standard libraries only. No other changes.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/NativeCommand.swift"
+      ],
+      "contextFiles": [],
+      "checks": []
+    },
+    {
+      "id": "swift-inference-adapter",
+      "ambitionId": "multilingual-self-host",
+      "title": "Route Swift builds and reviews through the existing provider CLIs",
+      "body": "Create NativeInference.swift. Define NativeRoute: Codable and Equatable with provider, model and effort strings. Define NativeInference.complete(_ route: NativeRoute, prompt: String) throws -> String using NativeCommand in a fresh empty temporary directory. Match existing C# CliInference provider arguments and environment policy, including no tools, raw Codex answer and single model-matched tool-free Copilot assistant.message from JSONL. Pass prompts via stdin. Reject input over 48000 UTF-8 bytes, fail closed on malformed or empty replies, suppress provider stderr from thrown errors, and clean up the scratch directory. Support only openai and copilot. Stay in standard libraries. Routing allowance is a separate goal.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/NativeInference.swift"
+      ],
+      "contextFiles": [
+        "implementations/swift/src/Maxxing/NativeCommand.swift",
+        "implementations/csharp/src/Maxxing/CliInference.cs"
+      ],
+      "checks": []
+    },
+    {
+      "id": "swift-native-queue",
+      "ambitionId": "multilingual-self-host",
+      "title": "Implement the native Swift verified landing queue",
+      "body": "Create NativeQueue.swift implementing native Swift queue execution, not invoking any other language runtime. Define NativeQueue.run(repository: URL, state: URL, manifest: URL) throws. Read the same camelCase JSON fields as the C# example for settings and work items, with checks interpreted as arguments to the sandboxed Swift binary. Verify a dedicated bare Git repo without remotes. Hold an exclusive nonblocking flock on state/queue.lock for the whole run. Require distinct builder and reviewer models, explicit providers, max 10 OpenAI calls/day. Reserve before OpenAI using state/openai-reservations compatible with .NET UTC roundtrip timestamp lines, using Copilot on allowance exhaustion or OpenAI failure. Always use a fresh Copilot reviewer. Restrict exact edits to flat Swift .swift source paths under implementations/swift/src/Maxxing, protect SelfCheck files, refuse aliases and symlinks, and accept one non-overlapping exact replacement or one creation per editable path from JSON edits. Use SHA256 via CryptoKit for a sorted-key behavioral contract hash (exclude scheduling). Skip prior landings based on goal ID, contract hash and ambition trailers. Each goal starts on main tip in a unique detached worktree. Stage its changes, use git checkout-index to snapshot into a fresh temporary directory, then sandbox-compile all sorted Swift source with Command Line Tools, run selfcheck and exact-output goal checks. Use the same deny-by-default macOS sandbox as the C# gate with read access to system paths and Swift devtools and write access only to gate scratch. Commit only after strict independent JSON approval over contract, exact diff and gate evidence. Re-run gate against the committed index snapshot, then CAS update main against the original tip. Persist candidate.diff, gate, review, health and outcomes in state/evidence and clean up worktrees on all normal failures. Stop on the first failed goal. Use NativeCommand and NativeInference already present. US dates with fractions from .NET must parse or fail closed. Return one JSON create edit. Keep the code reviewable and self-contained.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/NativeQueue.swift"
+      ],
+      "contextFiles": [
+        "implementations/swift/src/Maxxing/NativeCommand.swift",
+        "implementations/swift/src/Maxxing/NativeInference.swift",
+        "implementations/csharp/src/Maxxing/GoalQueue.cs",
+        "implementations/csharp/src/Maxxing/Landing.cs",
+        "implementations/csharp/src/Maxxing/Verification.cs"
+      ],
+      "checks": []
+    },
+    {
+      "id": "swift-queue-entry",
+      "ambitionId": "multilingual-self-host",
+      "title": "Expose the Swift run-queue entry point",
+      "body": "Update the Swift main entry point to dispatch exactly run-queue <bare-repo> <state-directory> <queue.json> to NativeQueue.run. Use file URLs. Exit nonzero on failure and print one diagnostic to stderr. Preserve all old commands and output except advertise the new usage in --help. Return one exact edit, changing the existing dispatch in place.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/main.swift"
+      ],
+      "contextFiles": [
+        "implementations/swift/src/Maxxing/NativeQueue.swift"
+      ],
+      "checks": []
+    }
+  ]
+}

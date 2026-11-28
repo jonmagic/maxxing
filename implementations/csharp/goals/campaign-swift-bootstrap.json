@@ -1,0 +1,32 @@
+{
+  "openAiCallsPerDay": 1,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "swift-native-entry",
+      "ambitionId": "multilingual-self-host",
+      "title": "Bootstrap and gate the native Swift Maxxing executable",
+      "body": "Extend Verification.RunAsync to compile and run Swift selfcheck after the existing dotnet commands if the snapshot contains .swift files directly in implementations/swift/src/Maxxing. Preserve existing C# checks first and return their failure without running Swift. Sort Swift files by ordinal path. Use the macOS Command Line Tools compiler /Library/Developer/CommandLineTools/usr/bin/swiftc with -sdk /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk, -module-cache-path in the gate scratch directory, and -o pointing to the scratch directory. Then run that binary with selfcheck. Run both commands through exactly the existing sandbox, environment, and 90-second timeout, where the compiler resides in an already-allowed directory. Reuse the existing command loop by putting the executable into its command tuple. Propagate exact stdout/stderr and fail closed on a compiler or selfcheck failure. This was verified manually with a one-file Swift program in the existing sandbox. Include one exact edit for Verification.cs that replaces the command tuple and execution block in place, so there is no duplicate block. Do not change the sandbox policy or add dependencies.\n\nCreate main.swift as the Swift Maxxing entry point using Foundation and standard Swift only. Support exactly selfcheck, --help, and --version. Selfcheck must use native Foundation Process to run /usr/bin/env git in a uniquely named, automatically cleaned temporary directory, initialize a local repo with no template, commit a fixture file with fixture-local identity and hooks disabled, and verify its committed contents via git show. It must exit nonzero on any failed Git command or mismatch. On success print PASS SwiftGitFixture and selfcheck passed. Use file-backed capture or a single combined stream drained before waitUntilExit so the subprocess cannot deadlock. Never invoke a shell or use global Git config. Version outputs maxxing-swift 0.1.0, help shows the commands, unexpected arguments return 2. This is a seed for a native Swift queue runner, not a wrapper around C#. The C# gate will compile the Swift file and execute its selfcheck. Include a second JSON edit with old null and the full new UTF-8 source string, with properly escaped newlines. The Swift source and verification adapter must land together so the reviewer receives actual Swift compile and selfcheck evidence.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/main.swift",
+        "implementations/csharp/src/Maxxing/Verification.cs"
+      ],
+      "contextFiles": [],
+      "checks": []
+    }
+  ]
+}
