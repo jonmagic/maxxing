@@ -27,4 +27,4 @@ if (args is ["--version"])
 }
 
 Console.WriteLine("Usage: maxxing selfcheck | run-queue <bare-repo> <state-directory> <queue.json> | --version");
-return args.Length == 0 || args is ["--help"] ? 0 : 2;
+return args.Length == 0 || args is ["--help" or "help"] ? 0 : 2;
