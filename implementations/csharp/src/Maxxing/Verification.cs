@@ -43,18 +43,33 @@ internal sealed class Verification
             var home = Directory.CreateDirectory(Path.Combine(root, "home")).FullName;
             var temp = Directory.CreateDirectory(Path.Combine(root, "tmp")).FullName;
             await new Git(candidate).RunAsync("checkout-index", "--all", $"--prefix={tree}/");
-            (string[] Args, string? ExpectedOutput)[] commands =
+            List<(string Executable, string[] Args, string? ExpectedOutput)> commands =
             [
-                (["build", Project, "--disable-build-servers", "--nologo"], null),
-                (["run", "--no-build", "--project", Project, "--", "selfcheck"], null),
-                .. checks.Select(check => (check.Args, (string?)check.ExpectedOutput))
+                (dotnet, ["build", Project, "--disable-build-servers", "--nologo"], null),
+                (dotnet, ["run", "--no-build", "--project", Project, "--", "selfcheck"], null),
+                .. checks.Select(check => (dotnet, check.Args, (string?)check.ExpectedOutput))
             ];
+            var swiftDirectory = Path.Combine(tree, "implementations/swift/src/Maxxing");
+            if (Directory.Exists(swiftDirectory))
+            {
+                var sources = Directory.EnumerateFiles(swiftDirectory, "*.swift")
+                    .OrderBy(path => path, StringComparer.Ordinal).ToArray();
+                if (sources.Length > 0)
+                {
+                    var binary = Path.Combine(root, "maxxing-swift");
+                    commands.Add(("/Library/Developer/CommandLineTools/usr/bin/swiftc",
+                        ["-sdk", "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+                            "-module-cache-path", Path.Combine(root, "swift-module-cache"),
+                            "-o", binary, .. sources], null));
+                    commands.Add((binary, ["selfcheck"], null));
+                }
+            }
             var results = new List<CommandResult>();
-            foreach (var (args, expectedOutput) in commands)
+            foreach (var (executable, args, expectedOutput) in commands)
             {
                 var result = await Command.RunAsync(tree, "/usr/bin/sandbox-exec",
                     ["-D", $"WORK={root}", "-D", $"SDK={Path.GetDirectoryName(dotnet)}",
-                        "-p", Sandbox, dotnet, .. args],
+                        "-p", Sandbox, executable, .. args],
                     TimeSpan.FromSeconds(90), configure: start =>
                     {
                         start.Environment.Clear();
