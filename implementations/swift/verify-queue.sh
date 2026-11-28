@@ -9,7 +9,10 @@ fi
 runner=$1
 implementation=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
 fixture=$(mktemp -d)
-trap 'status=$?; if [ "$status" -eq 0 ]; then rm -rf "$fixture"; else echo "Swift queue fixture retained at $fixture" >&2; fi' EXIT
+trap 'status=$?; if [ "$status" -eq 0 ]; then rm -rf "$fixture"; else
+    find "$fixture" -name gate.json -exec cat {} \; >&2
+    echo "Swift queue fixture retained at $fixture" >&2
+fi' EXIT
 mkdir -p "$fixture/seed/implementations/swift/src/Maxxing" "$fixture/bin"
 cp implementations/swift/src/Maxxing/*.swift "$fixture/seed/implementations/swift/src/Maxxing/"
 git -C "$fixture/seed" init -q --initial-branch=main --template=

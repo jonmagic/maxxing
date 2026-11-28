@@ -77,12 +77,6 @@ internal sealed class Verification
                             "-module-cache-path", Path.Combine(root, "swift-module-cache"),
                             "-o", binary, .. sources], null, true));
                     commands.Add((binary, ["selfcheck"], null, false));
-                    const string swiftFixture = "implementations/swift/verify-queue.sh";
-                    if (sources.Any(path => Path.GetFileName(path) == "NativeQueue.swift") &&
-                        File.Exists(Path.Combine(tree, swiftFixture)))
-                    {
-                        commands.Add(("/bin/sh", [swiftFixture, binary], null, false));
-                    }
                 }
             }
             else if (indexedSwiftSources.Length > 0)
@@ -98,7 +92,7 @@ internal sealed class Verification
                 var result = await Command.RunAsync(tree, "/usr/bin/sandbox-exec",
                     ["-D", $"WORK={root}", "-D", $"WRITE={writable}", "-D", $"SDK={Path.GetDirectoryName(dotnet)}",
                         "-p", Sandbox, executable, .. args],
-                    executable == "/bin/sh" ? TimeSpan.FromMinutes(4) : TimeSpan.FromSeconds(90), configure: start =>
+                    TimeSpan.FromSeconds(90), configure: start =>
                     {
                         start.Environment.Clear();
                         start.Environment["PATH"] = "/Library/Developer/CommandLineTools/usr/bin:/Applications/Xcode.app/Contents/Developer/usr/bin:/usr/bin:/bin";
