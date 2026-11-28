@@ -63,6 +63,7 @@ private func selfcheck() throws {
     try files.removeItem(at: directory)
     try result.get()
     print("PASS SwiftGitFixture")
+    try NativeInference.selfcheckFixture()
     print("selfcheck passed")
 }
 

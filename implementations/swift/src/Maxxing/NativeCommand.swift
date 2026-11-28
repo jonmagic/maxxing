@@ -36,7 +36,8 @@ enum NativeCommand {
         arguments: [String],
         environment: [String: String],
         input: String? = nil,
-        timeout: TimeInterval = 90
+        timeout: TimeInterval = 90,
+        strictUTF8Output: Bool = false
     ) throws -> NativeCommandResult {
         guard timeout.isFinite, timeout >= 0,
               let nanoseconds = Int(exactly: (timeout * 1_000_000_000).rounded(.up)) else {
@@ -85,9 +86,19 @@ enum NativeCommand {
             throw CommandError.timedOut(executable)
         }
 
+        let outputData = try Data(contentsOf: outputURL)
+        let output: String
+        if strictUTF8Output {
+            guard let decoded = String(validating: outputData, as: UTF8.self) else {
+                throw CocoaError(.fileReadInapplicableStringEncoding)
+            }
+            output = decoded
+        } else {
+            output = String(decoding: outputData, as: UTF8.self)
+        }
         return NativeCommandResult(
             exitCode: process.terminationStatus,
-            output: String(decoding: try Data(contentsOf: outputURL), as: UTF8.self),
+            output: output,
             error: String(decoding: try Data(contentsOf: errorURL), as: UTF8.self)
         )
     }
