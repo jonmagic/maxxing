@@ -1,0 +1,65 @@
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+)
+
+const (
+	version = "maxxing-go 0.1.0\n"
+	usage   = "Usage: maxxing-go --help | --version | selfcheck\n"
+)
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 1 {
+		switch args[0] {
+		case "--version":
+			return writeOutput(stdout, stderr, version)
+		case "--help":
+			return writeOutput(stdout, stderr, usage)
+		case "selfcheck":
+			return selfcheck(stdout, stderr)
+		}
+	}
+	fmt.Fprint(stderr, usage)
+	return 2
+}
+
+func writeOutput(stdout, stderr io.Writer, text string) int {
+	if _, err := io.WriteString(stdout, text); err != nil {
+		fmt.Fprintf(stderr, "write output: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func selfcheck(stdout, stderr io.Writer) int {
+	const expectedUsage = "Usage: maxxing-go --help | --version | selfcheck\n"
+	cases := []struct {
+		args   []string
+		status int
+		out    string
+		err    string
+	}{
+		{[]string{"--version"}, 0, "maxxing-go 0.1.0\n", ""},
+		{[]string{"--help"}, 0, expectedUsage, ""},
+		{nil, 2, "", expectedUsage},
+		{[]string{"help"}, 2, "", expectedUsage},
+		{[]string{"--version", "--help"}, 2, "", expectedUsage},
+	}
+	for _, tc := range cases {
+		var out, errOut bytes.Buffer
+		status := run(tc.args, &out, &errOut)
+		if status != tc.status || out.String() != tc.out || errOut.String() != tc.err {
+			fmt.Fprintf(stderr, "selfcheck failed for %q: status=%d stdout=%q stderr=%q\n", tc.args, status, out.String(), errOut.String())
+			return 1
+		}
+	}
+	return writeOutput(stdout, stderr, "selfcheck passed\n")
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
