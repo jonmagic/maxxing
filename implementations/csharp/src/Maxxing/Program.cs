@@ -26,5 +26,10 @@ if (args is ["--version"])
     return 0;
 }
 
-Console.WriteLine("Usage: maxxing selfcheck | run-queue <bare-repo> <state-directory> <queue.json> | --version");
+if (args is ["status", var target])
+{
+    return await TargetStatus.RunAsync(target);
+}
+
+Console.WriteLine("Usage: maxxing selfcheck | run-queue <bare-repo> <state-directory> <queue.json> | status <bare-repo> | --version");
 return args.Length == 0 || args is ["--help" or "help"] ? 0 : 2;
