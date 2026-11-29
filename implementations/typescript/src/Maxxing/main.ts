@@ -63,7 +63,7 @@ function selfcheck(): void {
   console.log('selfcheck passed');
 }
 
-function main(args: string[]): number {
+async function main(args: string[]): Promise<number> {
   if (args.length === 1) {
     switch (args[0]) {
       case '--help':
@@ -72,6 +72,16 @@ function main(args: string[]): number {
       case '--version':
         console.log('maxxing-typescript 0.1.0');
         return 0;
+      case '--fixture-native-command':
+        try {
+          const { validateCommandFixture } = await import('./native_command.ts');
+          await validateCommandFixture();
+          console.log('PASS TypeScriptNativeCommand');
+          return 0;
+        } catch (error) {
+          console.error(`native command fixture failed: ${error instanceof Error ? error.message : String(error)}`);
+          return 1;
+        }
       case 'selfcheck':
         try {
           selfcheck();
@@ -86,4 +96,4 @@ function main(args: string[]): number {
   return 2;
 }
 
-process.exitCode = main(process.argv.slice(2));
+process.exitCode = await main(process.argv.slice(2));
