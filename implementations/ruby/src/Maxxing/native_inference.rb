@@ -125,10 +125,19 @@ module NativeInference
       check_codex_model(event, model)
       if type == 'item.completed'
         item = event['item']
-        unless item.is_a?(Hash) && item['type'] == 'agent_message' && nonblank?(item['text'])
+        raise Error, 'invalid Codex item' unless item.is_a?(Hash)
+
+        text = item['text']
+        if item['type'] == 'reasoning'
+          unless text.is_a?(String) && text.bytesize <= OUTPUT_LIMIT
+            raise Error, 'invalid Codex reasoning text'
+          end
+          next
+        end
+        unless item['type'] == 'agent_message' && nonblank?(text)
           raise Error, 'invalid Codex answer item'
         end
-        answer = item.fetch('text').b
+        answer = text.b
       end
       index += 1
     end
@@ -142,6 +151,14 @@ module NativeInference
     answer
   rescue Errno::ENOENT, Errno::ELOOP
     raise Error, 'missing or unsafe Codex answer file'
+  end
+
+  def copilot_server_tools_allowed?(data)
+    return true unless data.key?('serverTools')
+
+    tools = data['serverTools']
+    tools == [] || (data['phase'] == 'final_answer' && tools.is_a?(Hash) &&
+                    tools.keys == ['provider'] && nonblank?(tools['provider']))
   end
 
   def parse_copilot(transcript, model)
@@ -163,7 +180,7 @@ module NativeInference
       when 'assistant.message'
         data = event['data']
         unless data.is_a?(Hash) && data['model'] == model && data['toolRequests'] == [] &&
-               (!data.key?('serverTools') || data['serverTools'] == [])
+               copilot_server_tools_allowed?(data)
           raise Error, 'unexpected Copilot model or tools'
         end
         phase = data['phase']
@@ -217,6 +234,15 @@ module NativeInference
     raise 'wrong Copilot answer bytes' unless parse_copilot(fixture_jsonl(transcript), model) == answer.b
     unphased = message.merge('data' => message.fetch('data').reject { |key, _| key == 'phase' })
     raise 'wrong unphased Copilot answer' unless parse_copilot(fixture_jsonl([unphased]), model) == answer.b
+    provider_final = <<~'JSONL'
+      {"type":"assistant.message","data":{"model":"fixture-model","toolRequests":[],"serverTools":{"provider":"openai"},"content":"  Rub\u00ed\n","phase":"final_answer"}}
+    JSONL
+    raise 'wrong Copilot provider answer bytes' unless parse_copilot(provider_final, model) == answer.b
+    provider_with_tool = <<~'JSONL'
+      {"type":"assistant.message","data":{"model":"fixture-model","toolRequests":[],"serverTools":{"provider":"openai","shell":{}},"content":"  Rub\u00ed\n","phase":"final_answer"}}
+    JSONL
+    fixture_reject { parse_copilot(provider_with_tool, model) }
+
     wrong = empty.merge('data' => empty.fetch('data').merge('model' => 'wrong'))
     tool = { 'type' => 'tool.execution_start', 'data' => {} }
     [[wrong, message], [tool, message], [message, message], [empty]].each do |records|
@@ -229,7 +255,10 @@ module NativeInference
              { 'type' => 'turn.completed' }]
     workspace do |directory|
       path = File.join(directory, 'answer')
-      valid = fixture_jsonl(codex)
+      reasoning = <<~'JSONL'
+        {"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"Preparing the answer."}}
+      JSONL
+      valid = fixture_jsonl(codex.take(2)) + reasoning + fixture_jsonl(codex.drop(2))
       fixture_reject { parse_codex(valid, model, path) }
       ['', answer.chomp, 'different'].each do |contents|
         File.binwrite(path, contents)
@@ -237,6 +266,10 @@ module NativeInference
       end
       File.binwrite(path, answer)
       raise 'wrong Codex answer bytes' unless parse_codex(valid, model, path) == answer.b
+      raw_tool = <<~'JSONL'
+        {"type":"item.completed","item":{"id":"item_0","type":"command_execution","text":"Preparing the answer."}}
+      JSONL
+      fixture_reject { parse_codex(valid.sub(reasoning, raw_tool), model, path) }
 
       blank = " \t\n"
       blank_turn = codex.dup
