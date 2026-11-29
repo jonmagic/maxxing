@@ -10,6 +10,31 @@ type RecordValue = Record<string, unknown>;
 const outputCap = 1024 * 1024;
 const promptCaps = { openai: 48000, copilot: 72000 };
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const credentialNames = { openai: ['OPENAI_API_KEY', 'CODEX_API_KEY'], copilot: ['COPILOT_GITHUB_TOKEN'] } as const;
+
+function providerEnvironment(provider: Route['provider'], parent: Readonly<Record<string, string | undefined>>,
+  home: string, cache: string, temp: string): Record<string, string> {
+  const env: Record<string, string> = {
+    PATH: parent.PATH ?? '/usr/bin:/bin', HOME: parent.HOME ?? home, TMPDIR: temp,
+  };
+  for (const name of ['USER', 'LOGNAME', 'LANG', 'LC_ALL']) {
+    const value = parent[name];
+    if (value !== undefined) env[name] = value;
+  }
+  for (const name of credentialNames[provider]) {
+    const value = parent[name];
+    if (value) env[name] = value;
+  }
+  if (provider === 'openai') {
+    if (parent.CODEX_HOME !== undefined) env.CODEX_HOME = parent.CODEX_HOME;
+  } else {
+    Object.assign(env, {
+      COPILOT_HOME: home, COPILOT_CACHE_HOME: cache, COPILOT_PLUGIN_DIR_ONLY: 'true',
+      COPILOT_DISABLE_LOGIN_SHELL_ENV: 'true',
+    });
+  }
+  return env;
+}
 
 function requireReply(condition: unknown): asserts condition {
   if (!condition) throw new Error('Invalid inference reply');
@@ -45,8 +70,13 @@ function modelIdentity(value: RecordValue, model: string): void {
   }
 }
 
+const usageFingerprints = new Set([
+  'system:tool_efficiency', 'system:tool_instructions', 'system:tool_intro',
+  'tools.order', 'githubMcpUserOverride', 'toolInstructions',
+]);
+
 // Metadata may contain passive nested records but must never carry an action or error payload.
-function metadata(value: unknown, model: string): void {
+function metadata(value: unknown, model: string, usageCheckpoint = false): void {
   const pending = [value];
   while (pending.length) {
     const item = pending.pop();
@@ -58,8 +88,18 @@ function metadata(value: unknown, model: string): void {
     const fields = record(item);
     modelIdentity(fields, model);
     for (const [key, child] of Object.entries(fields)) {
-      requireReply(!/^(?:__proto__|constructor|prototype|error(?:s|Code|Message)?|tool(?:s|Calls?|Requests?|Results?|Executions?|Definitions?|Inventory)?|serverTools|availableTools|mcpServers|functionCalls?|command(?:Line)?|arguments)$/i.test(key));
-      requireReply(key !== 'type' || typeof child !== 'string' || !/tool|function.call|error|command|mcp/i.test(child));
+      if (usageCheckpoint) {
+        if (key === 'tools' && empty(child)) continue;
+        if ((key === 'tool_count' || key === 'tool_tokens' || key === 'tools_truncated') && child === 0) continue;
+        if (key === 'advisor_tool' && child === false) continue;
+        if (usageFingerprints.has(key) && typeof child === 'string' &&
+            child.length === 12 && /^[0-9a-f]{12}$/i.test(child)) continue;
+      }
+      requireReply(!/tool|mcp|function[^a-z0-9]*call|command/i.test(key) &&
+        !/^(?:__proto__|constructor|prototype|error(?:s|Code|Message)?|arguments)/i.test(key));
+      if (key.toLowerCase() === 'type' && typeof child === 'string') {
+        requireReply(!/tool|functioncall|error|command|mcp/i.test(child.replace(/[^a-z0-9]/gi, '')));
+      }
       pending.push(child);
     }
   }
@@ -132,24 +172,25 @@ function copilotAnswer(bytes: Buffer, model: string): string {
         }
         requireReply(data.model === model && typeof data.content === 'string' && empty(data.toolRequests));
         if (Object.hasOwn(data, 'reasoningBlocks')) {
-          requireReply(Array.isArray(data.reasoningBlocks));
+          requireReply(data.reasoningBlocks !== null && typeof data.reasoningBlocks === 'object');
           metadata(data.reasoningBlocks, model);
         }
+        const finalPhase = data.phase === 'final' || data.phase === 'final_answer';
         if (Object.hasOwn(data, 'serverTools') && !empty(data.serverTools)) {
-          requireReply(data.phase === 'final');
+          requireReply(finalPhase);
           const tools = record(data.serverTools);
           keys(tools, 'provider');
           requireReply(nonblank(tools.provider));
         }
         requireReply(answer === undefined);
         if (!Object.hasOwn(data, 'phase') && data.content === '') break;
-        requireReply((data.phase === 'final' || !Object.hasOwn(data, 'phase')) && nonblank(data.content));
+        requireReply((finalPhase || !Object.hasOwn(data, 'phase')) && nonblank(data.content));
         answer = data.content;
         break;
       }
       default:
         requireReply(typeof event.type === 'string' && passive.has(event.type));
-        metadata(data, model);
+        metadata(data, model, event.type === 'session.usage_checkpoint');
     }
   }
   requireReply(terminal && answer !== undefined);
@@ -231,21 +272,10 @@ export async function runInference(route: Route, prompt: string): Promise<string
     const cache = join(workspace, 'cache');
     const temp = join(workspace, 'tmp');
     for (const directory of [home, cache, temp]) await mkdir(directory, { mode: 0o700 });
-    const env: Record<string, string> = {
-      PATH: process.env.PATH ?? '/usr/bin:/bin',
-      LC_ALL: 'C', HOME: home, XDG_CONFIG_HOME: home, XDG_DATA_HOME: home,
-      XDG_STATE_HOME: home, XDG_CACHE_HOME: cache, TMPDIR: temp,
-    };
-    const credentials = provider === 'openai' ? ['OPENAI_API_KEY', 'CODEX_API_KEY'] :
-      ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'];
-    for (const name of credentials) {
-      const value = process.env[name];
-      if (value) env[name] = value;
-    }
+    const env = providerEnvironment(provider, process.env, home, cache, temp);
     const last = join(workspace, 'answer');
     let argv: string[];
     if (provider === 'openai') {
-      env.CODEX_HOME = home;
       argv = ['codex', 'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
         '--skip-git-repo-check', '--sandbox', 'read-only', '--disable', 'shell_tool',
         '--disable', 'hooks', '--disable', 'plugins', '--disable', 'multi_agent_v2',
@@ -253,10 +283,6 @@ export async function runInference(route: Route, prompt: string): Promise<string
         '-c', `model_reasoning_effort=${effort}`, '--model', model, '--color', 'never', '--json',
         '--output-last-message', last, '-'];
     } else {
-      Object.assign(env, {
-        COPILOT_HOME: home, COPILOT_CACHE_HOME: cache, COPILOT_PLUGIN_DIR_ONLY: 'true',
-        COPILOT_DISABLE_LOGIN_SHELL_ENV: 'true',
-      });
       argv = ['copilot', '--model', model, '--reasoning-effort', effort, '--silent', '--output-format', 'json',
         '--stream', 'off', '--no-color', '--no-auto-update', '--no-custom-instructions', '--no-bash-env',
         '--no-ask-user', '--disable-builtin-mcps', '--sync-session=off', '--available-tools=maxxing_no_tools',
@@ -268,7 +294,7 @@ export async function runInference(route: Route, prompt: string): Promise<string
     const answer = provider === 'openai'
       ? codexAnswer(result.stdout, await readAnswer(last), model)
       : copilotAnswer(result.stdout, model);
-    for (const name of credentials) requireReply(!env[name] || !answer.includes(env[name]));
+    for (const name of credentialNames[provider]) requireReply(!env[name] || !answer.includes(env[name]));
     return answer;
   } catch {
     throw new Error('Native inference failed');
@@ -284,6 +310,25 @@ export async function runInference(route: Route, prompt: string): Promise<string
 }
 
 export function validateInferenceFixture(): void {
+  const neutral = { PATH: '/trusted/bin', HOME: '/trusted/home', USER: 'fixture', LOGNAME: 'fixture',
+    LANG: 'en_US.UTF-8', LC_ALL: 'C' };
+  const parent = { ...neutral, XDG_CONFIG_HOME: '/ignored', TMPDIR: '/ignored', COPILOT_HOME: '/ignored',
+    GITHUB_TOKEN: 'fake-github', GH_TOKEN: 'fake-gh', COPILOT_GITHUB_TOKEN: 'fake-copilot',
+    OPENAI_API_KEY: 'fake-openai', CODEX_API_KEY: 'fake-codex', CODEX_HOME: '/trusted/codex', EXTRA: 'ignored' };
+  const home = '/private/home';
+  const cache = '/private/cache';
+  const temp = '/private/tmp';
+  assert.deepEqual(providerEnvironment('copilot', parent, home, cache, temp), {
+    ...neutral, TMPDIR: temp, COPILOT_GITHUB_TOKEN: 'fake-copilot', COPILOT_HOME: home,
+    COPILOT_CACHE_HOME: cache, COPILOT_PLUGIN_DIR_ONLY: 'true', COPILOT_DISABLE_LOGIN_SHELL_ENV: 'true',
+  });
+  assert.deepEqual(providerEnvironment('openai', parent, home, cache, temp), {
+    ...neutral, TMPDIR: temp, OPENAI_API_KEY: 'fake-openai', CODEX_API_KEY: 'fake-codex', CODEX_HOME: '/trusted/codex',
+  });
+  assert.deepEqual(providerEnvironment('openai', { HOME: neutral.HOME }, home, cache, temp), {
+    PATH: '/usr/bin:/bin', HOME: neutral.HOME, TMPDIR: temp,
+  });
+  assert.equal(providerEnvironment('copilot', {}, home, cache, temp).HOME, home);
   const jsonl = (log: unknown[]) => Buffer.from(log.map(event => JSON.stringify(event)).join('\n') + '\n');
   const model = 'fixture-model';
   const timestamp = '2026-01-01T00:00:00Z';
@@ -309,6 +354,32 @@ export function validateInferenceFixture(): void {
     result,
   ];
   assert.equal(copilotAnswer(jsonl(log), model), 'answer');
+  const liveMessage = { ...message, phase: 'final_answer', reasoningBlocks: { type: 'reasoning', text: 'not an answer' } };
+  const usageIndex = log.length - 3;
+  const inventory = { tools: [], tool_count: 0, tool_tokens: 0, tools_truncated: 0, advisor_tool: false,
+    'system:tool_efficiency': '012345abcdef', 'system:tool_instructions': '123456abcdef',
+    'system:tool_intro': '234567abcdef', 'tools.order': '345678abcdef',
+    githubMcpUserOverride: '456789abcdef', toolInstructions: '567890ABCDEF' };
+  const usageData = (fields: RecordValue) => ({ promptCacheBreakState: { previous: [fields] } });
+  const live = log.with(12, event('assistant.message', liveMessage))
+    .with(usageIndex, event('session.usage_checkpoint', usageData(inventory)));
+  assert.equal(copilotAnswer(jsonl(live), model), 'answer');
+  for (const fields of [{ tools: ['shell'] }, { tool_count: 1 }, { tool_tokens: 1 },
+    { tools_truncated: 1 }, { advisor_tool: true }, { tool_other: 0 }, { registeredTools: ['shell'] },
+    ...['345678abcdeg', '345678abcde', '345678abcdef\n', {}, ['345678abcdef']].map(value => ({ 'tools.order': value }))]) {
+    const unsafe = event('session.usage_checkpoint', usageData({ ...inventory, ...fields }));
+    assert.throws(() => copilotAnswer(jsonl(live.with(usageIndex, unsafe)), model), /Invalid inference reply/);
+  }
+  for (const [key, value] of Object.entries(inventory)) {
+    const misplaced = event('session.info', usageData({ [key]: value }));
+    assert.throws(() => copilotAnswer(jsonl(live.with(usageIndex, misplaced)), model), /Invalid inference reply/);
+  }
+  for (const reasoningBlocks of [{ type: 'tool_call' }, [{ error: 'failed' }],
+    { details: [{ registeredTools: ['shell'] }] },
+    ...['functionCall', 'function_call', 'function.call', 'function-call'].map(type => ({ details: [{ type }] }))]) {
+    const unsafe = event('assistant.message', { ...liveMessage, reasoningBlocks });
+    assert.throws(() => copilotAnswer(jsonl(live.with(12, unsafe)), model), /Invalid inference reply/);
+  }
   for (const field of ['type', 'data', 'id', 'timestamp', 'parentId']) {
     const incomplete: RecordValue = event('assistant.message', message);
     delete incomplete[field];
