@@ -635,38 +635,71 @@ enum NativeQueue {
         }
         let editable = Set(goal.editableFiles)
         let byPath = Dictionary(uniqueKeysWithValues: sources.map { ($0.path, $0) })
-        var seen = Set<String>()
-        var writes: [Edit] = []
+        struct RequestedEdit {
+            let old: String?
+            let replacement: Data
+        }
+        var paths: [String] = []
+        var requests: [String: [RequestedEdit]] = [:]
         for edit in edits {
             guard Set(edit.keys) == ["path", "old", "new"], let proposed = edit["path"] as? String,
-                  let path = exactEditablePath(proposed, in: editable), seen.insert(path).inserted,
-                  let source = byPath[path],
-                  let replacement = edit["new"] as? String else {
-                throw Failure("Invalid, duplicate or unapproved source edit.")
+                  let path = exactEditablePath(proposed, in: editable),
+                  let source = byPath[path], let replacement = edit["new"] as? String else {
+                throw Failure("Invalid or unapproved source edit.")
             }
-            if let content = source.content {
-                guard let old = edit["old"] as? String, !old.isEmpty else {
+            let old: String?
+            if source.content != nil {
+                guard let fragment = edit["old"] as? String, !fragment.isEmpty else {
                     throw Failure("An existing file requires a nonempty old fragment: \(path)")
                 }
-                var bytes = Data(content.utf8)
+                old = fragment
+            } else {
+                guard edit["old"] is NSNull else { throw Failure("Creation requires old:null: \(path)") }
+                guard !source.blockedByAlias else { throw Failure("Creation would alias an existing path: \(path)") }
+                guard requests[path] == nil else { throw Failure("Duplicate creation: \(path)") }
+                old = nil
+            }
+            if requests[path] == nil { paths.append(path) }
+            requests[path, default: []].append(RequestedEdit(old: old, replacement: Data(replacement.utf8)))
+        }
+        let writes: [Edit] = try paths.map { path in
+            guard let source = byPath[path], let pending = requests[path], let first = pending.first else {
+                throw Failure("Missing planned source edit: \(path)")
+            }
+            guard let content = source.content else {
+                guard first.replacement.count <= maxSourceBytes else {
+                    throw Failure("A planned source exceeds the verification byte limit.")
+                }
+                return (source, first.replacement)
+            }
+            var bytes = Data(content.utf8)
+            let matches = try pending.map { request -> (range: Range<Int>, replacement: Data) in
+                guard let old = request.old else {
+                    throw Failure("An existing file requires a nonempty old fragment: \(path)")
+                }
                 let needle = Data(old.utf8)
                 guard let match = bytes.range(of: needle),
                       bytes.range(of: needle, in: (match.lowerBound + 1)..<bytes.count) == nil else {
                     throw Failure("Old fragment is missing or ambiguous: \(path)")
                 }
-                guard bytes.count - needle.count + replacement.utf8.count <= maxSourceBytes else {
-                    throw Failure("A planned source exceeds the verification byte limit.")
+                return (match, request.replacement)
+            }.sorted { $0.range.lowerBound > $1.range.lowerBound }
+            var boundary = bytes.count
+            var finalSize = bytes.count
+            for match in matches {
+                guard match.range.upperBound <= boundary else {
+                    throw Failure("Overlapping or duplicate old fragments: \(path)")
                 }
-                bytes.replaceSubrange(match, with: replacement.utf8)
-                writes.append((source, bytes))
-            } else {
-                guard edit["old"] is NSNull else { throw Failure("Creation requires old:null: \(path)") }
-                guard !source.blockedByAlias else { throw Failure("Creation would alias an existing path: \(path)") }
-                guard replacement.utf8.count <= maxSourceBytes else {
-                    throw Failure("A planned source exceeds the verification byte limit.")
-                }
-                writes.append((source, Data(replacement.utf8)))
+                boundary = match.range.lowerBound
+                finalSize += match.replacement.count - match.range.count
             }
+            guard finalSize <= maxSourceBytes else {
+                throw Failure("A planned source exceeds the verification byte limit.")
+            }
+            for match in matches {
+                bytes.replaceSubrange(match.range, with: match.replacement)
+            }
+            return (source, bytes)
         }
         let effective = writes.filter { edit in
             edit.source.content.map { Data($0.utf8) != edit.content } ?? true
