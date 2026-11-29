@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmdirSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { runCommand, type CommandResult } from './native_command.ts';
 import type { Goal } from './native_contracts.ts';
@@ -32,7 +32,7 @@ type GateOptions = Readonly<{
   state: string;
 }>;
 
-export type GateResult = CommandResult & { args: readonly string[]; passed: boolean };
+export type GateResult = CommandResult & { kind: Step['kind']; args: readonly string[]; passed: boolean };
 type Step = { kind: 'syntax' | 'selfcheck' | 'check'; args: string[]; input?: Buffer; expected?: Buffer };
 
 function boundedText(value: string, limit: number): Buffer {
@@ -82,7 +82,7 @@ async function runSteps(syntax: Step[], checks: Step[], execute: (step: Step) =>
   async function run(step: Step): Promise<boolean> {
     const result = await execute(step);
     const passed = matches(step, result);
-    results.push({ ...result, args: step.args, passed });
+    results.push({ ...result, kind: step.kind, args: step.args, passed });
     return passed;
   }
   for (const step of syntax) await run(step);
@@ -92,14 +92,24 @@ async function runSteps(syntax: Step[], checks: Step[], execute: (step: Step) =>
   return results;
 }
 
+function trustedPathComponent(path: string, executable: boolean, info: Pick<Stats, 'isFile' | 'isDirectory' | 'uid' | 'gid' | 'mode'>, uid: number | undefined, euid: number | undefined, groups: readonly number[]): boolean {
+  const validType = executable ? info.isFile() && Boolean(info.mode & 0o100) : info.isDirectory();
+  if (!validType || (info.mode & 0o6002) !== 0) return false;
+  if ((info.mode & 0o020) !== 0) {
+    return !executable && path === '/opt/homebrew/Cellar' && (info.mode & 0o7777) === 0o775
+      && info.uid === euid && info.gid === 80 && groups.includes(80);
+  }
+  return info.uid === 0 || info.uid === uid;
+}
+
 function pinExecutable(path: string): string {
   const physical = realpathSync(path);
   if (physical !== path) throw new Error(`Executable is not a physical path: ${path}`);
   const uid = process.getuid?.();
+  const euid = process.geteuid?.();
+  const groups = process.getgroups?.() ?? [];
   for (let current = physical; ; current = dirname(current)) {
-    const info = lstatSync(current);
-    const validType = current === physical ? info.isFile() && Boolean(info.mode & 0o100) : info.isDirectory();
-    if (!validType || (info.uid !== 0 && info.uid !== uid) || (info.mode & 0o022) !== 0 || info.mode & 0o6000) {
+    if (!trustedPathComponent(current, current === physical, lstatSync(current), uid, euid, groups)) {
       throw new Error(`Untrusted executable path component: ${current}`);
     }
     if (current === '/') return physical;
@@ -163,6 +173,10 @@ async function cleanup<T>(work: () => Promise<T>, finish: () => void | Promise<v
   return value;
 }
 
+function createImageArgs(image: string): string[] {
+  return ['create', '-size', '64m', '-fs', 'HFS+', '-volname', 'MaxxingGate', image];
+}
+
 async function scratchCommand(run: (mount: string, env: Record<string, string>) => Promise<CommandResult>): Promise<CommandResult> {
   const directory = mkdtempSync('/private/tmp/maxxing-native-gate-');
   const image = join(directory, 'scratch.dmg');
@@ -181,7 +195,7 @@ async function scratchCommand(run: (mount: string, env: Record<string, string>) 
   return cleanup(async () => {
     mkdirSync(mount, { mode: 0o700 });
     return cleanup(async () => {
-      await diskCommand(['create', '-size', '64m', '-fs', 'HFS+', '-format', 'UDRW', '-volname', 'MaxxingGate', image]);
+      await diskCommand(createImageArgs(image));
       return cleanup(async () => {
         await diskCommand(['attach', '-nobrowse', '-noautoopen', '-mountpoint', mount, image]);
         mounted = true;
@@ -251,6 +265,28 @@ export async function runGate({ snapshot, sources, checks, trustedEntry, trusted
 }
 
 export async function validateGateFixture(): Promise<void> {
+  const cellar = '/opt/homebrew/Cellar';
+  const cellarInfo = { isDirectory: () => true, isFile: () => false, uid: 501, gid: 80, mode: 0o40775 };
+  assert.ok(trustedPathComponent(cellar, false, cellarInfo, 502, 501, [20, 80]));
+  for (const info of [
+    { ...cellarInfo, isDirectory: () => false, mode: 0o120775 },
+    { ...cellarInfo, uid: 0 },
+    { ...cellarInfo, uid: 502 },
+    { ...cellarInfo, gid: 20 },
+    ...[0o770, 0o1775, 0o777, 0o2775, 0o4775].map(mode => ({ ...cellarInfo, mode: 0o40000 | mode })),
+  ]) {
+    assert.ok(!trustedPathComponent(cellar, false, info, 502, 501, [80]));
+  }
+  assert.ok(!trustedPathComponent(cellar, false, cellarInfo, 501, undefined, [80]));
+  assert.ok(!trustedPathComponent(cellar, false, cellarInfo, 501, 501, [20]));
+  assert.ok(!trustedPathComponent(`${cellar}/node`, false, cellarInfo, 501, 501, [80]));
+  const executable = { ...cellarInfo, isDirectory: () => false, isFile: () => true };
+  for (const mode of [0o775, 0o757]) {
+    assert.ok(!trustedPathComponent(cellar, true, { ...executable, mode }, 501, 501, [80]));
+  }
+  assert.deepEqual([disk, ...createImageArgs('/private/tmp/fixture/scratch.dmg')], [
+    '/usr/bin/hdiutil', 'create', '-size', '64m', '-fs', 'HFS+', '-volname', 'MaxxingGate', '/private/tmp/fixture/scratch.dmg',
+  ]);
   const node = '/opt/homebrew/Cellar/node/fixture/bin/node';
   const mount = '/private/tmp/a"b/mount';
   const trusted = '/private/tmp/trusted/main.mts';
@@ -284,6 +320,7 @@ export async function validateGateFixture(): Promise<void> {
     return { ...ok, stdout: step.kind === 'selfcheck' ? selfcheckOutput : Buffer.from(step.kind === 'check' ? 'ok\r\n' : '') };
   });
   assert.deepEqual(calls, [sourceRoot + 'a.ts', sourceRoot + 'z.ts', 'selfcheck', '--version']);
+  assert.deepEqual(results.map(result => result.kind), ['syntax', 'syntax', 'selfcheck', 'check']);
   assert.ok(results.every(result => result.passed));
   assert.equal((await runSteps(syntax, checks, async () => ({ ...ok, code: 1 }))).length, 2);
   assert.equal((await runSteps(syntax, checks, async () => ok)).length, 3);
