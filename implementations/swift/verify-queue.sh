@@ -602,3 +602,17 @@ grep -Fq "does not match the running verifier's pinned fixture: implementations/
     "$fixture"/replay-substitute-state/evidence/*/outcome.json
 test "$(cat "$fixture/bin/calls")" = "$called"
 printf '%s\n' 'PASS SwiftNativeQueuePinnedReplayVerifier'
+
+git init -q --bare --initial-branch=main --template='' "$fixture/missing-reason.git"
+git -C "$fixture/missing-reason.git" fetch -q --no-tags --no-write-fetch-head \
+    "$fixture/target.git" "$before:refs/heads/main"
+touch "$fixture/bin/omit-review-reason"
+if "$runner" run-queue "$fixture/missing-reason.git" "$fixture/missing-reason-state" "$fixture/goal.json"; then
+    echo "The Swift queue accepted a review without a reason." >&2
+    exit 1
+fi
+test "$(git -C "$fixture/missing-reason.git" rev-parse refs/heads/main)" = "$before"
+grep -Fxq '{"accept":true}' "$fixture/missing-reason-state"/evidence/*/review.json
+grep -Fq 'Invalid reviewer verdict.' "$fixture/missing-reason-state"/evidence/*/outcome.json
+test -z "$(find "$fixture/missing-reason-state" -name health.json -print)"
+printf '%s\n' 'PASS SwiftNativeQueueRequiresReviewReason'

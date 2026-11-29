@@ -16,7 +16,7 @@ After verifying its own landing and replay, each implementation bootstraps an ex
 
 ## Apply the findings from the running engine
 
-The [guide refresh campaign](docs/guide-refresh.md) tracks the new implementation goals and the proof each one needs. Runners that have demonstrated native landings and replay can apply the goals to their own source in rotation.
+The [guide refresh campaign](docs/guide-refresh.md) tracks the new implementation goals and the proof each one needs. Runners that have demonstrated native landings and replay can apply the goals to their own source in rotation. Hand a runner an unattended project only after its single-repository proofs pass and Jonathan approves its review baseline and target.
 
 ## Keep running and keep the project reachable
 

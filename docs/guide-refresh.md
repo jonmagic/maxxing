@@ -26,7 +26,9 @@ The first pass sets the OpenAI call allowance to zero. GitHub Copilot supplies t
 | TypeScript | [Reasoned review](../implementations/typescript/goals/guide-review.json) landed and replayed at `3e52a07`. |
 | Ruby | [Reasoned review](../implementations/ruby/goals/guide-review.json) landed and replayed at `3001370`. The [comment rejection follow-up](../implementations/ruby/goals/guide-review-comments.json) landed and replayed at `425b8ac`. |
 | C# | Reasoned review passed the protected landing selfcheck and historical replay at `a3f0345`. The native [local status contract](../implementations/csharp/goals/guide-status.json) landed and replayed at `af9cf89`. It reports the exact target tip without inference. |
-| Swift | [Reasoned review](../implementations/swift/goals/guide-review.json) passed its native gate and independent review. A compiler process failed to start during health, so the live target stayed at its previous tip. |
+| Swift | [Reasoned review](../implementations/swift/goals/guide-review.json) landed and replayed at `816eecf` after the first attempt stopped during health. |
 | Go, Java, Python | Use the shared goals while bootstrapping. Join the rotation after the native runner proves its own landing and replay. |
+
+The first pass verifies the verdict format. Durable outage parking belongs to the continuous-work goal. The next local proof brings status and crash recovery into the normal queue path.
 
 Read the [engine map](engine-map.md) to find where each implementation handles the contract, review and landing. The [first queue walkthrough](first-queue.md) shows how to inspect a real result.
