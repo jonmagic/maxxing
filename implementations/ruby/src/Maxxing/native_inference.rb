@@ -156,12 +156,8 @@ module NativeInference
     raise Error, 'missing or unsafe Codex answer file'
   end
 
-  def copilot_server_tools_allowed?(data)
-    return true unless data.key?('serverTools')
-
-    tools = data['serverTools']
-    tools == [] || (data['phase'] == 'final_answer' && tools.is_a?(Hash) &&
-                    tools.keys == ['provider'] && nonblank?(tools['provider']))
+  def copilot_provider_only?(tools)
+    tools.is_a?(Hash) && tools.keys == ['provider'] && nonblank?(tools['provider'])
   end
 
   def parse_copilot(transcript, model)
@@ -194,13 +190,24 @@ module NativeInference
         next
       when 'assistant.message'
         data = event['data']
-        unless data.is_a?(Hash) && data['model'] == model && data['toolRequests'] == [] &&
-               copilot_server_tools_allowed?(data)
+        unless data.is_a?(Hash) && data['model'] == model && data['toolRequests'] == []
           raise Error, 'unexpected Copilot model or tools'
         end
         phase = data['phase']
         content = data['content']
-        next if phase == 'commentary' || (phase.nil? && (content.nil? || (content.is_a?(String) && !nonblank?(content))))
+        placeholder = phase.nil? && (content.nil? || (content.is_a?(String) && !nonblank?(content)))
+        tools = data['serverTools']
+        if copilot_provider_only?(tools)
+          if placeholder
+            raise Error, 'Copilot provider placeholder after answer' if answer
+
+            next
+          end
+          raise Error, 'unexpected Copilot model or tools' unless phase == 'final_answer'
+        elsif data.key?('serverTools') && tools != []
+          raise Error, 'unexpected Copilot model or tools'
+        end
+        next if phase == 'commentary' || placeholder
 
         unless !answer && (phase.nil? || phase == 'final_answer') && nonblank?(content)
           raise Error, 'invalid or duplicate Copilot answer'
@@ -285,6 +292,24 @@ module NativeInference
       {"type":"assistant.message","data":{"model":"fixture-model","toolRequests":[],"serverTools":{"provider":"openai","shell":{}},"content":"  Rub\u00ed\n","phase":"final_answer"}}
     JSONL
     fixture_reject { parse_copilot(provider_with_tool, model) }
+
+    tagged_data = empty.fetch('data').merge('serverTools' => { 'provider' => 'openai' })
+    tagged_placeholder = empty.merge('data' => tagged_data)
+    [nil, " \t\n"].each do |content|
+      placeholder = tagged_placeholder.merge('data' => tagged_data.merge('content' => content))
+      tagged_transcript = before + [placeholder, message] + after
+      raise 'wrong Copilot answer bytes after provider placeholder' unless parse_copilot(fixture_jsonl(tagged_transcript), model) == answer.b
+    end
+    tagged_nonblank = tagged_placeholder.merge('data' => tagged_data.merge('content' => answer))
+    fixture_reject { parse_copilot(fixture_jsonl(before + [tagged_nonblank] + after), model) }
+    fixture_reject { parse_copilot(fixture_jsonl(before + [message, tagged_placeholder] + after), model) }
+    fixture_reject { parse_copilot(fixture_jsonl(before + [tagged_placeholder] + after), model) }
+    [{ 'serverTools' => { 'provider' => 'openai', 'shell' => {} } },
+     { 'serverTools' => { 'provider' => ' ' } }, { 'model' => 'wrong' },
+     { 'toolRequests' => [{ 'name' => 'shell' }] }].each do |fields|
+      invalid_placeholder = tagged_placeholder.merge('data' => tagged_data.merge(fields))
+      fixture_reject { parse_copilot(fixture_jsonl(before + [invalid_placeholder, message] + after), model) }
+    end
 
     wrong = empty.merge('data' => empty.fetch('data').merge('model' => 'wrong'))
     tool = { 'type' => 'tool.execution_start', 'data' => {} }
