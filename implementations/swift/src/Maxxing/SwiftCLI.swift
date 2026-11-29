@@ -11,7 +11,7 @@ func runSwiftCli(_ arguments: [String]) {
             writeError("queue stopped: \(error.localizedDescription)")
             exit(1)
         }
-    case ["--help"]:
+    case ["--help"], ["help"]:
         print(usage)
     case ["--version"]:
         print("maxxing-swift 0.1.0")
