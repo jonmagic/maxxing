@@ -30,6 +30,26 @@ enum NativeQueue {
         let goals: [Goal]
     }
 
+    enum Language: String, Codable {
+        case swift, ruby
+
+        var root: String {
+            switch self {
+            case .swift: return NativeQueue.project
+            case .ruby: return "implementations/ruby/src/Maxxing"
+            }
+        }
+
+        func acceptsSource(_ path: String) -> Bool {
+            let prefix = (root + "/").utf8
+            guard path.utf8.starts(with: prefix) else { return false }
+            let name = String(decoding: path.utf8.dropFirst(prefix.count), as: UTF8.self)
+            let suffix = self == .swift ? "swift" : "rb"
+            return name.range(of: #"\A[A-Za-z0-9_][A-Za-z0-9_.-]*\."# + suffix + #"\z"#,
+                              options: .regularExpression) != nil
+        }
+    }
+
     struct Goal: Codable {
         let id: String
         let ambitionId: String
@@ -38,6 +58,9 @@ enum NativeQueue {
         let editableFiles: [String]
         let contextFiles: [String]
         let checks: [Check]
+        var language: Language? = nil
+
+        var profile: Language { language ?? .swift }
     }
 
     struct Check: Codable {
@@ -160,6 +183,13 @@ enum NativeQueue {
         if let value = fields["retryFailedCandidate"] {
             guard let boolean = value as? NSNumber, CFGetTypeID(boolean) == CFBooleanGetTypeID() else {
                 throw Failure("retryFailedCandidate must be a Boolean.")
+            }
+        }
+        if let goals = fields["goals"] as? [[String: Any]] {
+            for goal in goals {
+                if let language = goal["language"], !(language is String) {
+                    throw Failure("Goal language must be swift or ruby.")
+                }
             }
         }
         let settings = try JSONDecoder().decode(Settings.self, from: bytes)
@@ -346,22 +376,26 @@ enum NativeQueue {
                   goal.checks.allSatisfy({ $0.args.allSatisfy { !$0.utf8.contains(0) } }) else {
                 throw Failure("Invalid goal: \(goal.id).")
             }
-            var spellings: [String: String] = [:]
-            for path in goal.editableFiles + goal.contextFiles {
-                let name = String(path.dropFirst(project.count + 1))
-                guard path.hasPrefix(project + "/"),
-                      name.range(of: #"\A[A-Za-z0-9_][A-Za-z0-9_.-]*\.swift\z"#, options: .regularExpression) != nil,
-                      spellings[path.lowercased()].map({ $0 == path }) ?? true else {
-                    throw Failure("Invalid or aliased Swift source path: \(path)")
-                }
-                spellings[path.lowercased()] = path
+            try validateSourcePaths(goal)
+        }
+    }
+
+    static func validateSourcePaths(_ goal: Goal) throws {
+        let all = goal.editableFiles + goal.contextFiles
+        var spellings = Set<String>()
+        for path in all {
+            guard goal.profile.acceptsSource(path) else {
+                throw Failure("Invalid source path for \(goal.profile.rawValue): \(path)")
             }
-            let all = goal.editableFiles + goal.contextFiles
-            guard Set(all).count == all.count,
-                  goal.editableFiles.allSatisfy({ path in
-                      !URL(fileURLWithPath: path).lastPathComponent.lowercased().contains("selfcheck") &&
-                      !protectedSources.contains(where: { $0.lowercased() == path.lowercased() })
-                  }) else {
+            guard spellings.insert(path.lowercased()).inserted else {
+                throw Failure("Duplicate or aliased source path: \(path)")
+            }
+        }
+        if goal.profile == .swift {
+            guard goal.editableFiles.allSatisfy({ path in
+                !URL(fileURLWithPath: path).lastPathComponent.lowercased().contains("selfcheck") &&
+                !protectedSources.contains(where: { $0.lowercased() == path.lowercased() })
+            }) else {
                 throw Failure("Duplicate or protected source path.")
             }
         }
@@ -436,9 +470,11 @@ enum NativeQueue {
             let editableFiles: [String]
             let contextFiles: [String]
             let checks: [Check]
+            let language: Language?
         }
         let behavior = try encoded(Behavior(title: goal.title, body: goal.body,
-            editableFiles: goal.editableFiles, contextFiles: goal.contextFiles, checks: goal.checks))
+            editableFiles: goal.editableFiles, contextFiles: goal.contextFiles, checks: goal.checks,
+            language: goal.profile == .ruby ? .ruby : nil))
         let hash = SHA256.hash(data: behavior).map { String(format: "%02x", Int($0)) }.joined()
         let base = try revision(repository, target + "^{commit}")
         try retryCandidate(enabled: settings.retryFailedCandidate == true) { previous in
@@ -472,9 +508,17 @@ enum NativeQueue {
                 return "already-landed"
             }
             let indexed = try git(repository, ["ls-tree", "-r", "--name-only", "-z", base, "--"])
-            _ = try indexedSwiftSources(indexed)
-            try verifyGitPathAliases(indexed, authorized: goal.editableFiles)
-            let remainingSnapshotBytes = maxSnapshotBytes - (try swiftSourceBytes(repository, revision: base))
+            let sourceBytes: Int
+            switch goal.profile {
+            case .swift:
+                _ = try indexedSwiftSources(indexed)
+                try verifyGitPathAliases(indexed, authorized: goal.editableFiles)
+                sourceBytes = try swiftSourceBytes(repository, revision: base)
+            case .ruby:
+                _ = try indexedRubySources(indexed)
+                sourceBytes = try validateRubyBase(goal, repository: repository, base: base)
+            }
+            let remainingSnapshotBytes = maxSnapshotBytes - sourceBytes
             let work = state.appendingPathComponent("candidate-" + id, isDirectory: true)
             _ = try git(repository, ["worktree", "add", "--detach", "--no-checkout", work.path, base])
             let candidate = Result {
@@ -504,7 +548,7 @@ enum NativeQueue {
                 guard !diff.isEmpty else { throw Failure("Empty candidate.") }
                 let results: [GateResult]
                 do {
-                    results = try verify(repository, state: state, tree: tree, selfcheckBase: base,
+                    results = try verifyProfile(goal.profile, repository: repository, state: state, tree: tree, selfcheckBase: base,
                                          checks: goal.checks, evidence: attempt, name: "gate")
                 } catch let failure as Failure where settings.retryFailedCandidate == true && previous == nil &&
                     isDeterministicGateRejection(failure) {
@@ -547,7 +591,8 @@ enum NativeQueue {
                       try revision(work, commit + "^1") == base else {
                     throw Failure("Committed tree or parent does not match the reviewed candidate.")
                 }
-                _ = try verify(repository, state: state, tree: try revision(repository, commit + "^{tree}"),
+                _ = try verifyProfile(goal.profile, repository: repository, state: state,
+                                      tree: try revision(repository, commit + "^{tree}"),
                                selfcheckBase: base, checks: goal.checks, evidence: attempt, name: "health")
                 return commit
             }
@@ -567,6 +612,57 @@ enum NativeQueue {
             try save(["status": "failed", "error": error.localizedDescription], "outcome", attempt)
             throw error
         }
+    }
+
+    private static func verifyProfile(_ profile: Language, repository: URL, state: URL, tree: String,
+                                      selfcheckBase: String, checks: [Check], evidence: URL, name: String) throws -> [GateResult] {
+        switch profile {
+        case .swift:
+            return try verify(repository, state: state, tree: tree, selfcheckBase: selfcheckBase,
+                              checks: checks, evidence: evidence, name: name)
+        case .ruby:
+            return try verifyRuby(repository, tree: tree, checks: checks, evidence: evidence, name: name)
+        }
+    }
+
+    private static func validateRubyBase(_ goal: Goal, repository: URL, base: String) throws -> Int {
+        let authorized = goal.editableFiles + goal.contextFiles
+        let listing = try git(repository, ["ls-tree", "-r", "-t", "-z", base, "--"])
+        var required: [Data: Bool] = [:]
+        for path in authorized {
+            required[Data(path.utf8)] = false
+            var prefix = Data()
+            for component in path.utf8.split(separator: 0x2F).dropLast() {
+                if !prefix.isEmpty { prefix.append(0x2F) }
+                prefix.append(contentsOf: component)
+                required[prefix] = true
+            }
+        }
+        var paths = ""
+        var total = 0
+        for record in listing.split(separator: "\0") {
+            guard let tab = record.firstIndex(of: "\t") else { throw Failure("Invalid Ruby base tree record.") }
+            let path = String(record[record.index(after: tab)...])
+            let fields = record[..<tab].split(separator: " ")
+            guard fields.count == 3 else { throw Failure("Invalid Ruby base tree record.") }
+            paths += path + "\0"
+            let regular = fields[1] == "blob" && (fields[0] == "100644" || fields[0] == "100755")
+            if let directory = required[Data(path.utf8)] {
+                guard directory ? (fields[0] == "040000" && fields[1] == "tree") : regular else {
+                    throw Failure("Nonregular Ruby source or non-directory ancestor: \(path)")
+                }
+            }
+            if goal.profile.acceptsSource(path) {
+                guard regular else { throw Failure("Nonregular Ruby source in the base tree: \(path)") }
+                let sizeText = try git(repository, ["cat-file", "-s", String(fields[2])]).trimmingCharacters(in: .newlines)
+                guard let size = Int(sizeText), (0...maxSourceBytes).contains(size), size <= maxSnapshotBytes - total else {
+                    throw Failure("Ruby base source or snapshot exceeds the verification byte limit: \(path)")
+                }
+                total += size
+            }
+        }
+        try verifyGitPathAliases(paths, authorized: authorized)
+        return total
     }
 
     private static func revisionFromIndex(_ work: URL) throws -> String {

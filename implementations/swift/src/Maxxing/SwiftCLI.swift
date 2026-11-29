@@ -3,6 +3,56 @@ import Foundation
 private let usage = "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
 
 #if os(macOS)
+private func fixtureRubyProfile() throws {
+    let rubyPath = "implementations/ruby/src/Maxxing/First.rb"
+    let swiftPath = "implementations/swift/src/Maxxing/First.swift"
+    func decode(_ path: String, languageField: String) throws -> NativeQueue.Goal {
+        let json = """
+            {"id":"profile","ambitionId":"fixture","title":"Profile","body":"Profile fixture",
+             "editableFiles":["\(path)"],"contextFiles":[],"checks":[]\(languageField)}
+            """
+        return try JSONDecoder().decode(NativeQueue.Goal.self, from: Data(json.utf8))
+    }
+    let rubyField = ",\"language\":\"ruby\""
+    let ruby = try decode(rubyPath, languageField: rubyField)
+    let implicitSwift = try decode(swiftPath, languageField: "")
+    let explicitSwift = try decode(swiftPath, languageField: ",\"language\":\"swift\"")
+    guard ruby.profile == .ruby, implicitSwift.profile == .swift, explicitSwift.profile == .swift else {
+        throw NativeQueue.Failure("Incorrect explicit or default language profile.")
+    }
+    for goal in [ruby, implicitSwift, explicitSwift] { try NativeQueue.validateSourcePaths(goal) }
+
+    let unrelated = "implementations/ruby/src/Other/First.rb"
+    for (path, field) in [(unrelated, rubyField), (swiftPath, rubyField), (rubyPath, ""),
+                          (ruby.profile.root + "/\u{0301}First.rb", rubyField),
+                          (implicitSwift.profile.root + "/\u{0301}First.swift", "")] {
+        let invalid = try decode(path, languageField: field)
+        do {
+            try NativeQueue.validateSourcePaths(invalid)
+        } catch is NativeQueue.Failure {
+            continue
+        }
+        throw NativeQueue.Failure("Profile accepted an invalid source path: \(path)")
+    }
+
+    func proposal(_ path: String) -> String {
+        "{\"edits\":[{\"path\":\"\(path)\",\"old\":null,\"new\":\"# fixture\"}]}"
+    }
+    let sources = [NativeQueue.Source(path: rubyPath, content: nil, mode: "100644")]
+    let writes = try NativeQueue.plan(proposal(rubyPath), goal: ruby, sources: sources)
+    guard writes.count == 1, writes[0].source.path == rubyPath else {
+        throw NativeQueue.Failure("The exact Ruby path was not authorized.")
+    }
+    for path in [unrelated, ruby.profile.root + "/first.rb", ruby.profile.root + "/Second.rb"] {
+        do {
+            _ = try NativeQueue.plan(proposal(path), goal: ruby, sources: sources)
+        } catch let failure as NativeQueue.Failure where failure.message == "Invalid or unapproved source edit." {
+            continue
+        }
+        throw NativeQueue.Failure("An unapproved Ruby edit was accepted: \(path)")
+    }
+}
+
 private func fixtureScopedGuides() throws {
     let implementation = "implementations"
     let nested = implementation + "/\u{0301}swift"
@@ -128,6 +178,14 @@ private func fixtureDisjointEdits() throws {
 func runSwiftCli(_ arguments: [String]) {
     switch arguments {
     #if os(macOS)
+    case ["--fixture-ruby-profile"]:
+        do {
+            try fixtureRubyProfile()
+            print("PASS SwiftRubyProfile")
+        } catch {
+            writeError("Ruby profile fixture failed: \(error.localizedDescription)")
+            exit(1)
+        }
     case ["--fixture-ruby-gate"]:
         do {
             try NativeQueue.fixtureRubyGate()
