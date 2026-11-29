@@ -1,12 +1,13 @@
 require 'fiddle'
 require_relative 'native_command'
+require_relative 'native_contracts'
 
 class NativeGit
   class Error < StandardError; end
 
   GIT = '/Library/Developer/CommandLineTools/usr/bin/git'.freeze
   MAIN = 'refs/heads/main'.freeze
-  RUBY_ROOT = %w[implementations ruby src Maxxing].map(&:freeze).freeze
+  RUBY_ROOT = NativeContracts::ROOTS.fetch('ruby')
   OID = /\A[0-9a-f]{40}\z/n.freeze
   OUTPUT_LIMIT = 16 * 1024 * 1024
   ACL_TYPE_EXTENDED = 0x100
@@ -72,13 +73,38 @@ class NativeGit
   def initialize(directory)
     @directory = File.expand_path(directory).freeze
     @commit = validate_target.freeze
-    @entries = read_tree(@commit).freeze
+    @entries = read_tree(@commit) { |paths| @snapshot_paths = paths.freeze }.freeze
   end
 
-  def read_blob(path)
+  def read_blob(path, limit: nil)
     oid, mode = @entries.fetch(path.b) { raise Error, "not a regular snapshot path: #{path.inspect}" }
     validate_store_configuration
-    Blob.new(oid, mode, git('cat-file', 'blob', oid).freeze).freeze
+    if limit
+      size = git('cat-file', '-s', oid)
+      unless /\A[0-9]+\n\z/n.match?(size) && size.to_i <= limit
+        raise Error, "snapshot blob exceeds byte limit: #{path.inspect}"
+      end
+    end
+    bytes = git('cat-file', 'blob', oid)
+    raise Error, "snapshot blob exceeds byte limit: #{path.inspect}" if limit && bytes.bytesize > limit
+
+    Blob.new(oid, mode, bytes.freeze).freeze
+  end
+
+  def validate_scope(language, names)
+    root = NativeContracts::ROOTS.fetch(language)
+    root.each_index do |depth|
+      path = root.take(depth + 1).join('/')
+      entry = @snapshot_paths[path.downcase]
+      next unless entry
+      raise Error, "invalid source directory: #{path}" unless entry == [path, true]
+    end
+    names.each do |path|
+      entry = @snapshot_paths[path.downcase]
+      unless NativeContracts.source_path?(path, language) && (!entry || entry == [path, false])
+        raise Error, "invalid source scope path: #{path.inspect}"
+      end
+    end
   end
 
   def regular_paths
@@ -111,7 +137,8 @@ class NativeGit
     end
   end
 
-  def stage(writes, workspace)
+  def stage(writes, workspace, language: 'ruby')
+    validate_scope(language, writes.keys)
     validate_store_configuration
     stat = File.lstat(workspace)
     unless File.realpath(workspace) == workspace && stat.directory? && stat.uid == Process.euid &&
@@ -126,13 +153,10 @@ class NativeGit
     end
     indexed.call('read-tree', @commit)
     expected = @entries.dup
-    aliases = expected.keys.to_h { |path| [path.downcase, path] }
-    writes.sort.each do |path, bytes|
-      unless /\Aimplementations\/ruby\/src\/Maxxing\/[A-Za-z0-9_][A-Za-z0-9_.-]*\.rb\z/n.match?(path.b) &&
-             (!aliases.key?(path.downcase) || aliases[path.downcase] == path)
-        raise Error, "invalid staging path: #{path.inspect}"
-      end
+    folded = writes.keys.map(&:downcase)
+    raise Error, 'aliased staging paths' unless folded.uniq == folded
 
+    writes.sort.each do |path, bytes|
       mode = expected.key?(path) ? expected.fetch(path).last : '100644'
       blob = self.class.run(@directory, "--git-dir=#{@directory}", 'hash-object', '-w', '--stdin',
                             '--no-filters', stdin: bytes).stdout.delete_suffix("\n")
@@ -140,7 +164,6 @@ class NativeGit
 
       indexed.call('update-index', '--add', '--cacheinfo', "#{mode},#{blob},#{path}")
       expected[path] = [blob, mode]
-      aliases[path.downcase] = path
     end
     tree = indexed.call('write-tree').delete_suffix("\n")
     raise Error, 'invalid candidate tree ID' unless OID.match?(tree)
@@ -386,10 +409,13 @@ class NativeGit
       paths[key] = [path, directory]
       ruby_source = components.length > RUBY_ROOT.length && components.take(RUBY_ROOT.length) == RUBY_ROOT
       guide = components.last == 'AGENTS.md' && components[0...-1] == RUBY_ROOT.take(components.length - 1)
-      if !directory && (ruby_source || guide)
+      ts_root = NativeContracts::ROOTS.fetch('typescript')
+      ts_guide = components.last == 'AGENTS.md' && components[0...-1] == ts_root.take(components.length - 1)
+      if !directory && (ruby_source || guide || ts_guide || NativeContracts.source_path?(path, 'typescript'))
         entries[path] = [match[2].freeze, mode].freeze
       end
     end
+    yield paths if block_given?
     entries
   end
 

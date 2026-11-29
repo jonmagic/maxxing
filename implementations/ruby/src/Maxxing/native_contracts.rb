@@ -18,7 +18,14 @@ module NativeContracts
   MAX_FILE = 262_144
   MAX_OUTPUT = 1_048_576
   MAX_LIST = 64
-  PATH = %r{\Aimplementations/ruby/src/Maxxing/[A-Za-z0-9_][A-Za-z0-9_.-]*\.rb\z}
+  ROOTS = {
+    'ruby' => %w[implementations ruby src Maxxing].map(&:freeze).freeze,
+    'typescript' => %w[implementations typescript src Maxxing].map(&:freeze).freeze
+  }.freeze
+  PATHS = ROOTS.transform_values do |parts|
+    extension = parts[1] == 'ruby' ? 'rb' : 'ts'
+    /\A#{Regexp.escape(parts.join('/'))}\/[A-Za-z0-9_][A-Za-z0-9_.-]*\.#{extension}\z/n.freeze
+  end.freeze
   GOAL_KEYS = %w[id ambitionId title body language editableFiles contextFiles checks].freeze
   ROUTES = { 'builder' => 'openai', 'overflow' => 'copilot', 'reviewer' => 'copilot' }.freeze
 
@@ -57,9 +64,13 @@ module NativeContracts
     require_valid(value.is_a?(Integer) && range.cover?(value), "Invalid #{label}")
   end
 
-  def path(value)
+  def source_path?(value, language)
+    value.is_a?(String) && value.ascii_only? && PATHS.fetch(language).match?(value.b)
+  end
+
+  def path(value, language = 'ruby')
     result = text(value, 255, 'path')
-    require_valid(result.ascii_only? && PATH.match?(result), "Invalid Ruby path: #{result.inspect}")
+    require_valid(source_path?(result, language), "Invalid #{language} path: #{result.inspect}")
     result
   end
 
@@ -67,7 +78,7 @@ module NativeContracts
     seen = {}
     %w[editableFiles contextFiles].each do |key|
       list(goal[key], key, min: key == 'editableFiles' ? 1 : 0).each do |value|
-        name = path(value)
+        name = path(value, goal.fetch('language'))
         folded = name.downcase
         require_valid(!seen.key?(folded), "Duplicate or aliased scope path: #{name}")
         seen[folded] = name
@@ -84,7 +95,7 @@ module NativeContracts
     end
     text(goal['title'], 512, 'title')
     text(goal['body'], 32_768, 'body')
-    require_valid(goal['language'] == 'ruby', 'Invalid goal language')
+    require_valid(ROOTS.key?(goal['language']), 'Invalid goal language')
     scope(goal)
     list(goal['checks'], 'checks', min: 1).each do |check|
       fields(check, %w[args expectedOutput], 'check')
@@ -154,7 +165,9 @@ module NativeContracts
   def goal_hash(goal)
     validate_goal(goal)
     payload = %w[id ambitionId title body].map { |key| text(goal[key], MAX_JSON, key) }
-    payload << %w[editableFiles contextFiles].map { |key| goal[key].map { |name| path(name) }.sort }
+    language = goal.fetch('language')
+    payload << language unless language == 'ruby'
+    payload << %w[editableFiles contextFiles].map { |key| goal[key].map { |name| path(name, language) }.sort }
     payload << goal['checks'].map do |check|
       [check['args'].map { |arg| text(arg, 4096, 'check argument', empty: true) },
        text(check['expectedOutput'], 16_384, 'expected output', empty: true)]
@@ -164,12 +177,13 @@ module NativeContracts
 
   def plan_edits(goal, proposal_bytes, sources)
     validate_goal(goal)
+    language = goal.fetch('language')
     authorized = goal['editableFiles']
     spellings = scope(goal)
     require_valid(sources.is_a?(Hash) && sources.size <= 2 * MAX_LIST, 'Invalid source map')
     originals = {}
     sources.each do |key, bytes|
-      name = path(key)
+      name = path(key, language)
       folded = name.downcase
       require_valid(!spellings.key?(folded) || spellings[folded] == name,
                     "Aliased source path: #{name}")
@@ -183,7 +197,7 @@ module NativeContracts
     creations = {}
     list(proposal['edits'], 'edits', min: 1).each do |edit|
       fields(edit, %w[path old new], 'edit')
-      name = path(edit['path'])
+      name = path(edit['path'], language)
       require_valid(authorized.include?(name), "Unauthorized edit path: #{name}")
       replacement = text(edit['new'], MAX_FILE, 'replacement', empty: true).b
       source = originals[name]
