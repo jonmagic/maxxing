@@ -132,6 +132,16 @@ async function main(args: string[]): Promise<number> {
           console.error('native inference fixture failed');
           return 1;
         }
+      case '--fixture-native-git':
+        try {
+          const { validateGitFixture } = await import('./native_git.ts');
+          await validateGitFixture();
+          console.log('PASS TypeScriptNativeGit');
+          return 0;
+        } catch (error) {
+          console.error(`native Git fixture failed: ${error instanceof Error ? error.message : String(error)}`);
+          return 1;
+        }
       case 'selfcheck':
         try {
           selfcheck();
