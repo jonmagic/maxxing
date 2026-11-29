@@ -31,13 +31,7 @@ module NativeInference
       answer_path = File.join(directory, 'answer')
       if provider == 'openai'
         %w[CODEX_HOME OPENAI_API_KEY].each { |key| env[key] = ENV[key] if ENV.key?(key) }
-        argv = ['codex', '--ignore-user-config', '--ignore-rules',
-                '-c', 'features.hooks=false', '-c', 'features.plugins=false',
-                '-c', 'features.shell_tool=false', '-c', 'web_search="disabled"',
-                '-c', "model_reasoning_effort=#{JSON.generate(effort)}",
-                'exec', '--ephemeral', '--json', '--model', model,
-                '--sandbox', 'read-only', '--skip-git-repo-check',
-                '--output-last-message', answer_path, '-']
+        argv = codex_argv(model, effort, answer_path)
       else
         env['COPILOT_GITHUB_TOKEN'] = ENV['COPILOT_GITHUB_TOKEN'] if ENV.key?('COPILOT_GITHUB_TOKEN')
         env['COPILOT_HOME'] = File.join(directory, 'home')
@@ -54,6 +48,15 @@ module NativeInference
 
       provider == 'openai' ? parse_codex(result.stdout, model, answer_path) : parse_copilot(result.stdout, model)
     end
+  end
+
+  def codex_argv(model, effort, answer_path)
+    ['codex', 'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
+     '--skip-git-repo-check', '--sandbox', 'read-only', '--disable', 'shell_tool',
+     '--disable', 'hooks', '--disable', 'plugins', '--disable', 'multi_agent_v2',
+     '--enable', 'skip_host_skill_discovery', '-c', 'approval_policy=never',
+     '-c', 'web_search=disabled', '-c', "model_reasoning_effort=#{effort}",
+     '--model', model, '--color', 'never', '--json', '--output-last-message', answer_path, '-']
   end
 
   def copilot_argv(model, effort)
@@ -220,6 +223,15 @@ module NativeInference
       --deny-tool=read --deny-tool=write --deny-tool=url --deny-tool=memory
       --disallow-temp-dir --max-ai-credits 30]
     raise 'wrong Copilot argv' unless copilot_argv(model, 'high') == expected_argv
+
+    expected_codex_argv = ['codex', 'exec', '--ignore-user-config', '--ignore-rules',
+      '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only',
+      '--disable', 'shell_tool', '--disable', 'hooks', '--disable', 'plugins',
+      '--disable', 'multi_agent_v2', '--enable', 'skip_host_skill_discovery',
+      '-c', 'approval_policy=never', '-c', 'web_search=disabled',
+      '-c', 'model_reasoning_effort=high', '--model', 'fixture-model',
+      '--color', 'never', '--json', '--output-last-message', '/fixture path/answer', '-']
+    raise 'wrong Codex argv' unless codex_argv(model, 'high', '/fixture path/answer') == expected_codex_argv
 
     message = { 'type' => 'assistant.message', 'data' => {
       'model' => model, 'toolRequests' => [], 'serverTools' => [], 'content' => answer, 'phase' => 'final_answer'
