@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
 import { TextDecoder } from 'node:util';
+import { isEditableSourcePath, isSourcePath, sourceProfiles } from './native_profile.ts';
 
 export type Route<P extends 'openai' | 'copilot' = 'openai' | 'copilot'> = Readonly<{
   provider: P;
@@ -32,7 +33,7 @@ export type Queue = Readonly<{
 
 export type Edit = Readonly<{ path: string; old: string | null; new: string }>;
 type Fields = Record<string, unknown>;
-const root = 'implementations/typescript/src/Maxxing/';
+const { root } = sourceProfiles.typescript;
 const maxDocumentBytes = 1024 * 1024;
 const maxSourceBytes = 256 * 1024;
 const maxPaths = 64;
@@ -146,8 +147,7 @@ function text(input: unknown, limit: number, label: string, allowEmpty = false):
 
 function path(input: unknown): string {
   const value = text(input, 256, 'path');
-  const name = value.slice(root.length);
-  if (!value.startsWith(root) || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*\.ts$/.test(name) || !name.endsWith('.ts')) {
+  if (!isSourcePath('typescript', value)) {
     invalid(`out-of-scope path ${JSON.stringify(value)}`);
   }
   return value;
@@ -157,9 +157,8 @@ function paths(input: unknown, min: number, seen: Set<string>, editable: boolean
   return Object.freeze(array(input, min, maxPaths, 'path').map(item => {
     const value = path(item);
     const folded = value.toLowerCase();
-    const name = folded.slice(root.toLowerCase().length);
     if (seen.has(folded)) invalid(`overlapping or case-aliased path ${value}`);
-    if (editable && (name === 'main.ts' || name.includes('fixture'))) invalid(`protected path ${value}`);
+    if (editable && !isEditableSourcePath('typescript', value)) invalid(`protected path ${value}`);
     seen.add(folded);
     return value;
   }));
@@ -304,6 +303,38 @@ export function goalHash(goal: Goal): string {
 export function validateContractsFixture(): void {
   const target = `${root}example.ts`;
   const alias = `${root}Example.ts`;
+  const goRoot = 'implementations/go/src/Maxxing/';
+  assert.equal(sourceProfiles.go.entry, 'main.go');
+  for (const [language, prefix, extension, otherPath] of [
+    ['typescript', root, '.ts', `${goRoot}example.go`],
+    ['go', goRoot, '.go', target],
+  ] as const) {
+    const example = `${prefix}example${extension}`;
+    const atLimit = `${prefix}${'a'.repeat(256 - prefix.length - extension.length)}${extension}`;
+    for (const valid of [example, atLimit]) {
+      assert.ok(isSourcePath(language, valid), valid);
+      assert.ok(isEditableSourcePath(language, valid), valid);
+    }
+    for (const invalidPath of [
+      otherPath, `${prefix}example${language === 'go' ? '.ts' : '.go'}`,
+      example.replace('Maxxing/', 'maxxing/'), `${prefix}example${extension.toUpperCase()}`,
+      `${prefix}../example${extension}`, `${prefix}sub/example${extension}`, `${prefix}sub\\example${extension}`,
+      `${example}\n`, `${prefix}example\n${extension}`, `${prefix}${extension}`,
+      `${prefix}caf\u00e9${extension}`, `${atLimit.slice(0, -extension.length)}a${extension}`,
+    ]) {
+      assert.equal(isSourcePath(language, invalidPath), false, JSON.stringify(invalidPath));
+      assert.equal(isEditableSourcePath(language, invalidPath), false, JSON.stringify(invalidPath));
+    }
+    const fixture = `${prefix}sampleFiXtUrE${extension}`;
+    assert.ok(isSourcePath(language, fixture));
+    assert.equal(isEditableSourcePath(language, fixture), false);
+  }
+  for (const entry of [`${root}main.ts`, `${root}MAIN.ts`]) {
+    assert.ok(isSourcePath('typescript', entry));
+    assert.equal(isEditableSourcePath('typescript', entry), false);
+  }
+  assert.ok(isSourcePath('go', `${goRoot}main.go`));
+  assert.ok(isEditableSourcePath('go', `${goRoot}main.go`));
   const manifest = {
     openAiCallsPerDay: 0,
     openAiBuilder: { provider: 'openai', model: 'openai-fixture', effort: 'low' },
