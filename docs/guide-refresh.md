@@ -42,6 +42,8 @@ C# currently recognizes previous landings from Git trailers. A disposable test c
 
 ## Go state handoff
 
-Run three bounded contracts in order. First admit private queue storage and hold its [canonical lock](../implementations/go/goals/state-lock.json). Then use that verified lock for [reservation publication and attempt receipts](../implementations/go/goals/state-followups.json), with a separate landing and replay for each. Run the real filesystem check for each boundary before asking for independent review. The executable can join the rotation after the native queue lands and replays a change.
+Run three bounded contracts in order. First admit private queue storage and hold its [canonical lock](../implementations/go/goals/state-lock.json). The first state adapter runs on macOS, where the predecessor runs the Go verifier. Other hosts return an error before state I/O. Then use that verified lock for [reservation publication and attempt receipts](../implementations/go/goals/state-followups.json), with a separate landing and replay for each. Run the real filesystem check for each boundary before asking for independent review. The executable can join the rotation after the native queue lands and replays a change.
+
+The queue state directory belongs to the local operator. Participating runners use the same lock and keep its file in place while any runner holds it. Each review checks the current contract and rechecks earlier guarantees affected by the diff. A blocked Go contract leaves the other languages free to work on their next guide proof.
 
 Read the [engine map](engine-map.md) to find where each implementation handles the contract, review and landing. The [first queue walkthrough](first-queue.md) shows how to inspect a real result.

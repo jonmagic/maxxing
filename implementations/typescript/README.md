@@ -48,4 +48,4 @@ Look for one line in the form `main <commit-id>`.
 
 ## Bootstrapping history
 
-Ruby landed the [TypeScript entry point](goals/bootstrap.json) at `610fa2a` and the [native engine](goals/engine.json) at `ecbc7f8`. The native TypeScript queue landed its own [help alias](goals/self-host.json) at `9335629` with sandboxed checks, independent review, and a fresh health check. The rebuilt runner replayed the goal with the branch still at that commit. TypeScript is now building the [Go handoff](goals/go-handoff.json).
+Ruby landed the [TypeScript entry point](goals/bootstrap.json) at `610fa2a` and the [native engine](goals/engine.json) at `ecbc7f8`. The native TypeScript queue landed its own [help alias](goals/self-host.json) at `9335629` with sandboxed checks, independent review, and a fresh health check. The rebuilt runner replayed the goal with the branch still at that commit. The [Go bootstrap queue](goals/go-handoff.json) records the earlier handoff. The current Go state work starts with [storage admission and locking](../go/goals/state-lock.json), then moves to [the ledger and attempt receipts](../go/goals/state-followups.json).
