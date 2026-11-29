@@ -3,6 +3,41 @@ import Foundation
 private let usage = "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
 
 #if os(macOS)
+private func fixtureCandidateRetry() throws {
+    enum Step: Equatable { case rejected, success, ineligible }
+    func check(_ enabled: Bool, _ script: [Step], calls expected: Int, result: Step) throws {
+        let rejection = NativeQueue.CandidateRejection(message: "scripted rejection", evidence: "scripted evidence")
+        var calls = 0
+        let actual: Step
+        do {
+            try NativeQueue.retryCandidate(enabled: enabled) { previous in
+                calls += 1
+                guard calls <= script.count,
+                      previous?.evidence == (calls == 1 ? nil : rejection.evidence) else {
+                    throw NativeQueue.Failure("Unexpected retry invocation or evidence.")
+                }
+                switch script[calls - 1] {
+                case .rejected: throw rejection
+                case .success: return
+                case .ineligible: throw NativeQueue.Failure("gate failed; see gate.json")
+                }
+            }
+            actual = .success
+        } catch is NativeQueue.CandidateRejection {
+            actual = .rejected
+        } catch let failure as NativeQueue.Failure where failure.message == "gate failed; see gate.json" {
+            actual = .ineligible
+        }
+        guard calls == expected, actual == result else {
+            throw NativeQueue.Failure("Expected \(expected) candidate calls and \(result); got \(calls) and \(actual).")
+        }
+    }
+    try check(false, [.rejected, .success], calls: 1, result: .rejected)
+    try check(true, [.rejected, .success], calls: 2, result: .success)
+    try check(true, [.rejected, .rejected, .success], calls: 2, result: .rejected)
+    try check(true, [.ineligible, .success], calls: 1, result: .ineligible)
+}
+
 private func fixtureCopilotContext() throws {
     for (provider, limit) in [("copilot", 72_000), ("openai", 48_000)] {
         let boundary = String(repeating: "\u{00E9}", count: limit / 2)
@@ -43,6 +78,14 @@ private func fixtureDisjointEdits() throws {
 func runSwiftCli(_ arguments: [String]) {
     switch arguments {
     #if os(macOS)
+    case ["--fixture-candidate-retry"]:
+        do {
+            try fixtureCandidateRetry()
+            print("PASS SwiftCandidateRetry")
+        } catch {
+            writeError("candidate retry fixture failed: \(error.localizedDescription)")
+            exit(1)
+        }
     case ["--fixture-copilot-context"]:
         do {
             try fixtureCopilotContext()
