@@ -60,11 +60,16 @@ internal static class Landing
             {
                 var verdict = await review(new ReviewInput(goal, diff, gateResult));
                 await File.WriteAllTextAsync(Path.Combine(attempt, "review.json"), verdict);
-                using var document = JsonDocument.Parse(verdict);
+                using var document = JsonDocument.Parse(verdict, new JsonDocumentOptions
+                {
+                    AllowDuplicateProperties = false,
+                });
                 var root = document.RootElement;
                 if (root.ValueKind != JsonValueKind.Object ||
-                    !root.EnumerateObject().Select(property => property.Name).SequenceEqual(["approved"]) ||
-                    root.GetProperty("approved").ValueKind != JsonValueKind.True)
+                    root.GetPropertyCount() != 2 ||
+                    !root.TryGetProperty("accept", out var decision) || decision.ValueKind != JsonValueKind.True ||
+                    !root.TryGetProperty("reason", out var reason) || reason.ValueKind != JsonValueKind.String ||
+                    string.IsNullOrWhiteSpace(reason.GetString()))
                 {
                     return "review-rejected";
                 }

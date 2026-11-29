@@ -13,7 +13,13 @@ internal static class SelfCheck
         RebaseAndRecover,
         FailedGate,
         RejectReview,
-        MalformedReview,
+        MissingReason,
+        BlankReason,
+        DuplicateDecision,
+        ExtraReviewField,
+        WrongReviewType,
+        TrailingReviewText,
+        LegacyReview,
         FailedHealth,
         StaleTip,
     }
@@ -26,7 +32,13 @@ internal static class SelfCheck
             await VerifyAsync(fixtures.FullName, Scenario.RebaseAndRecover, "landed");
             await VerifyAsync(fixtures.FullName, Scenario.FailedGate, "gate-failed");
             await VerifyAsync(fixtures.FullName, Scenario.RejectReview, "review-rejected");
-            await VerifyAsync(fixtures.FullName, Scenario.MalformedReview, "review-rejected");
+            await VerifyAsync(fixtures.FullName, Scenario.MissingReason, "review-rejected");
+            await VerifyAsync(fixtures.FullName, Scenario.BlankReason, "review-rejected");
+            await VerifyAsync(fixtures.FullName, Scenario.DuplicateDecision, "review-rejected");
+            await VerifyAsync(fixtures.FullName, Scenario.ExtraReviewField, "review-rejected");
+            await VerifyAsync(fixtures.FullName, Scenario.WrongReviewType, "review-rejected");
+            await VerifyAsync(fixtures.FullName, Scenario.TrailingReviewText, "review-rejected");
+            await VerifyAsync(fixtures.FullName, Scenario.LegacyReview, "review-rejected");
             await VerifyAsync(fixtures.FullName, Scenario.FailedHealth, "health-failed");
             await VerifyAsync(fixtures.FullName, Scenario.StaleTip, "advance-failed");
             await SelfCheckInference.RunAsync(fixtures.FullName);
@@ -98,9 +110,16 @@ internal static class SelfCheck
                 "The reviewer received an unverified candidate.");
             return Task.FromResult(scenario switch
             {
-                Scenario.RejectReview => """{"approved":false,"reason":"Fixture rejection"}""",
-                Scenario.MalformedReview => """{"approved":true,"approved":false}""",
-                _ => """{"approved":true}""",
+                Scenario.RejectReview => """{"accept":false,"reason":"Fixture rejection"}""",
+                Scenario.MissingReason => """{"accept":true}""",
+                Scenario.BlankReason => """{"accept":true,"reason":"\t\u00a0"}""",
+                Scenario.DuplicateDecision => """{"accept":true,"\u0061ccept":true,"reason":"Fixture acceptance"}""",
+                Scenario.ExtraReviewField => """{"accept":true,"reason":"Fixture acceptance","extra":null}""",
+                Scenario.WrongReviewType => """{"accept":"true","reason":"Fixture acceptance"}""",
+                Scenario.TrailingReviewText => """{"accept":true,"reason":"Fixture acceptance"} trailing""",
+                Scenario.LegacyReview => """{"approved":true}""",
+                Scenario.RebaseAndRecover => """{"reason":"Fixture acceptance","accept":true}""",
+                _ => """{"accept":true,"reason":"Fixture acceptance"}""",
             });
         }
 
