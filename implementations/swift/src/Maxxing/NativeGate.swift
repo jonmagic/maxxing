@@ -7,7 +7,7 @@ extension NativeQueue {
     private static let sandbox = """
         (version 1)
         (deny default)
-        (allow process-exec sysctl-read)
+        (allow sysctl-read)
         (if (string=? (param "FORK") "1") (allow process-fork))
         (allow process-info* signal (target same-sandbox))
         (allow mach-lookup (global-name "com.apple.system.logger"))
@@ -65,27 +65,48 @@ extension NativeQueue {
         return bytes.dropLast().last == 13 && bytes.dropLast(2).elementsEqual(expected.utf8)
     }
 
+    private static let rubyRoot = "implementations/ruby/src/Maxxing"
+    private static let rubyInterpreter = "/usr/bin/ruby"
+    private static let rubyGit = "/Library/Developer/CommandLineTools/usr/bin/git"
+
+    private static func pathComponents<S: StringProtocol>(_ path: S) -> [String] {
+        path.utf8.split(separator: 0x2F, omittingEmptySubsequences: false)
+            .map { String(decoding: $0, as: UTF8.self) }
+    }
+
     static func indexedSwiftSources(_ index: String) throws -> [String] {
-        let root = project.split(separator: "/")
+        try indexedSources(index, under: project, suffix: ".swift", language: "Swift")
+    }
+
+    static func indexedRubySources(_ index: String) throws -> [String] {
+        try indexedSources(index, under: rubyRoot, suffix: ".rb", language: "Ruby")
+    }
+
+    private static func indexedSources(_ index: String, under directory: String, suffix: String,
+                                       language: String) throws -> [String] {
+        let root = pathComponents(directory)
         let locale = Locale(identifier: "en_US_POSIX")
-        func folded(_ value: Substring) -> String {
+        func folded(_ value: String) -> String {
             value.folding(options: [.caseInsensitive, .widthInsensitive], locale: locale)
                 .precomposedStringWithCanonicalMapping
         }
         var sources: [String] = []
         var spellings: [String: Data] = [:]
         for path in try checkedGitPaths(index) {
-            let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+            let parts = pathComponents(path)
+            guard parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." }) else {
+                throw Failure("Invalid Git path component: \(path)")
+            }
             var depth = 0
             for (actual, expected) in zip(parts, root) {
                 guard folded(actual) == folded(expected) else { break }
                 guard actual.utf8.elementsEqual(expected.utf8) else {
-                    throw Failure("Aliased Swift source directory in the index: \(path)")
+                    throw Failure("Aliased \(language) source directory in the index: \(path)")
                 }
                 depth += 1
             }
             if depth == parts.count, depth <= root.count {
-                throw Failure("Swift source directory has a file in place of an ancestor: \(path)")
+                throw Failure("\(language) source directory has a file in place of an ancestor: \(path)")
             }
             guard depth == root.count else { continue }
             if parts.count > root.count {
@@ -94,31 +115,31 @@ extension NativeQueue {
                     let key = prefix.map(folded).joined(separator: "/")
                     let spelling = Data(prefix.joined(separator: "/").utf8)
                     if let existing = spellings.updateValue(spelling, forKey: key), existing != spelling {
-                        throw Failure("Aliased path in the Swift source index: \(path)")
+                        throw Failure("Aliased path in the \(language) source index: \(path)")
                     }
                     guard spellings.count <= 10_000 else { throw Failure("Git path verification exceeds 10000 entries.") }
                 }
             }
-            if parts.count > root.count, parts.last?.hasSuffix(".swift") == true {
+            if parts.count > root.count, parts.last?.utf8.suffix(suffix.utf8.count).elementsEqual(suffix.utf8) == true {
                 sources.append(parts.dropFirst(root.count).joined(separator: "/"))
             }
         }
         return sources.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
     }
 
-    private static func exactSnapshotSource(_ relative: String, under root: URL) throws -> String {
-        let components = relative.split(separator: "/", omittingEmptySubsequences: false)
+    private static func exactSnapshotSource(_ relative: String, under root: URL, language: String = "Swift") throws -> String {
+        let components = pathComponents(relative)
         var current = root
         for (index, part) in components.enumerated() {
             let name = String(part)
             guard !name.isEmpty, name != ".", name != "..",
                   try files.contentsOfDirectory(atPath: current.path).contains(where: { $0.utf8.elementsEqual(name.utf8) }) else {
-                throw Failure("Indexed Swift source missing from snapshot: \(relative)")
+                throw Failure("Indexed \(language) source missing from snapshot: \(relative)")
             }
             current.appendPathComponent(name)
             let mode = index == components.count - 1 ? S_IFREG : S_IFDIR
             guard let info = try entry(current), info.st_mode & S_IFMT == mode else {
-                throw Failure("Nonregular or symlinked Swift source path: \(relative)")
+                throw Failure("Nonregular or symlinked \(language) source path: \(relative)")
             }
         }
         return current.path
@@ -224,9 +245,9 @@ extension NativeQueue {
         try files.removeItem(at: root)
     }
 
-    private static func checkedGitPaths(_ indexed: String) throws -> [Substring] {
+    private static func checkedGitPaths(_ indexed: String) throws -> [String] {
         guard indexed.utf8.count <= 1_048_576 else { throw Failure("Git path listing exceeds the verification limit.") }
-        let paths = indexed.split(separator: "\0")
+        let paths = indexed.utf8.split(separator: 0).map { String(decoding: $0, as: UTF8.self) }
         guard paths.count <= 10_000 else { throw Failure("Git path verification exceeds 10000 entries.") }
         for path in paths {
             let depth = path.utf8.reduce(1) { count, byte in count + (byte == 0x2F ? 1 : 0) }
@@ -248,7 +269,7 @@ extension NativeQueue {
             }
             for bytes in paths {
                 let path = String(decoding: bytes, as: UTF8.self)
-                let components = path.split(separator: "/", omittingEmptySubsequences: false)
+                let components = pathComponents(path)
                 guard components.count <= 64 else { throw Failure("Git path verification exceeds 64 directory levels.") }
                 var url = volume
                 var prefix = ""
@@ -316,32 +337,140 @@ extension NativeQueue {
         return total
     }
 
-    private static func snapshot(_ repository: URL, revision: String, tree: URL) throws -> [String] {
-        let listing = try git(repository, ["ls-tree", "-r", "-z", revision, "--"])
+    private static func snapshot(_ repository: URL, revision: String, tree: URL, ruby: Bool = false) throws -> [String] {
+        let listing = try NativeCommand.gitData(directory: repository, arguments: ["ls-tree", "-r", "-z", revision, "--"])
         var records: [Data: [Substring]] = [:]
         var paths: [String] = []
-        for record in listing.split(separator: "\0") {
-            guard let tab = record.firstIndex(of: "\t") else { throw Failure("Malformed Git tree record.") }
-            let path = String(record[record.index(after: tab)...])
+        for record in listing.split(separator: 0) {
+            guard let tab = record.firstIndex(of: 9),
+                  let header = String(bytes: record[..<tab], encoding: .utf8),
+                  let path = String(bytes: record[record.index(after: tab)...], encoding: .utf8) else {
+                throw Failure("Malformed Git tree record.")
+            }
             paths.append(path)
-            records[Data(path.utf8)] = record[..<tab].split(separator: " ")
+            guard records.updateValue(header.split(separator: " "), forKey: Data(path.utf8)) == nil else {
+                throw Failure("Duplicate Git tree path: \(path)")
+            }
         }
-        let tracked = try indexedSwiftSources(paths.joined(separator: "\0"))
-        guard !tracked.isEmpty else { throw Failure("No Swift sources in the verified tree.") }
+        let index = paths.joined(separator: "\0")
+        let directory = ruby ? rubyRoot : project
+        let language = ruby ? "Ruby" : "Swift"
+        let tracked = try ruby ? indexedRubySources(index) : indexedSwiftSources(index)
+        if ruby {
+            guard tracked.contains(where: { $0.utf8.elementsEqual("main.rb".utf8) }) else {
+                throw Failure("No Ruby main.rb in the verified tree.")
+            }
+            try verifyGitPathAliases(index, authorized: [])
+        } else {
+            guard !tracked.isEmpty else { throw Failure("No Swift sources in the verified tree.") }
+        }
         var remaining = maxSnapshotBytes
         return try tracked.map { relative in
-            let path = project + "/" + relative
+            let path = directory + "/" + relative
             guard let fields = records[Data(path.utf8)], fields.count == 3, fields[1] == "blob",
                   fields[0] == "100644" || fields[0] == "100755" else {
-                throw Failure("Invalid indexed Swift source: \(path)")
+                throw Failure("Invalid indexed \(language) source: \(path)")
             }
             let file = tree.appendingPathComponent(path)
             try files.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             let contents = try readSourceBlob(repository, object: String(fields[2]), limit: min(maxSourceBytes, remaining))
             remaining -= contents.count
             try contents.write(to: file, options: .withoutOverwriting)
-            return try exactSnapshotSource(path, under: tree)
+            return try exactSnapshotSource(path, under: tree, language: language)
         }
+    }
+
+    private struct RubyGateCommand {
+        let args: [String]
+        let expected: String?
+        let allowFork: Bool
+
+        var policy: String {
+            let executables = allowFork ? [rubyInterpreter, rubyGit] : [rubyInterpreter]
+            let rules = executables.map { "(allow process-exec (literal \"\($0)\"))" }
+            return sandbox + "\n" + rules.joined(separator: "\n")
+        }
+    }
+
+    private static func rubyCommands(sources: [String], main: String, checks: [Check]) -> [RubyGateCommand] {
+        let syntax = sources.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }.map {
+            RubyGateCommand(args: ["--disable=gems", "-c", $0], expected: nil, allowFork: false)
+        }
+        return syntax + [RubyGateCommand(args: ["--disable=gems", main, "selfcheck"],
+                                        expected: "PASS RubyGitFixture\nselfcheck passed", allowFork: true)] + checks.map {
+            RubyGateCommand(args: ["--disable=gems", main] + $0.args, expected: $0.expectedOutput, allowFork: false)
+        }
+    }
+
+    static func fixtureRubyGate() throws {
+        let combining = "\u{0301}nested/a.rb"
+        let prefix = "implementations/ruby/src/Maxxing/"
+        let index = [prefix + combining, prefix + "main.rb", prefix + "notes.txt", prefix + "A.rb"].joined(separator: "\0")
+        let sources = try indexedRubySources(index)
+        let absent = try indexedRubySources("README.md")
+        guard sources.map({ Data($0.utf8) }) == ["A.rb", "main.rb", combining].map({ Data($0.utf8) }),
+              absent.isEmpty else { throw Failure("Unexpected indexed Ruby source selection.") }
+        for invalid in ["implementations/ruby/src", "implementations/ruby/src/maxxing/main.rb",
+                        prefix + "a.rb\0" + prefix + "A.rb", prefix + "../main.rb"] {
+            do { _ = try indexedRubySources(invalid) }
+            catch is Failure { continue }
+            throw Failure("Invalid Ruby index accepted: \(invalid)")
+        }
+        let commands = rubyCommands(sources: Array(sources.reversed()), main: "main.rb",
+                                    checks: [Check(args: ["lookup", "two words"], expectedOutput: "exact output")])
+        let rubyRule = #"(allow process-exec (literal "/usr/bin/ruby"))"#
+        let gitRule = #"(allow process-exec (literal "/Library/Developer/CommandLineTools/usr/bin/git"))"#
+        guard commands.map(\.args) == [["--disable=gems", "-c", "A.rb"], ["--disable=gems", "-c", "main.rb"],
+                                      ["--disable=gems", "-c", combining], ["--disable=gems", "main.rb", "selfcheck"],
+                                      ["--disable=gems", "main.rb", "lookup", "two words"]],
+              commands.map(\.expected) == [nil, nil, nil, "PASS RubyGitFixture\nselfcheck passed", "exact output"],
+              commands.map(\.allowFork) == [false, false, false, true, false],
+              commands.map({ $0.policy.components(separatedBy: "\n").filter { $0.contains("process-exec") } }) ==
+                [[rubyRule], [rubyRule], [rubyRule], [rubyRule, gitRule], [rubyRule]] else {
+            throw Failure("Unexpected Ruby gate command or sandbox policy.")
+        }
+    }
+
+    static func verifyRuby(_ repository: URL, tree: String, checks: [Check], evidence: URL, name: String) throws -> [GateResult] {
+        var results: [GateResult] = []
+        do {
+            let root = try createScratchRoot(prefix: "maxxing-ruby-gate-")
+            var mounts: [(URL, URL)] = []
+            let run = Result {
+                let snapshotRoot = root.appendingPathComponent("tree", isDirectory: true)
+                let temp = root.appendingPathComponent("tmp", isDirectory: true)
+                for directory in [snapshotRoot, temp] {
+                    try files.createDirectory(at: directory, withIntermediateDirectories: false)
+                }
+                let revision = try git(repository, ["rev-parse", "--verify", "--end-of-options", tree + "^{tree}"])
+                    .trimmingCharacters(in: .newlines)
+                let sources = try snapshot(repository, revision: revision, tree: snapshotRoot, ruby: true)
+                let main = try exactSnapshotSource(rubyRoot + "/main.rb", under: snapshotRoot, language: "Ruby")
+                let processLimit = try gateProcessLimit(in: snapshotRoot)
+                for command in rubyCommands(sources: sources, main: main, checks: checks) {
+                    let passed = try withCommandScratch(build: nil, under: temp, mounts: &mounts) { scratch in
+                        let result = try runGateCommand(rubyInterpreter, args: command.args, expected: command.expected,
+                            directory: snapshotRoot, readRoot: snapshotRoot, scratch: scratch, allowFork: command.allowFork,
+                            compile: false, processLimit: processLimit, policy: command.policy, repository: repository,
+                            state: nil, path: "/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin")
+                        results.append(result)
+                        return result.exitCode == 0 && !result.contractMismatch
+                    }
+                    if !passed { break }
+                }
+            }
+            try removeScratchRoot(root, mounts: mounts)
+            try run.get()
+        } catch {
+            try save(results, name, evidence)
+            try save(error.localizedDescription, name + "-error", evidence)
+            throw error
+        }
+        try save(results, name, evidence)
+        guard let last = results.last, last.exitCode == 0, !last.contractMismatch else {
+            throw Failure("\(name) failed; see \(name).json.")
+        }
+        return results
     }
 
     private static func createScratchRoot(prefix: String) throws -> URL {
@@ -430,45 +559,58 @@ extension NativeQueue {
                 (probe, [previous.path, sources[0]] + privatePaths.map(\.path) + aliases, "PASS SwiftGateIsolation", tree, false, nil),
                 (sandboxTest, [], expectedCandidateFixtures, tree, false, nil)
             ] + checks.map { (binary, $0.args, Optional($0.expectedOutput), tree, false, nil) }
-            let processes = try NativeCommand.run(directory: tree, executable: "/bin/ps",
-                arguments: ["-U", String(geteuid()), "-o", "pid="], environment: ["PATH": "/usr/bin:/bin"])
-            guard processes.exitCode == 0 else { throw Failure("Cannot count gate processes.") }
-            let processLimit = String(processes.output.split(separator: "\n").count + 32)
+            let processLimit = try gateProcessLimit(in: tree)
             for (executable, args, expected, readRoot, allowFork, compileDirectory) in commands {
                 let passed = try withCommandScratch(build: compileDirectory, under: temp, mounts: &mounts) { scratch in
-                    let environment = ["PATH": tools + "/usr/bin:/usr/bin:/bin",
-                                       "HOME": scratch.path, "TMPDIR": scratch.path]
-                    let limit = executable == compiler ? "65536" : "4096"
-                    let metadata = ancestorMetadata(for: [readRoot.path, scratch.path, executable])
-                    let privateStorage = "\n" + #"(deny file-read* (subpath (param "GIT_STORE")) (subpath (param "STATE")))"#
-                    let sandboxArgs = ["-D", "READ=" + readRoot.path, "-D", "WRITE=" + scratch.path,
-                                       "-D", "FORK=" + (allowFork ? "1" : "0"), "-D", "BINARY=" + executable,
-                                       "-D", "GIT_STORE=" + repository.path, "-D", "STATE=" + state.path,
-                                       "-D", "COMPILE=" + (executable == compiler ? "1" : "0")] +
-                        metadata.parameters + ["-p", sandbox + metadata.rules + privateStorage, executable] + args
-                    let result = try NativeCommand.run(directory: tree, executable: "/bin/bash",
-                        arguments: ["-c", supervisedCommand, "maxxing-gate", limit, processLimit,
-                                    "/usr/bin/sandbox-exec"] + sandboxArgs,
-                        environment: environment, timeout: 90,
-                        checkResources: { pid in
-                            try checkMemory(pid, limit: executable == compiler ? 2_147_483_648 : 268_435_456)
-                        })
-                    let stdout = String(validating: result.outputData, as: UTF8.self)
-                    let stderr = String(validating: result.errorData, as: UTF8.self)
-                    let mismatch = result.terminationReason != nil || stdout == nil ||
-                        (expected.map { !stdoutMatches(result.output, expected: $0) } ?? false)
-                    results.append(GateResult(exitCode: result.exitCode, output: result.output,
-                                              error: result.error, contractMismatch: mismatch,
-                                              stdoutBase64: stdout == nil ? result.outputData.base64EncodedString() : nil,
-                                              stderrBase64: stderr == nil ? result.errorData.base64EncodedString() : nil,
-                                              terminationReason: result.terminationReason))
-                    return result.exitCode == 0 && !mismatch
+                    let result = try runGateCommand(executable, args: args, expected: expected, directory: tree,
+                        readRoot: readRoot, scratch: scratch, allowFork: allowFork, compile: executable == compiler,
+                        processLimit: processLimit, policy: sandbox + "\n(allow process-exec)", repository: repository,
+                        state: state, path: tools + "/usr/bin:/usr/bin:/bin")
+                    results.append(result)
+                    return result.exitCode == 0 && !result.contractMismatch
                 }
                 if !passed { break }
             }
         }
         try removeScratchRoot(root, mounts: mounts)
         try result.get()
+    }
+
+    private static func gateProcessLimit(in directory: URL) throws -> String {
+        let processes = try NativeCommand.run(directory: directory, executable: "/bin/ps",
+            arguments: ["-U", String(geteuid()), "-o", "pid="], environment: ["PATH": "/usr/bin:/bin"])
+        guard processes.exitCode == 0 else { throw Failure("Cannot count gate processes.") }
+        return String(processes.output.split(separator: "\n").count + 32)
+    }
+
+    private static func runGateCommand(_ executable: String, args: [String], expected: String?, directory: URL,
+        readRoot: URL, scratch: URL, allowFork: Bool, compile: Bool, processLimit: String, policy: String,
+        repository: URL, state: URL?, path: String) throws -> GateResult {
+        let environment = ["PATH": path, "HOME": scratch.path, "TMPDIR": scratch.path]
+        let metadata = ancestorMetadata(for: [readRoot.path, scratch.path, executable])
+        var privateStorage = "\n" + #"(deny file-read* (subpath (param "GIT_STORE")))"#
+        var sandboxArgs = ["-D", "READ=" + readRoot.path, "-D", "WRITE=" + scratch.path,
+                           "-D", "FORK=" + (allowFork ? "1" : "0"), "-D", "BINARY=" + executable,
+                           "-D", "GIT_STORE=" + repository.path, "-D", "COMPILE=" + (compile ? "1" : "0")]
+        if let state {
+            sandboxArgs += ["-D", "STATE=" + state.path]
+            privateStorage += "\n" + #"(deny file-read* (subpath (param "STATE")))"#
+        }
+        sandboxArgs += metadata.parameters + ["-p", policy + metadata.rules + privateStorage, executable] + args
+        let result = try NativeCommand.run(directory: directory, executable: "/bin/bash",
+            arguments: ["-c", supervisedCommand, "maxxing-gate", compile ? "65536" : "4096", processLimit,
+                        "/usr/bin/sandbox-exec"] + sandboxArgs,
+            environment: environment, timeout: 90,
+            checkResources: { pid in try checkMemory(pid, limit: compile ? 2_147_483_648 : 268_435_456) })
+        let stdout = String(validating: result.outputData, as: UTF8.self)
+        let stderr = String(validating: result.errorData, as: UTF8.self)
+        let mismatch = result.terminationReason != nil || stdout == nil ||
+            (expected.map { !stdoutMatches(stdout ?? "", expected: $0) } ?? false)
+        return GateResult(exitCode: result.exitCode, output: result.output, error: result.error,
+                          contractMismatch: mismatch,
+                          stdoutBase64: stdout == nil ? result.outputData.base64EncodedString() : nil,
+                          stderrBase64: stderr == nil ? result.errorData.base64EncodedString() : nil,
+                          terminationReason: result.terminationReason)
     }
 }
 #endif

@@ -128,6 +128,14 @@ private func fixtureDisjointEdits() throws {
 func runSwiftCli(_ arguments: [String]) {
     switch arguments {
     #if os(macOS)
+    case ["--fixture-ruby-gate"]:
+        do {
+            try NativeQueue.fixtureRubyGate()
+            print("PASS SwiftRubyGate")
+        } catch {
+            writeError("Ruby gate fixture failed: \(error.localizedDescription)")
+            exit(1)
+        }
     case ["--fixture-scoped-guides"]:
         do {
             try fixtureScopedGuides()
