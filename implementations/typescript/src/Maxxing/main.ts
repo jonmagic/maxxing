@@ -92,6 +92,16 @@ async function main(args: string[]): Promise<number> {
           console.error(`native contracts fixture failed: ${error instanceof Error ? error.message : String(error)}`);
           return 1;
         }
+      case '--fixture-native-state':
+        try {
+          const { validateStateFixture } = await import('./native_state.ts');
+          validateStateFixture();
+          console.log('PASS TypeScriptNativeState');
+          return 0;
+        } catch (error) {
+          console.error(`native state fixture failed: ${error instanceof Error ? error.message : String(error)}`);
+          return 1;
+        }
       case '--fixture-native-inference':
         try {
           const { validateInferenceFixture } = await import('./native_inference.ts');
