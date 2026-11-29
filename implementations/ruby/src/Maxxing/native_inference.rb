@@ -180,6 +180,18 @@ module NativeInference
           raise Error, 'invalid terminal Copilot result'
         end
         terminal = true
+      when 'assistant.reasoning'
+        data = event['data']
+        ids = %w[reasoningId turnId apiCallId]
+        flags = %w[rte isByok]
+        unless data.is_a?(Hash) && data['content'].is_a?(String) && data['model'] == model &&
+               (data.keys - (%w[content model] + ids + flags)).empty? &&
+               ids.all? { |key| !data.key?(key) || data[key].is_a?(String) } &&
+               flags.all? { |key| !data.key?(key) || [true, false].include?(data[key]) } &&
+               event['is_error'] != true
+          raise Error, 'invalid Copilot reasoning event'
+        end
+        next
       when 'assistant.message'
         data = event['data']
         unless data.is_a?(Hash) && data['model'] == model && data['toolRequests'] == [] &&
@@ -242,8 +254,27 @@ module NativeInference
     before = %w[session.start session.info session.mcp_servers_loaded session.tools_updated
       instruction.update user.message assistant.turn_start model.call_start model.call_finished].map { |type| { 'type' => type, 'data' => {} } }
     after = %w[model.call_final_result assistant.turn_end session.usage_checkpoint assistant.idle result].map { |type| { 'type' => type, 'data' => {} } }
-    transcript = before + [empty, message] + after
+    reasoning_data = { 'content' => 'Preparing the answer.', 'model' => model }
+    reasoning_event = { 'type' => 'assistant.reasoning', 'data' => reasoning_data }
+    full_reasoning = reasoning_event.merge('data' => reasoning_data.merge(
+      'reasoningId' => 'reasoning', 'turnId' => 'turn', 'apiCallId' => 'call', 'rte' => true, 'isByok' => false
+    ))
+    transcript = before + [empty, full_reasoning, message, reasoning_event] + after
     raise 'wrong Copilot answer bytes' unless parse_copilot(fixture_jsonl(transcript), model) == answer.b
+
+    invalid_reasoning_data = [nil, [], reasoning_data.reject { |key, _| key == 'model' }]
+    [{ 'content' => [] }, { 'model' => 'wrong' }, { 'reasoningId' => nil }, { 'turnId' => 1 },
+     { 'apiCallId' => false }, { 'rte' => 'true' }, { 'isByok' => 0 }, { 'toolRequests' => [] },
+     { 'serverTools' => { 'provider' => 'openai' } }, { 'is_error' => true }, { 'extra' => nil }].each do |fields|
+      invalid_reasoning_data << reasoning_data.merge(fields)
+    end
+    invalid_reasoning_data.each do |data|
+      fixture_reject { parse_copilot(fixture_jsonl([reasoning_event.merge('data' => data), message] + after), model) }
+    end
+    fixture_reject { parse_copilot(fixture_jsonl([reasoning_event.merge('is_error' => true), message] + after), model) }
+    fixture_reject { parse_copilot(fixture_jsonl([reasoning_event]), model) }
+    fixture_reject { parse_copilot(fixture_jsonl([reasoning_event] + after), model) }
+    fixture_reject { parse_copilot(fixture_jsonl(transcript + [reasoning_event]), model) }
     unphased = message.merge('data' => message.fetch('data').reject { |key, _| key == 'phase' })
     raise 'wrong unphased Copilot answer' unless parse_copilot(fixture_jsonl([unphased]), model) == answer.b
     provider_final = <<~'JSONL'
