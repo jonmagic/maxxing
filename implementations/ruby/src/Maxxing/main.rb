@@ -24,10 +24,27 @@ rescue NativeGit::Error => error
   raise unless error.message.start_with?(prefix)
 end
 
+def selfcheck_command(directory)
+  require_relative 'native_command'
+  ruby = ['/usr/bin/ruby', '--disable=gems', '-e']
+  success = NativeCommand.run(ruby + ['exit 0'], chdir: directory, env: {})
+  raise 'Native command did not return a successful wait status' unless success.status&.success?
+
+  script = '$stdout.sync = $stderr.sync = true; STDOUT.write("out"); STDERR.write("err"); sleep 30'
+  result = NativeCommand.run(ruby + [script], chdir: directory, env: {}, timeout: 2,
+                             output_limit: 16, evidence: true)
+  unless result.stdout == 'out'.b && result.stderr == 'err'.b &&
+         result.termination == :timeout && result.status&.signaled? &&
+         result.status.termsig == Signal.list.fetch('KILL')
+    raise 'Native command did not retain bounded timeout evidence'
+  end
+end
+
 def selfcheck
   directory = File.join(File.realpath(ENV.fetch('TMPDIR', '/tmp')).b, unique_name('maxxing-ruby-'))
   Dir.mkdir(directory, 0700)
   begin
+    selfcheck_command(directory)
     NativeGit.run(directory, 'init', '--bare', '--quiet', '--template=',
                   '--initial-branch=main', '--object-format=sha1', '.')
     git = lambda do |*args, stdin: ''.b|
@@ -106,6 +123,9 @@ end
 
 usage = 'Usage: ruby main.rb {selfcheck|--fixture-native-contracts|--help|--version}'
 case ARGV
+when ['--fixture-native-gate']
+  require_relative 'native_gate'
+  NativeGate.fixture
 when ['--fixture-native-contracts']
   require_relative 'native_contracts'
   NativeContracts.fixture

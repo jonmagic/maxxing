@@ -1,9 +1,13 @@
 module NativeCommand
   Result = Struct.new(:stdout, :stderr, :status)
+  Evidence = Struct.new(:stdout, :stderr, :status, :termination)
+  GROUP_MARKER = 'MAXXING_NATIVE_GATE_GROUP'.freeze
   class TimeoutError < StandardError; end
   class OutputLimitError < StandardError; end
 
-  def self.run(argv, chdir:, env:, stdin: ''.b, timeout: 10, output_limit: 1024 * 1024)
+  def self.run(argv, chdir:, env:, stdin: ''.b, timeout: 10, output_limit: 1024 * 1024,
+               rlimit_fsize: nil, rlimit_nproc: nil, evidence: false,
+               own_group: ENV[GROUP_MARKER] != 'inherit')
     unless timeout.is_a?(Numeric) && timeout.real? && timeout.finite? && timeout > 0
       raise ArgumentError, 'timeout must be positive and finite'
     end
@@ -16,6 +20,8 @@ module NativeCommand
     raise ArgumentError, 'deadline must be finite' unless deadline.finite?
 
     endpoints = []
+    status = nil
+    termination = nil
     begin
       input, writer = IO.pipe
       endpoints.concat([input, writer])
@@ -24,9 +30,12 @@ module NativeCommand
       stderr, child_stderr = IO.pipe
       endpoints.concat([stderr, child_stderr])
       endpoints.each(&:binmode)
-      pid = Process.spawn(env, [argv.first, argv.first], *argv.drop(1),
-                          chdir: chdir, unsetenv_others: true, pgroup: true,
-                          in: input, out: child_stdout, err: child_stderr)
+      options = { chdir: chdir, unsetenv_others: true, pgroup: own_group,
+                  in: input, out: child_stdout, err: child_stderr }
+      options[:rlimit_fsize] = rlimit_fsize unless rlimit_fsize.nil?
+      options[:rlimit_nproc] = rlimit_nproc unless rlimit_nproc.nil?
+      pid = Process.spawn(env, [argv.first, argv.first], *argv.drop(1), **options)
+      group = pid if own_group
       [input, child_stdout, child_stderr].each(&:close)
 
       captures = { stdout => ''.b, stderr => ''.b }
@@ -41,8 +50,9 @@ module NativeCommand
         if readers.empty? && writer.closed?
           waited = Process.waitpid2(pid, Process::WNOHANG)
           if waited
+            status = waited.last
             pid = nil
-            return Result.new(captures.fetch(stdout), captures.fetch(stderr), waited.last)
+            break
           end
           sleep [remaining, 0.01].min
           next
@@ -60,10 +70,10 @@ module NativeCommand
           when :wait_readable
             next
           else
-            remaining_output -= chunk.bytesize
-            raise OutputLimitError, 'command output limit exceeded' if remaining_output < 0
-
-            captures.fetch(stream) << chunk
+            kept = [remaining_output, chunk.bytesize].min
+            captures.fetch(stream) << chunk.byteslice(0, kept)
+            remaining_output -= kept
+            raise OutputLimitError, 'command output limit exceeded' if kept < chunk.bytesize
           end
         end
 
@@ -79,20 +89,42 @@ module NativeCommand
           end
         end
       end
+    rescue TimeoutError, OutputLimitError => error
+      raise unless evidence
+
+      termination = error.is_a?(TimeoutError) ? :timeout : :output_limit
     ensure
       begin
-        if pid
-          begin
-            Process.kill('KILL', -pid)
-          rescue Errno::ESRCH
-            # The process group has already exited.
-          ensure
-            Process.waitpid(pid)
+        # An owned group can outlive the direct child and its pipes.
+        target = group ? -group : pid
+        begin
+          Process.kill('KILL', target) if target
+        rescue Errno::ESRCH
+          # The process or group already exited.
+        ensure
+          status = Process.waitpid2(pid).last if pid
+        end
+        if termination
+          readers.each do |stream|
+            while remaining_output.positive?
+              chunk = stream.read_nonblock([16_384, remaining_output].min, exception: false)
+              break unless chunk.is_a?(String)
+
+              captures.fetch(stream) << chunk
+              remaining_output -= chunk.bytesize
+            end
           end
         end
       ensure
         endpoints.each { |io| io.close unless io.closed? }
       end
+    end
+
+    if evidence
+      Evidence.new(captures.fetch(stdout), captures.fetch(stderr), status,
+                   termination || (status.signaled? ? :signal : :exit))
+    else
+      Result.new(captures.fetch(stdout), captures.fetch(stderr), status)
     end
   end
 end
