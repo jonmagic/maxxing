@@ -82,6 +82,16 @@ async function main(args: string[]): Promise<number> {
           console.error(`native command fixture failed: ${error instanceof Error ? error.message : String(error)}`);
           return 1;
         }
+      case '--fixture-native-contracts':
+        try {
+          const { validateContractsFixture } = await import('./native_contracts.ts');
+          validateContractsFixture();
+          console.log('PASS TypeScriptNativeContracts');
+          return 0;
+        } catch (error) {
+          console.error(`native contracts fixture failed: ${error instanceof Error ? error.message : String(error)}`);
+          return 1;
+        }
       case '--fixture-native-inference':
         try {
           const { validateInferenceFixture } = await import('./native_inference.ts');

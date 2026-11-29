@@ -1,0 +1,346 @@
+import { strict as assert } from 'node:assert';
+import { createHash } from 'node:crypto';
+import { TextDecoder } from 'node:util';
+
+export type Route<P extends 'openai' | 'copilot' = 'openai' | 'copilot'> = Readonly<{
+  provider: P;
+  model: string;
+  effort: string;
+}>;
+
+type Check = Readonly<{ args: readonly string[]; expectedOutput: string }>;
+
+export type Goal = Readonly<{
+  id: string;
+  ambitionId: string;
+  title: string;
+  body: string;
+  language: 'typescript';
+  editableFiles: readonly string[];
+  contextFiles: readonly string[];
+  checks: readonly Check[];
+}>;
+
+export type Queue = Readonly<{
+  openAiCallsPerDay: number;
+  retryFailedCandidate: boolean;
+  openAiBuilder: Route<'openai'>;
+  copilotBuilder: Route<'copilot'>;
+  copilotReviewer: Route<'copilot'>;
+  goals: readonly Goal[];
+}>;
+
+export type Edit = Readonly<{ path: string; old: string | null; new: string }>;
+type Fields = Record<string, unknown>;
+const root = 'implementations/typescript/src/Maxxing/';
+const maxDocumentBytes = 1024 * 1024;
+const maxSourceBytes = 256 * 1024;
+const maxPaths = 64;
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function invalid(detail: string): never {
+  throw new Error(`Invalid native contract: ${detail}`);
+}
+
+function clean(value: string, limit: number, label: string): string {
+  if (value.includes('\0') || value.includes('\uFEFF') || /[\uD800-\uDFFF]/u.test(value) || Buffer.byteLength(value) > limit) {
+    invalid(`${label} contains invalid text or exceeds its byte limit`);
+  }
+  return value;
+}
+
+function decode(raw: Buffer, limit: number, label: string): string {
+  if (raw.length > limit) invalid(`${label} exceeds its byte limit`);
+  let value: string;
+  try {
+    value = decoder.decode(raw);
+  } catch (error) {
+    throw new Error(`Invalid native contract: ${label} is not UTF-8`, { cause: error });
+  }
+  if (!Buffer.from(value, 'utf8').equals(raw)) invalid(`${label} is not canonical UTF-8`);
+  return clean(value, limit, label);
+}
+
+function parseJson(source: string): unknown {
+  clean(source, maxDocumentBytes, 'JSON');
+  let next = 0;
+  const stringToken = /"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
+  const primitive = /(?:true|false|null|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)/y;
+  const whitespace = /[ \t\r\n]*/y;
+
+  function skip(): void {
+    whitespace.lastIndex = next;
+    whitespace.exec(source);
+    next = whitespace.lastIndex;
+  }
+
+  function string(): string {
+    stringToken.lastIndex = next;
+    const match = stringToken.exec(source);
+    if (!match) invalid('malformed JSON string');
+    next = stringToken.lastIndex;
+    return clean(JSON.parse(match[0]), maxDocumentBytes, 'JSON string');
+  }
+
+  function value(depth: number): unknown {
+    if (depth > 32) invalid('JSON nesting exceeds its limit');
+    skip();
+    const token = source[next];
+    if (token === '"') return string();
+    if (token === '[' || token === '{') {
+      next++;
+      skip();
+      const end = token === '[' ? ']' : '}';
+      const items: unknown[] = [];
+      const fields: Fields = Object.create(null);
+      if (source[next] !== end) {
+        while (true) {
+          if (token === '{') {
+            const key = string();
+            if (Object.hasOwn(fields, key)) invalid(`duplicate JSON key ${JSON.stringify(key)}`);
+            skip();
+            if (source[next++] !== ':') invalid('expected JSON colon');
+            fields[key] = value(depth + 1);
+          } else {
+            items.push(value(depth + 1));
+          }
+          skip();
+          if (source[next] === end) break;
+          if (source[next++] !== ',') invalid('expected JSON separator');
+          skip();
+        }
+      }
+      next++;
+      return token === '[' ? items : fields;
+    }
+    primitive.lastIndex = next;
+    const match = primitive.exec(source);
+    if (!match) invalid('expected JSON value');
+    next = primitive.lastIndex;
+    return JSON.parse(match[0]);
+  }
+
+  const result = value(0);
+  skip();
+  if (next !== source.length) invalid('trailing JSON data');
+  return result;
+}
+
+function object(input: unknown, required: readonly string[], optional: readonly string[] = []): Fields {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) invalid('expected an object');
+  const fields = input as Fields;
+  for (const key of required) if (!Object.hasOwn(fields, key)) invalid(`missing field ${key}`);
+  for (const key of Object.keys(fields)) if (!required.includes(key) && !optional.includes(key)) invalid(`unexpected field ${key}`);
+  return fields;
+}
+
+function array(input: unknown, min: number, max: number, label: string): readonly unknown[] {
+  if (!Array.isArray(input) || input.length < min || input.length > max) invalid(`invalid ${label} count`);
+  return input;
+}
+
+function text(input: unknown, limit: number, label: string, allowEmpty = false): string {
+  if (typeof input !== 'string' || (!allowEmpty && !input.trim())) invalid(`expected ${label} text`);
+  return clean(input, limit, label);
+}
+
+function path(input: unknown): string {
+  const value = text(input, 256, 'path');
+  const name = value.slice(root.length);
+  if (!value.startsWith(root) || !/^[A-Za-z0-9_][A-Za-z0-9_.-]*\.ts$/.test(name) || !name.endsWith('.ts')) {
+    invalid(`out-of-scope path ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function paths(input: unknown, min: number, seen: Set<string>, editable: boolean): readonly string[] {
+  return Object.freeze(array(input, min, maxPaths, 'path').map(item => {
+    const value = path(item);
+    const folded = value.toLowerCase();
+    const name = folded.slice(root.toLowerCase().length);
+    if (seen.has(folded)) invalid(`overlapping or case-aliased path ${value}`);
+    if (editable && (name === 'main.ts' || name.includes('fixture'))) invalid(`protected path ${value}`);
+    seen.add(folded);
+    return value;
+  }));
+}
+
+function route<P extends 'openai' | 'copilot'>(input: unknown, provider: P): Route<P> {
+  const fields = object(input, ['provider', 'model', 'effort']);
+  if (fields.provider !== provider) invalid(`expected ${provider} provider`);
+  return Object.freeze({ provider, model: text(fields.model, 128, 'model'), effort: text(fields.effort, 64, 'effort') });
+}
+
+function readGoal(input: unknown): Goal {
+  const fields = object(input, ['id', 'ambitionId', 'title', 'body', 'editableFiles', 'contextFiles', 'checks'], ['language']);
+  const language = fields.language === undefined ? 'typescript' : fields.language;
+  if (language !== 'typescript') invalid('expected typescript language');
+  const seen = new Set<string>();
+  return Object.freeze({
+    id: text(fields.id, 128, 'id'),
+    ambitionId: text(fields.ambitionId, 128, 'ambitionId'),
+    title: text(fields.title, 512, 'title'),
+    body: text(fields.body, 64 * 1024, 'body'),
+    language,
+    editableFiles: paths(fields.editableFiles, 1, seen, true),
+    contextFiles: paths(fields.contextFiles, 0, seen, false),
+    checks: Object.freeze(array(fields.checks, 1, 32, 'check').map(input => {
+      const check = object(input, ['args', 'expectedOutput']);
+      const args = Object.freeze(array(check.args, 0, 32, 'argument').map(arg => text(arg, 1024, 'argument', true)));
+      return Object.freeze({ args, expectedOutput: text(check.expectedOutput, 16 * 1024, 'expected output', true) });
+    })),
+  });
+}
+
+export function parseQueue(raw: Buffer): Queue {
+  const fields = object(parseJson(decode(raw, maxDocumentBytes, 'queue')), [
+    'openAiCallsPerDay', 'openAiBuilder', 'copilotBuilder', 'copilotReviewer', 'goals',
+  ], ['retryFailedCandidate']);
+  const { openAiCallsPerDay } = fields;
+  if (typeof openAiCallsPerDay !== 'number' || !Number.isInteger(openAiCallsPerDay) || openAiCallsPerDay < 0 || openAiCallsPerDay > 10) {
+    invalid('openAiCallsPerDay must be an integer from 0 to 10');
+  }
+  const retryFailedCandidate = fields.retryFailedCandidate === undefined ? false : fields.retryFailedCandidate;
+  if (typeof retryFailedCandidate !== 'boolean') invalid('retryFailedCandidate must be boolean');
+  const openAiBuilder = route(fields.openAiBuilder, 'openai');
+  const copilotBuilder = route(fields.copilotBuilder, 'copilot');
+  const copilotReviewer = route(fields.copilotReviewer, 'copilot');
+  if (copilotBuilder.model.trim().toLowerCase() === copilotReviewer.model.trim().toLowerCase()) invalid('Copilot models must be distinct');
+  const ids = new Set<string>();
+  const spellings = new Map<string, string>();
+  const goals = Object.freeze(array(fields.goals, 1, 128, 'goal').map(input => {
+    const goal = readGoal(input);
+    const id = goal.id.toLowerCase();
+    if (ids.has(id)) invalid(`duplicate goal ${goal.id}`);
+    ids.add(id);
+    for (const value of [...goal.editableFiles, ...goal.contextFiles]) {
+      const folded = value.toLowerCase();
+      const first = spellings.get(folded);
+      if (first === undefined) spellings.set(folded, value);
+      else if (first !== value) invalid(`case-aliased path ${value}; first spelling was ${first}`);
+    }
+    return goal;
+  }));
+  return Object.freeze({ openAiCallsPerDay, retryFailedCandidate, openAiBuilder, copilotBuilder, copilotReviewer, goals });
+}
+
+export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<string, Buffer>): ReadonlyMap<string, Buffer> {
+  const proposal = object(parseJson(reply), ['edits']);
+  const authorized = new Set(paths(goal.editableFiles, 1, new Set(), true));
+  const edits = array(proposal.edits, 1, maxPaths, 'edit').map(input => {
+    const fields = object(input, ['path', 'old', 'new']);
+    const target = path(fields.path);
+    if (!authorized.has(target)) invalid(`unauthorized edit path ${target}`);
+    const old = fields.old === null ? null : text(fields.old, maxSourceBytes, 'old', true);
+    if (old === '') invalid(`empty old text for ${target}`);
+    const replacement = text(fields.new, maxSourceBytes, 'new', true);
+    if ((old === null && replacement === '') || old === replacement) invalid(`no-op edit for ${target}`);
+    return Object.freeze({ path: target, old, new: replacement });
+  });
+
+  type Splice = { start: number; end: number; replacement: Buffer };
+  const groups = new Map<string, { original: Buffer; splices: Splice[] }>();
+  const originalNames = new Map<string, string>();
+  for (const name of originals.keys()) {
+    const folded = name.toLowerCase();
+    if (originalNames.has(folded)) invalid(`case-aliased original ${name}`);
+    originalNames.set(folded, name);
+  }
+  for (const edit of edits) {
+    const name = originalNames.get(edit.path.toLowerCase());
+    if (name !== undefined && name !== edit.path) invalid(`case-aliased edit path ${edit.path}`);
+    const original = originals.get(edit.path);
+    let group = groups.get(edit.path);
+    if (edit.old === null) {
+      if (original !== undefined || group) invalid(`creation requires a unique absent path: ${edit.path}`);
+      groups.set(edit.path, { original: Buffer.alloc(0), splices: [{ start: 0, end: 0, replacement: Buffer.from(edit.new) }] });
+      continue;
+    }
+    if (original === undefined) invalid(`missing original for ${edit.path}`);
+    if (!group) {
+      decode(original, maxSourceBytes, edit.path);
+      group = { original, splices: [] };
+      groups.set(edit.path, group);
+    }
+    const needle = Buffer.from(edit.old);
+    const start = original.indexOf(needle);
+    if (start < 0 || original.indexOf(needle, start + 1) !== -1) invalid(`old text must match exactly once in ${edit.path}`);
+    group.splices.push({ start, end: start + needle.length, replacement: Buffer.from(edit.new) });
+  }
+
+  const planned = new Map<string, Buffer>();
+  for (const [target, { original, splices }] of groups) {
+    const chunks: Buffer[] = [];
+    let cursor = 0;
+    let length = original.length;
+    for (const splice of splices.sort((a, b) => a.start - b.start)) {
+      if (splice.start < cursor) invalid(`overlapping edits in ${target}`);
+      chunks.push(original.subarray(cursor, splice.start), splice.replacement);
+      cursor = splice.end;
+      length += splice.replacement.length - (splice.end - splice.start);
+    }
+    if (length === 0) invalid(`deletion is not allowed for ${target}`);
+    if (length > maxSourceBytes) invalid(`result exceeds source byte limit for ${target}`);
+    chunks.push(original.subarray(cursor));
+    const result = Buffer.concat(chunks, length);
+    if (result.equals(original)) invalid(`no-op result for ${target}`);
+    planned.set(target, result);
+  }
+  return planned;
+}
+
+export function goalHash(goal: Goal): string {
+  return createHash('sha256').update(JSON.stringify({
+    id: goal.id,
+    ambitionId: goal.ambitionId,
+    body: goal.body,
+    language: goal.language,
+    editableFiles: goal.editableFiles,
+    contextFiles: goal.contextFiles,
+    checks: goal.checks.map(({ args, expectedOutput }) => ({ args, expectedOutput })),
+  }), 'utf8').digest('hex');
+}
+
+export function validateContractsFixture(): void {
+  const target = `${root}example.ts`;
+  const alias = `${root}Example.ts`;
+  const manifest = {
+    openAiCallsPerDay: 0,
+    openAiBuilder: { provider: 'openai', model: 'openai-fixture', effort: 'low' },
+    copilotBuilder: { provider: 'copilot', model: 'builder-fixture', effort: 'low' },
+    copilotReviewer: { provider: 'copilot', model: 'reviewer-fixture', effort: 'low' },
+    goals: [{ id: 'example', ambitionId: 'native', title: 'Display title', body: 'Replace café', editableFiles: [target], contextFiles: [], checks: [{ args: ['--version'], expectedOutput: 'ok' }] }],
+  };
+  const raw = JSON.stringify(manifest);
+  const queue = parseQueue(Buffer.from(raw, 'utf8'));
+  const goal = queue.goals[0];
+  assert.equal(queue.retryFailedCandidate, false);
+  assert.equal(goal.body, 'Replace café');
+  assert.ok(Object.isFrozen(goal.checks[0].args));
+  const expectedHash = createHash('sha256').update('{"id":"example","ambitionId":"native","body":"Replace café","language":"typescript","editableFiles":["implementations/typescript/src/Maxxing/example.ts"],"contextFiles":[],"checks":[{"args":["--version"],"expectedOutput":"ok"}]}', 'utf8').digest('hex');
+  assert.equal(goalHash(goal), expectedHash);
+  assert.equal(goalHash(parseQueue(Buffer.from(raw.replace('Display title', 'Renamed').replace('openai-fixture', 'another-model'))).goals[0]), expectedHash);
+  assert.throws(() => parseQueue(Buffer.from(raw.replace('"contextFiles":[]', `"contextFiles":[${JSON.stringify(alias)}]`))), /case-aliased/);
+  const nextGoal = (editableFiles: string[], contextFiles: string[] = []) => parseQueue(Buffer.from(JSON.stringify({
+    ...manifest,
+    goals: [manifest.goals[0], { ...manifest.goals[0], id: 'second', editableFiles, contextFiles }],
+  })));
+  assert.throws(() => nextGoal([alias]), /case-aliased/);
+  assert.throws(() => nextGoal([`${root}other.ts`], [alias]), /case-aliased/);
+  assert.deepEqual(nextGoal([target]).goals.map(item => [item.id, item.editableFiles]), [
+    ['example', [target]], ['second', [target]],
+  ]);
+  assert.throws(() => parseQueue(Buffer.from(raw.replace('"id":"example"', '"id":"example","\\u0069d":"alias"'))), /duplicate JSON key/);
+  assert.throws(() => parseQueue(Buffer.from(raw.replace('café', '\\ud800'))), /invalid text/);
+  const originals = new Map([[target, Buffer.from('café → fin\n')]]);
+  const proposal = (...edits: Edit[]) => JSON.stringify({ edits });
+  const first = { path: target, old: 'café', new: '茶' };
+  const second = { path: target, old: 'fin', new: '終' };
+  const expected = new Map([[target, Buffer.from('茶 → 終\n')]]);
+  assert.deepEqual(planEdits(goal, proposal(second, first), originals), expected);
+  assert.deepEqual(planEdits(goal, proposal(first, second), originals), expected);
+  assert.throws(() => planEdits(goal, proposal(first, first), originals), /overlapping/);
+  assert.throws(() => planEdits(goal, proposal({ ...first, new: first.old }), originals), /no-op/);
+  assert.throws(() => planEdits(goal, proposal({ ...first, path: `${root}other.ts` }), originals), /unauthorized/);
+  assert.throws(() => planEdits(goal, proposal(first), new Map([[target, Buffer.from([0xc0, 0xaf])]])), /not UTF-8/);
+}
