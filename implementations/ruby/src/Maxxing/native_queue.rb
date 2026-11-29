@@ -252,8 +252,46 @@ module NativeQueue
     end
   end
 
+  def fixture_typescript_gate
+    require_relative 'native_typescript_gate'
+    node = '/opt/homebrew/Cellar/node/24.0.0/bin/node'
+    params = { 'NODE' => node, 'SNAPSHOT' => '/snapshot with spaces', 'SCRATCH' => '/scratch/work',
+               'STORE' => '/fixture-store', 'STATE' => '/fixture-state' }
+    main = '/snapshot with spaces/main.ts'
+    gate = NativeTypeScriptGate
+    syntax = gate.command(:syntax, params, ['/candidate.ts'])
+    check = gate.command(:check, params, [main, '--version', 'a;b', ''])
+    selfcheck = gate.command(:selfcheck, params, [main, 'selfcheck'])
+    prefix = ['-D', "NODE=#{node}", '-D', 'SNAPSHOT=/snapshot with spaces', '-D', 'SCRATCH=/scratch/work',
+              '-D', 'STORE=/fixture-store', '-D', 'STATE=/fixture-state', node, '--no-addons']
+    unless syntax.drop(3) == prefix + ['--experimental-vm-modules', '--input-type=module', '-e', gate::VERIFIER] &&
+           check.drop(3) == prefix + ['--', main, '--version', 'a;b', ''] &&
+           selfcheck.drop(3) == prefix + ['--', main, 'selfcheck']
+      raise 'TypeScript gate argv mismatch'
+    end
+
+    [syntax, check, selfcheck].each do |argv|
+      profile = argv.fetch(2)
+      trusted = argv.equal?(selfcheck)
+      exec_rules = ['(allow process-exec (literal (param "NODE")))']
+      exec_rules << '(allow process-exec (literal "/Library/Developer/CommandLineTools/usr/bin/git"))' if trusted
+      unless argv.take(2) == ['/usr/bin/sandbox-exec', '-p'] &&
+             profile.lines.grep(/\(allow process-exec/).map(&:strip) == exec_rules &&
+             profile.include?('(allow process-fork)') == trusted &&
+             profile.include?('(deny default)') && !profile.include?('(allow network') &&
+             profile.include?('(allow file-read* (literal "/"))') && !profile.include?('(subpath "/")') &&
+             profile.include?('(subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/opt")') &&
+             profile.lines.grep(/\(allow file-write/).map(&:strip) ==
+               ['(allow file-write* (subpath (param "SCRATCH")) (literal "/dev/null"))'] &&
+             profile.end_with?(NativeGate::DENIALS)
+        raise 'TypeScript gate sandbox policy mismatch'
+      end
+    end
+  end
+
   def fixture
     fixture_receipts
+    fixture_typescript_gate
     %w[main.rb MAIN.RB native_fixture.rb Native_FiXtUrE.rb].each do |name|
       raise "unprotected fixture path: #{name}" unless protected?("#{ROOT}/#{name}")
     end
