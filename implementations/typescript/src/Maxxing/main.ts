@@ -1,11 +1,30 @@
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { exitCode } from 'node:process';
+import { join, resolve } from 'node:path';
+
+type QueueLaunch = Readonly<{ path: string; bytes: Buffer }>;
+let pendingLaunch: { token: object; entry: QueueLaunch } | undefined;
+
+export function claimQueueLaunch(token: object): QueueLaunch {
+  const pending = pendingLaunch;
+  if (!import.meta.main || !pending || token !== pending.token) {
+    throw new Error('Queue requires a direct main.ts launch');
+  }
+  pendingLaunch = undefined;
+  return { path: pending.entry.path, bytes: Buffer.from(pending.entry.bytes) };
+}
+
+function checkLaunchPath(path: string, argument: string | undefined,
+  physical: (path: string) => string = realpathSync.native): void {
+  if (!argument || resolve(argument) !== path || physical(path) !== path) {
+    throw new Error('Queue requires a direct canonical main.ts launch');
+  }
+}
 
 const gitExecutable = '/Library/Developer/CommandLineTools/usr/bin/git';
-const usage = 'Usage: maxxing-typescript --help | --version | selfcheck';
 
 function runGit(directory: string, args: string[]): Buffer {
   const result = spawnSync(gitExecutable, [
@@ -66,9 +85,16 @@ function selfcheck(): void {
 async function main(args: string[]): Promise<number> {
   if (args.length === 1) {
     switch (args[0]) {
-      case '--help':
-        console.log(usage);
+      case '--fixture-native-queue': {
+        const identity = (path: string) => path;
+        checkLaunchPath('/verified/main.ts', '/verified/main.ts', identity);
+        assert.throws(() => checkLaunchPath('/verified/main.ts', '/alternate/main.ts', identity), /direct canonical/);
+        assert.throws(() => checkLaunchPath('/verified/main.ts', '/verified/main.ts', () => '/alternate/main.ts'), /direct canonical/);
+        const { validateQueueFixture } = await import('./native_queue.ts');
+        await validateQueueFixture();
+        console.log('PASS TypeScriptNativeQueue');
         return 0;
+      }
       case '--version':
         console.log('maxxing-typescript 0.1.0');
         return 0;
@@ -152,8 +178,32 @@ async function main(args: string[]): Promise<number> {
         }
     }
   }
-  console.error(usage);
-  return 2;
+  const [command, store, state, manifest] = args;
+  if (command === 'run-queue') {
+    if (args.length !== 4 || store === undefined || state === undefined || manifest === undefined) {
+      console.error('Usage: maxxing-typescript run-queue BARE_REPO STATE MANIFEST');
+      return 2;
+    }
+    const path = fileURLToPath(import.meta.url);
+    checkLaunchPath(path, process.argv[1]);
+    const token = Object.freeze({});
+    pendingLaunch = { token, entry: { path, bytes: readFileSync(path) } };
+    const { runQueue } = await import('./native_queue.ts');
+    await runQueue(store, state, manifest, token);
+    return 0;
+  }
+  const { dispatch } = await import('./cli.ts');
+  return dispatch(args);
 }
 
-process.exitCode = await main(process.argv.slice(2));
+if (import.meta.main) {
+  // A queue promise without active handles must still exit with failure.
+  process.exitCode = 1;
+  void main(process.argv.slice(2)).then(code => {
+    process.exitCode = code;
+  }, (error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(`maxxing-typescript: ${JSON.stringify(message).replace(/[^\x20-\x7e]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)}`);
+    process.exitCode = 1;
+  });
+}
