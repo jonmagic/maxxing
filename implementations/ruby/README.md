@@ -1,6 +1,6 @@
 # Ruby implementation
 
-The Swift engine is preparing the Ruby bootstrap. Once the Ruby entry point lands, verify it from the repository root with the macOS system Ruby.
+The Swift pilot landed the Ruby entry point after an independent review and a sandboxed health check. Verify it from the repository root with the macOS system Ruby.
 
 ```sh
 /usr/bin/ruby --disable=gems -c implementations/ruby/src/Maxxing/main.rb
