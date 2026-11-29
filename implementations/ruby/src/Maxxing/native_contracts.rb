@@ -96,24 +96,49 @@ module NativeContracts
     goal
   end
 
+  def normalize_flat_manifest(manifest)
+    keys = %w[openAiCallsPerDay openAiBuilder copilotBuilder copilotReviewer goals]
+    keys << 'retryFailedCandidate' if manifest.key?('retryFailedCandidate')
+    fields(manifest, keys, 'manifest')
+    budget = manifest['openAiCallsPerDay']
+    integer(budget, 0..10, 'openAiCallsPerDay')
+    retry_failed = manifest.fetch('retryFailedCandidate', false)
+    require_valid(retry_failed.equal?(true) || retry_failed.equal?(false), 'Invalid retryFailedCandidate')
+    providers = {}
+    { 'builder' => 'openAiBuilder', 'overflow' => 'copilotBuilder', 'reviewer' => 'copilotReviewer' }.each do |role, key|
+      route = manifest[key]
+      fields(route, %w[provider model effort], key)
+      providers[role] = role == 'reviewer' ? route.merge('independent' => true) : route
+    end
+    { 'providers' => providers, 'allowance' => { 'maxRequests' => budget },
+      'retry' => { 'maxAttempts' => retry_failed ? 2 : 1 }, 'goals' => manifest['goals'] }
+  end
+
   def parse_manifest(bytes)
     manifest = parse(bytes)
+    if manifest.is_a?(Hash) && manifest.key?('openAiCallsPerDay')
+      manifest = normalize_flat_manifest(manifest)
+    end
     fields(manifest, %w[providers allowance retry goals], 'manifest')
     providers = manifest['providers']
     fields(providers, ROUTES.keys, 'providers')
+    normalized_providers = {}
     ROUTES.each do |role, provider|
       route = providers[role]
       keys = %w[provider model]
+      keys << 'effort' if route.is_a?(Hash) && route.key?('effort')
       keys << 'independent' if role == 'reviewer'
       fields(route, keys, role)
       require_valid(route['provider'] == provider, "Invalid #{role} provider")
       text(route['model'], 256, "#{role} model")
+      effort = text(route.fetch('effort', 'low'), MAX_JSON, "#{role} effort")
       if role == 'reviewer'
         require_valid(route['independent'].equal?(true), 'Reviewer must be independent')
       end
+      normalized_providers[role] = route.merge('effort' => effort)
     end
     fields(manifest['allowance'], %w[maxRequests], 'allowance')
-    integer(manifest['allowance']['maxRequests'], 1..1_000_000, 'maxRequests')
+    integer(manifest['allowance']['maxRequests'], 0..1_000_000, 'maxRequests')
     fields(manifest['retry'], %w[maxAttempts], 'retry')
     integer(manifest['retry']['maxAttempts'], 1..100, 'maxAttempts')
     ids = {}
@@ -123,7 +148,7 @@ module NativeContracts
       require_valid(!ids.key?(id), "Duplicate goal id: #{id}")
       ids[id] = true
     end
-    manifest
+    manifest.merge('providers' => normalized_providers)
   end
 
   def goal_hash(goal)
@@ -219,7 +244,11 @@ module NativeContracts
                     'body' => 'Check contracts', 'language' => 'ruby', 'editableFiles' => [name],
                     'contextFiles' => [], 'checks' => [{ 'args' => ['--version'], 'expectedOutput' => 'version' }] }]
     }
-    goal = parse_manifest(JSON.generate(manifest)).fetch('goals').first
+    legacy = parse_manifest(JSON.generate(manifest.merge('allowance' => { 'maxRequests' => 0 })))
+    raise 'Legacy zero allowance differs' unless legacy.dig('allowance', 'maxRequests') == 0
+    raise 'Legacy effort default differs' unless legacy['providers'].values.all? { |route| route['effort'] == 'low' }
+    goal = legacy.fetch('goals').first
+    fixture_flat_manifest(goal)
     proposal = lambda do |*pairs|
       JSON.generate('edits' => pairs.map { |old, new_text| { 'path' => name, 'old' => old, 'new' => new_text } })
     end
@@ -246,6 +275,54 @@ module NativeContracts
     raise 'Goal hash depends on routing or key order' unless goal_hash(goal) == goal_hash(reordered)
     raise 'Goal hash ignores body' if goal_hash(goal) == goal_hash(goal.merge('body' => 'Changed'))
     puts 'PASS RubyNativeContracts'
+  end
+
+  def fixture_flat_manifest(goal)
+    campaign_goal = goal.merge(
+      'id' => 'ruby-native-manifest-routing', 'ambitionId' => 'multilingual-self-host',
+      'title' => 'Accept the shared campaign manifest through the Ruby queue parser',
+      'body' => 'Accept the flat campaign manifest and normalize provider routing.',
+      'editableFiles' => ['implementations/ruby/src/Maxxing/native_contracts.rb'],
+      'checks' => [{ 'args' => ['--version'], 'expectedOutput' => 'maxxing-ruby 0.1.0' },
+                   { 'args' => ['--fixture-native-contracts'], 'expectedOutput' => 'PASS RubyNativeContracts' }]
+    )
+    flat = {
+      'openAiCallsPerDay' => 0,
+      'openAiBuilder' => { 'provider' => 'openai', 'model' => 'gpt-5.2', 'effort' => 'high' },
+      'copilotBuilder' => { 'provider' => 'copilot', 'model' => 'gpt-5.2', 'effort' => 'low' },
+      'copilotReviewer' => { 'provider' => 'copilot', 'model' => 'gpt-5.2', 'effort' => 'medium' },
+      'retryFailedCandidate' => true,
+      'goals' => [campaign_goal]
+    }
+    normalized = parse_manifest(JSON.generate(flat))
+    expected = {
+      'providers' => { 'builder' => flat['openAiBuilder'], 'overflow' => flat['copilotBuilder'],
+                       'reviewer' => flat['copilotReviewer'].merge('independent' => true) },
+      'allowance' => { 'maxRequests' => 0 }, 'retry' => { 'maxAttempts' => 2 }, 'goals' => [campaign_goal]
+    }
+    raise 'Flat campaign normalization differs' unless normalized == expected
+
+    without_retry = flat.reject { |key, _| key == 'retryFailedCandidate' }
+    [without_retry, flat.merge('retryFailedCandidate' => false)].each do |candidate|
+      raise 'Flat retry disabled differs' unless parse_manifest(JSON.generate(candidate)).dig('retry', 'maxAttempts') == 1
+    end
+    invalid = {
+      'negative flat budget' => flat.merge('openAiCallsPerDay' => -1),
+      'excessive flat budget' => flat.merge('openAiCallsPerDay' => 11),
+      'noninteger flat budget' => flat.merge('openAiCallsPerDay' => 0.0),
+      'unknown flat manifest field' => flat.merge('extra' => true),
+      'mixed manifest schemas' => flat.merge('allowance' => { 'maxRequests' => 0 }),
+      'nonboolean flat retry' => flat.merge('retryFailedCandidate' => nil),
+      'unknown flat route field' => flat.merge('copilotReviewer' => expected['providers']['reviewer']),
+      'wrong flat route provider' => flat.merge('openAiBuilder' => flat['copilotBuilder']),
+      'empty flat effort' => flat.merge('openAiBuilder' => flat['openAiBuilder'].merge('effort' => ''))
+    }
+    invalid.each do |label, candidate|
+      fixture_rejects(label) { parse_manifest(JSON.generate(candidate)) }
+    end
+    fixture_rejects('duplicate flat budget') do
+      parse_manifest(JSON.generate(flat).sub('{', '{"openAiCallsPerDay":0,'))
+    end
   end
 
   def fixture_output_limits(goal, name)
