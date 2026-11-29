@@ -1,0 +1,21 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-6.2-astra", "effort": "low" },
+  "goals": [
+    {
+      "id": "guide-review-typescript",
+      "ambitionId": "guide-refresh",
+      "title": "Require a reasoned independent review verdict in TypeScript",
+      "body": "Change the reviewer prompt and wire parser together. For new review replies require only a single JSON object with exactly two members, accept (boolean) and reason (nonblank string), in either order. Use the existing strict parser to reject duplicate keys including escaped aliases, invalid JSON and trailing content. Preserve the existing raw reply byte cap and reason limit below 1024 UTF-8 bytes for both verdicts. Old wire shapes, unknown keys, missing or blank reasons, and wrong types fail closed. Keep the exported normalized decision shape and behavior used by the queue: approved true for valid acceptance, approved false with the supplied reason for valid rejection, and approved false without a reason for malformed input. Preserve the review evidence envelope, raw receipts and historical replay. Update the built-in review fixture for both successful field orders, explicit rejection and malformed inputs. Make only the edits needed to native_review.ts.",
+      "editableFiles": ["implementations/typescript/src/Maxxing/native_review.ts"],
+      "contextFiles": [],
+      "checks": [
+        { "args": ["--fixture-native-review"], "expectedOutput": "PASS TypeScriptNativeReview" }
+      ],
+      "language": "typescript"
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+# Bring Maxxing up to the updated engine guide
+
+The guide update turns lessons from a running continuous software engine into specific proofs. This campaign applies those proofs to each Maxxing implementation and uses the same evidence to decide when a runner is ready for more responsibility. The campaign baseline is guide commit `7e7bcf8`, and the requirements below track the changes through `7dc9caa`. [Guide comparison](https://github.com/jonmagic/thisistheway.to/compare/7e7bcf8d01c5009d65015541d67b7eda7aa6be41...7dc9caa714edf38ff1debc6a6cc46a65065cdb0b)
+
+## Shared goals
+
+| Goal | What a passing run demonstrates |
+| --- | --- |
+| 1. Reasoned review | For new decisions, require exactly one JSON object with a Boolean `accept` and a nonblank `reason`, in either key order. Missing or duplicate keys, extra text or fields, and wrong types leave the target unchanged. A valid negative verdict and a confirmed provider outage have distinct outcomes. Historical evidence remains readable and replayable. |
+| 2. Credential-free end-to-end proof | Exercise the normal engine path in a disposable Git repository with fixture inference, real gates, independent review and local status. A good change lands once. Malformed review leaves the ref unchanged. A simulated crash after ref advance and a separate ledger wipe recover from proven Git evidence without rebuilding. |
+| 3. Contracts, fences, and exact landing | Hash versioned behavior and landing authority, with older contracts continuing to replay. Bind checks and reviewer evidence to the base, candidate and policy. Record provenance before health and run health on the committed candidate. Revalidate the goal's generation, fence and policy where the ref advances. Demonstrate safe races, exact owned rollback, and replay-safe charges. |
+| 4. Sandboxed live tool use | Give the builder a real inspect, edit, and test loop inside an OS-enforced attempt workspace. Prove containment of credentials, siblings, Git, policy, evidence and ledger, including cancellation. Land and replay a real self-change with a fresh reviewer. |
+| 5. Continuous work in one repository | Persist ready, running, and parked goals across restarts. Show that approval, confirmed provider trouble, and interrupted attempts have explicit wake conditions while unrelated work progresses. Bound retries, planner proposals, execution deadlines, and provider spending. Backtest the reviewer against human-labeled evidence and use human approval before unattended handoff. |
+| 6. Independent repositories and fleet operation | Run the same executable against an authorized second repository and verify isolation even when both repositories use the same goal ID. Prove peer races, resumable events, sanitized local status when services are offline, and external supervision. Record the full proof matrix before fleet handoff. |
+
+## Run the campaign
+
+Translate each shared goal into small native contracts. Each contract names its writable files and a runnable check. Start each turn from a verified Git tip in a dedicated bare target. Run the native selfcheck, let that runner build and independently review the change, then verify the gate and health receipts. Rebuild from the new tip and replay the same goal to confirm the ref stays fixed and the builder and reviewer do no new work. Replay may record a fresh local health receipt. Keep raw provider receipts in local state and record the commit and proof outcome in Git.
+
+The first pass starts with TypeScript, whose review adapter and focused fixture fit one editable file. Ruby follows using its native queue and fixture. C#'s protected selfcheck and Swift's scripted provider need maintainer edits with this protocol change. Rotate through C#, Swift, Ruby, and TypeScript one runnable contract at a time. When a lane fails a check or review, keep it at its last verified tip and move to the next ready lane. Resume the parked lane once the failure has a specific fix.
+
+The first pass sets the OpenAI call allowance to zero. GitHub Copilot supplies the builder and a distinct reviewer model. Each language uses its own disposable target and state for the pilot. Later passes can enable OpenAI when the runners use one shared reservation ledger.
+
+| Runner | First-pass contract or entry condition |
+| --- | --- |
+| TypeScript | [Reasoned review](../implementations/typescript/goals/guide-review.json) landed and replayed at `3e52a07`. |
+| Ruby | [Reasoned review](../implementations/ruby/goals/guide-review.json) landed and replayed at `3001370`. |
+| C# | Reasoned review passed the protected landing selfcheck and historical replay at `a3f0345`. The native [local status contract](../implementations/csharp/goals/guide-status.json) landed and replayed at `af9cf89`. It reports the exact target tip without inference. |
+| Swift | [Reasoned review](../implementations/swift/goals/guide-review.json) passed its native gate and independent review. A compiler process failed to start during health, so the live target stayed at its previous tip. |
+| Go, Java, Python | Use the shared goals while bootstrapping. Join the rotation after the native runner proves its own landing and replay. |
+
+Read the [engine map](engine-map.md) to find where each implementation handles the contract, review and landing. The [first queue walkthrough](first-queue.md) shows how to inspect a real result.

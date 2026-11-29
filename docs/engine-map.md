@@ -16,4 +16,4 @@ You can [run that sequence in the C# walkthrough](first-queue.md) or follow the 
 
 The [Go entry point](../implementations/go/src/Maxxing/main.go) runs a standalone CLI and selfcheck. The [Go contract adapter](../implementations/go/src/Maxxing/contracts.go) reads and hashes goals and validates proposals. The [Go command runner](../implementations/go/src/Maxxing/command.go) bounds subprocess output and time. The native queue is in progress.
 
-The [multilingual ambition](../AMBITION.md) tracks the next handoffs. [Continuous discovery](https://thisistheway.to/engine/ambition-and-steering#continuous-discovery), a [resumable event stream](https://thisistheway.to/engine/fleet-and-proof#observability-interface), and [fleet supervision](https://thisistheway.to/engine/fleet-and-proof#fleet-upgrade-interface) are parts of the guide we are still working toward.
+The [multilingual ambition](../AMBITION.md) tracks the next handoffs. The [guide refresh campaign](guide-refresh.md) tracks the work and acceptance checks for the latest guide changes, including continuous discovery, resumable events, and fleet supervision.

@@ -1,0 +1,32 @@
+{
+  "openAiCallsPerDay": 0,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-6.2-astra", "effort": "low" },
+  "goals": [
+    {
+      "id": "guide-local-status-csharp",
+      "ambitionId": "guide-refresh",
+      "title": "Report a Maxxing target tip without inference",
+      "body": "Add a read-only status <bare-repo> command through Program.cs and a small TargetStatus.cs if useful. Using the existing local Git adapter, require a bare Git repository and report exactly one stdout line main followed by a space and the full object ID of refs/heads/main. Use --no-lazy-fetch show-ref --verify --hash refs/heads/main for an exact lookup: rev-parse can resolve a tag when the branch is missing. Do not inspect commit messages, credentials, or evidence, initialize state, or write files or refs. If the path, repository or ref is unavailable, return 1 with empty stdout and a concise diagnostic without raw Git output. Malformed status arguments keep the usage and exit 2. Keep all existing commands and add the status syntax to help. This is the local Git portion of status, with scheduler and recovery state deferred until those records exist.",
+      "editableFiles": [
+        "implementations/csharp/src/Maxxing/Program.cs",
+        "implementations/csharp/src/Maxxing/TargetStatus.cs"
+      ],
+      "contextFiles": [
+        "implementations/csharp/src/Maxxing/Git.cs",
+        "implementations/csharp/src/Maxxing/Command.cs"
+      ],
+      "checks": [
+        {
+          "args": ["run", "--no-build", "--project", "implementations/csharp/src/Maxxing", "--", "--help"],
+          "expectedOutput": "Usage: maxxing selfcheck | run-queue <bare-repo> <state-directory> <queue.json> | status <bare-repo> | --version"
+        },
+        {
+          "args": ["run", "--no-build", "--project", "implementations/csharp/src/Maxxing", "--", "--version"],
+          "expectedOutput": "maxxing 1.0.0"
+        }
+      ]
+    }
+  ]
+}

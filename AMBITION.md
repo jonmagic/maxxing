@@ -14,6 +14,10 @@ Use the shared OpenAI allowance across handoffs. Prefer OpenAI for builds within
 
 After verifying its own landing and replay, each implementation bootstraps an executable successor if there is one. Once its v1 proof and any successor handoff are complete, it waits for Jonathan Hoyt to assign a project beyond Maxxing. Stop advancing when verification fails. Resume from the last verified Git tip after diagnosis.
 
+## Apply the findings from the running engine
+
+The [guide refresh campaign](docs/guide-refresh.md) tracks the new implementation goals and the proof each one needs. Runners that have demonstrated native landings and replay can apply the goals to their own source in rotation.
+
 ## Keep running and keep the project reachable
 
 The [ethos](docs/ethos.md) applies to each implementation. Work toward an engine that resumes verified work after interruption, keeps other ready goals moving when one is blocked, and gives engineers local status and evidence even when a provider is down. Each ambition needs observable success criteria and a stop condition.

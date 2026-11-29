@@ -1,0 +1,21 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-6.2-astra", "effort": "low" },
+  "goals": [
+    {
+      "id": "guide-review-ruby",
+      "ambitionId": "guide-refresh",
+      "title": "Require a reasoned independent review verdict in Ruby",
+      "body": "Update the prompt, verdict parser and existing fixture in native_queue.rb using short disjoint edits. Require exactly accept (boolean) and reason (nonblank UTF-8 text at most 1024 bytes) in either order. NativeContracts.text accepts whitespace-only strings. After validating the UTF-8 text, require reason.match?(/[^[:space:]]/) before either decision, and test a whitespace-only reason. Fail closed on malformed replies with a generic error and keep the safely dumped reason on valid false. Preserve raw receipts, queue ordering and replay. Exercise successful replies in both orders, legacy replies and other malformed inputs that cannot reach health or ref advancement.",
+      "editableFiles": ["implementations/ruby/src/Maxxing/native_queue.rb"],
+      "contextFiles": [],
+      "checks": [
+        { "args": ["--fixture-native-queue"], "expectedOutput": "PASS RubyNativeQueue" }
+      ],
+      "language": "ruby"
+    }
+  ]
+}
