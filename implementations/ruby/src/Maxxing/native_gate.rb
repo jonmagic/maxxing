@@ -34,7 +34,8 @@ module NativeGate
     (allow file-read* (literal "#{GIT}")
                       (literal (param "SELFCHECK"))
                       (literal (param "TRUSTED_GIT"))
-                      (literal (param "TRUSTED_COMMAND")))
+                      (literal (param "TRUSTED_COMMAND"))
+                      (literal (param "TRUSTED_CONTRACTS")))
   SB
   DENIALS = <<~SB.freeze
     (deny file-read* file-write* (subpath (param "STORE")) (subpath (param "STATE")))
@@ -78,8 +79,8 @@ module NativeGate
   # snapshot is the absolute root of an immutable, materialized snapshot; sources are
   # its indexed relative Ruby paths. checks contains hashes with 'args' and 'expectedOutput'.
   # selfcheck is the absolute path to the caller-validated trusted entry source.
-  # selfcheck_digests must map 'main.rb', 'native_command.rb', and 'native_git.rb'
-  # to their lowercase SHA-256 digests from the trusted base. The gate validates
+  # selfcheck_digests must map 'main.rb', 'native_command.rb', 'native_contracts.rb',
+  # and 'native_git.rb' to their lowercase SHA-256 digests from the trusted base. The gate validates
   # and stages every local dependency of the fork-enabled fixture before execution.
   # store and state are absolute paths denied to the sandbox. Returns ordered Results.
   def self.run(snapshot:, sources:, checks:, selfcheck:, selfcheck_digests:, store:, state:)
@@ -131,7 +132,7 @@ module NativeGate
   def self.with_trusted_sources(source, digests, directory)
     require 'digest/sha2'
     names = { 'SELFCHECK' => 'main.rb', 'TRUSTED_GIT' => 'native_git.rb',
-              'TRUSTED_COMMAND' => 'native_command.rb' }
+              'TRUSTED_COMMAND' => 'native_command.rb', 'TRUSTED_CONTRACTS' => 'native_contracts.rb' }
     paths = []
     begin
       params = names.each_with_object({}) do |(key, name), staged|
@@ -229,7 +230,8 @@ module NativeGate
     explicit = command(:check, params, [entry, '--version', 'a;b', ''])
     syntax = command(:syntax, params, ['-c', '--', entry])
     trusted_params = { 'SELFCHECK' => '/trusted/main.rb', 'TRUSTED_GIT' => '/trusted/native_git.rb',
-                       'TRUSTED_COMMAND' => '/trusted/native_command.rb' }
+                       'TRUSTED_COMMAND' => '/trusted/native_command.rb',
+                       'TRUSTED_CONTRACTS' => '/trusted/native_contracts.rb' }
     trusted = command(:selfcheck, params.merge(trusted_params), ['/trusted/main.rb', 'selfcheck'])
     prefix = ['/usr/bin/sandbox-exec', '-p', PROFILE + DENIALS, '-D', 'SNAPSHOT=/snapshot with spaces',
               '-D', 'SCRATCH=/scratch/work', '-D', 'STORE=/store', '-D', 'STATE=/state']
@@ -241,10 +243,19 @@ module NativeGate
            syntax == prefix + ruby + ['-c', '--', entry] &&
            trusted == trusted_prefix + ['-D', 'SELFCHECK=/trusted/main.rb',
                                         '-D', 'TRUSTED_GIT=/trusted/native_git.rb',
-                                        '-D', 'TRUSTED_COMMAND=/trusted/native_command.rb'] +
+                                        '-D', 'TRUSTED_COMMAND=/trusted/native_command.rb',
+                                        '-D', 'TRUSTED_CONTRACTS=/trusted/native_contracts.rb'] +
                       ruby + ['/trusted/main.rb', 'selfcheck'] &&
            [syntax, explicit].all? { |argv| argv[2].scan(exec_literals).flatten == ['/usr/bin/ruby'] &&
-                                           !argv[2].include?('process-fork') } &&
+                                           !argv[2].include?('process-fork') &&
+                                           !argv[2].include?('TRUSTED_CONTRACTS') } &&
+           trusted[2].scan(/\(allow file-read\*[^\n]*(?:\n[ \t]+\([^\n]*)*/).select { |rule|
+             rule.include?('TRUSTED_CONTRACTS')
+           }.map { |rule| rule.lines.map(&:strip).join(' ') } == [
+             '(allow file-read* (literal "/Library/Developer/CommandLineTools/usr/bin/git") ' \
+             '(literal (param "SELFCHECK")) (literal (param "TRUSTED_GIT")) ' \
+             '(literal (param "TRUSTED_COMMAND")) (literal (param "TRUSTED_CONTRACTS")))'
+           ] && trusted[2].scan(/TRUSTED_CONTRACTS/).length == 1 &&
            trusted[2].scan(exec_literals).flatten == ['/usr/bin/ruby', '/Library/Developer/CommandLineTools/usr/bin/git'] &&
            trusted[2].include?('(allow process-fork)') &&
            !syntax[2].include?('(allow signal') && trusted[2].include?('(allow signal (target same-sandbox))') &&

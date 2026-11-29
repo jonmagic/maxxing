@@ -11,7 +11,7 @@ module NativeQueue
   class Error < StandardError; end
 
   ROOT = NativeGit::RUBY_ROOT.join('/').freeze
-  TRUSTED = %w[main.rb native_command.rb native_git.rb].freeze
+  TRUSTED = %w[main.rb native_command.rb native_contracts.rb native_git.rb].freeze
   BUDGET = NativeContracts::MAX_JSON
 
   module_function
@@ -358,7 +358,7 @@ module NativeQueue
     %w[native_command.rb native_git.rb native_queue.rb native_gate.rb native_state.rb native_contracts.rb native_inference.rb].each do |name|
       raise "protected adapter path: #{name}" if protected?("#{ROOT}/#{name}")
     end
-    adapter = 'native_git.rb'
+    adapter = 'native_contracts.rb'
     path = "#{ROOT}/#{adapter}"
     goal = { 'id' => 'fixture', 'ambitionId' => 'fixture', 'title' => 'Queue fixture',
              'body' => 'Change a native adapter', 'language' => 'ruby', 'editableFiles' => [path],
@@ -370,11 +370,31 @@ module NativeQueue
                           'overflow' => { 'provider' => 'copilot', 'model' => 'overflow' },
                           'reviewer' => { 'provider' => 'copilot', 'model' => 'reviewer', 'independent' => true }
                         })
-    sources = TRUSTED.to_h { |name| ["#{ROOT}/#{name}", File.binread(File.join(__dir__, name))] }
+    pinned_names = %w[main.rb native_command.rb native_contracts.rb native_git.rb]
+    sources = pinned_names.to_h { |name| ["#{ROOT}/#{name}", File.binread(File.join(__dir__, name))] }
     original = sources.fetch(path)
     candidate = original + "\n# Queue fixture candidate\n"
     proposal = JSON.generate('edits' => [{ 'path' => path, 'old' => original, 'new' => candidate }])
-    base_digests = TRUSTED.to_h { |name| [name, Digest::SHA256.hexdigest(sources.fetch("#{ROOT}/#{name}"))] }
+    base_digests = pinned_names.to_h { |name| [name, Digest::SHA256.hexdigest(sources.fetch("#{ROOT}/#{name}"))] }
+    pinned_names.each do |name|
+      state = Object.new
+      state.define_singleton_method(:with_queue_lock) { |&callback| callback.call(:evidence) }
+      git = Object.new
+      git.define_singleton_method(:read_blob) do |blob_path|
+        bytes = sources.fetch(blob_path)
+        bytes += "\n# Mismatched pinned source\n" if blob_path == "#{ROOT}/#{name}"
+        NativeGit::Blob.new(nil, '100644', bytes)
+      end
+      git.define_singleton_method(:completed?) { |_| raise 'replay checked an unverified executing base' }
+      unexpected = ->(*) { raise 'unverified executing base reached inference or gate' }
+      begin
+        process(raw, state, -> { git }, unexpected, unexpected, '/fixture-store', '/fixture-state')
+      rescue Error => error
+        raise unless error.message == "trusted source differs from pinned base: #{name}"
+      else
+        raise "queue accepted mismatched pinned source: #{name}"
+      end
+    end
     identity = { 'Goal-Id' => 'fixture', 'Contract-Hash' => NativeContracts.goal_hash(goal), 'Ambition-Id' => 'fixture' }
     common = %i[lock pin replay attempt reserve builder overflow stage gate]
     expected = { land: common + %i[reviewer health commit swap lock pin replay], gate: common,
