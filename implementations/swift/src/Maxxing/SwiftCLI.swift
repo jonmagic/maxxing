@@ -3,6 +3,19 @@ import Foundation
 private let usage = "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
 
 #if os(macOS)
+private func fixtureCopilotContext() throws {
+    for (provider, limit) in [("copilot", 72_000), ("openai", 48_000)] {
+        let boundary = String(repeating: "\u{00E9}", count: limit / 2)
+        try NativeInference.validatePrompt(boundary, provider: provider)
+        do {
+            try NativeInference.validatePrompt(boundary + "x", provider: provider)
+        } catch NativeInference.InferenceError.promptTooLarge(let actualLimit) where actualLimit == limit {
+            continue
+        }
+        throw NativeInference.InferenceError.fixtureFailed
+    }
+}
+
 private func fixtureDisjointEdits() throws {
     let path = NativeQueue.project + "/DisjointFixture.swift"
     let goal = NativeQueue.Goal(id: "disjoint-fixture", ambitionId: "fixture", title: "Disjoint edits",
@@ -30,6 +43,14 @@ private func fixtureDisjointEdits() throws {
 func runSwiftCli(_ arguments: [String]) {
     switch arguments {
     #if os(macOS)
+    case ["--fixture-copilot-context"]:
+        do {
+            try fixtureCopilotContext()
+            print("PASS SwiftCopilotContext")
+        } catch {
+            writeError("Copilot context fixture failed: \(error.localizedDescription)")
+            exit(1)
+        }
     case ["--fixture-disjoint-edits"]:
         do {
             try fixtureDisjointEdits()

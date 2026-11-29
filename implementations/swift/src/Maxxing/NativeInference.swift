@@ -8,12 +8,13 @@ struct NativeRoute: Codable, Equatable {
 
 enum NativeInference {
     enum InferenceError: LocalizedError {
-        case unknownProvider, promptTooLarge, commandFailed, noCompletion, malformedJSONL, unexpectedReply, fixtureFailed
+        case unknownProvider, commandFailed, noCompletion, malformedJSONL, unexpectedReply, fixtureFailed
+        case promptTooLarge(limit: Int)
 
         var errorDescription: String? {
             switch self {
             case .unknownProvider: return "Unknown inference provider."
-            case .promptTooLarge: return "Inference prompt exceeds 48000 UTF-8 bytes."
+            case .promptTooLarge(let limit): return "Inference prompt exceeds \(limit) UTF-8 bytes."
             case .commandFailed: return "The provider CLI session failed."
             case .noCompletion: return "The provider returned no completion."
             case .malformedJSONL: return "Copilot returned malformed JSONL."
@@ -23,11 +24,18 @@ enum NativeInference {
         }
     }
 
-    static func complete(_ route: NativeRoute, prompt: String) throws -> String {
-        guard route.provider == "openai" || route.provider == "copilot" else {
-            throw InferenceError.unknownProvider
+    static func validatePrompt(_ prompt: String, provider: String) throws {
+        let limit: Int
+        switch provider {
+        case "openai": limit = 48_000
+        case "copilot": limit = 72_000
+        default: throw InferenceError.unknownProvider
         }
-        guard prompt.utf8.count <= 48_000 else { throw InferenceError.promptTooLarge }
+        guard prompt.utf8.count <= limit else { throw InferenceError.promptTooLarge(limit: limit) }
+    }
+
+    static func complete(_ route: NativeRoute, prompt: String) throws -> String {
+        try validatePrompt(prompt, provider: route.provider)
 
         let files = FileManager.default
         let scratch = files.temporaryDirectory.appendingPathComponent("maxxing-inference-\(UUID().uuidString)", isDirectory: true)
