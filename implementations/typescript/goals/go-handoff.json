@@ -163,13 +163,45 @@
       "ambitionId": "multilingual-self-host",
       "title": "Teach the Go engine to validate bounded queue contracts and proposals",
       "language": "go",
-      "body": "Add contracts.go with a standard-library implementation of the native Go queue manifest and proposal contract. Use exported Go or package-local concrete structures with JSON fields matching the existing TypeScript contract: openAiCallsPerDay, optional retryFailedCandidate, three provider/model/effort routes, and ordered goals with id, ambitionId, title, body, optional language, editableFiles, contextFiles, checks. Default a missing language to go, accept only Go, and protect main.go, root AGENTS.md, and fixture files from edit proposals while allowing authorized Go context. Require flat exact ASCII .go paths under implementations/go/src/Maxxing/. Reject malformed UTF-8, duplicate JSON keys, unknown fields, case aliases, duplicates, empty required controls, missing checks, out-of-range budget, and a reviewer model matching either builder. Cap manifest/source sizes and goal/path counts. Compute a deterministic SHA-256 behavioral contract hash over id, ambitionId, body, language, editableFiles, contextFiles and ordered checks/args, in that field order with a compact UTF-8 JSON representation. The displayed title and routes are not behavioral. Implement exact proposal validation of {\"edits\":[{\"path\":\"...\",\"old\":\"...\",\"new\":\"...\"}]}; require allowlisted paths, exact unique old fragments, no overlap or no-op, and null only for a unique absent file. Materialize buffers without touching Git or disk. Add one local --fixture-go-contracts dispatch route in main.go. It must exercise the production parsers, exact proposal planning, hash stability, and negative scope/JSON cases, and print only PASS GoContractsFixture. Keep the existing CLI behavior and selfcheck. Do not implement the executable queue or call a provider yet. Create contracts.go with old null and use exact unique smaller edits in main.go. In Go receipts, kind selfcheck is the trusted TypeScript controller check and normally prints PASS TypeScriptGitFixture followed by selfcheck passed. Compare Go expectedOutput only with the matching kind check receipts after the Go build.",
+      "body": "Add contracts.go with a standard-library implementation of the native Go queue manifest and proposal contract. Use exported Go or package-local concrete structures with JSON fields matching the existing TypeScript contract: openAiCallsPerDay, optional retryFailedCandidate, three provider/model/effort routes, and ordered goals with id, ambitionId, title, body, optional language, editableFiles, contextFiles, checks. Default a missing language to go, accept only Go, and protect main.go, root AGENTS.md, and fixture files from edit proposals while allowing authorized Go context. Require flat exact ASCII .go paths under implementations/go/src/Maxxing/. Reject malformed UTF-8, duplicate JSON keys, unknown fields, case aliases, duplicates, empty required controls, missing checks, out-of-range budget, and a reviewer model matching either builder. Cap manifest/source sizes and goal/path counts. Compute a deterministic SHA-256 behavioral contract hash over id, ambitionId, body, language, editableFiles, contextFiles and ordered checks/args, in that field order with a compact UTF-8 JSON representation. The displayed title and routes are not behavioral. Implement exact proposal validation of {\"edits\":[{\"path\":\"...\",\"old\":\"...\",\"new\":\"...\"}]}; require allowlisted paths, exact unique old fragments, no overlap or no-op, and null only for a unique absent file. Materialize buffers without touching Git or disk. Add one local --fixture-go-contracts dispatch route in main.go. It must exercise the production parsers, exact proposal planning, hash stability, and negative scope/JSON cases, and print only PASS GoContractsFixture. Keep the existing CLI behavior and selfcheck. Do not implement the executable queue or call a provider yet. Create contracts.go with old null and use exact unique smaller edits in main.go. In Go receipts, kind selfcheck is the trusted TypeScript controller check and normally prints PASS TypeScriptGitFixture followed by selfcheck passed. Compare Go expectedOutput only with the matching kind check receipts after the Go build. Use the exact route keys openAiBuilder, copilotBuilder, copilotReviewer and allow the allowance range 0 through 10. Validate the provider required by each role. Require expectedOutput and preserve valid empty args and empty output. Reject null args, duplicate checks, malformed Unicode escape sequences including unpaired surrogates, and preserve valid pairs and literal escaped backslashes. The submitted candidate starts from the prior live TypeScript builder proposal with those operator fixes. The exact Go code passed the native contract fixture and accepted the same manifest and SHA-256 behavioral contract hash as TypeScript with non-ASCII text, an emoji, a Unicode line separator, and empty check args/output. Scan Unicode escapes only in JSON inputs. Existing Go source buffers are byte- and UTF-8-validated and may contain a literal JSON escape example that the planner must leave intact. The Go fixture exercises that exact distinction. Preserve U+FEFF as data inside JSON strings and preserve a leading UTF-8 BOM in valid Go source when applying unrelated edits. The Go fixture covers both cases. Preserve valid escaped U+0000 in expected stdout, where it is byte data, and reject it in process arguments. The fixture tests both.",
       "editableFiles": [
         "implementations/go/src/Maxxing/contracts.go",
         "implementations/go/src/Maxxing/main.go"
       ],
       "contextFiles": [],
       "checks": [
+        {
+          "args": [
+            "--fixture-go-contracts"
+          ],
+          "expectedOutput": "PASS GoContractsFixture"
+        },
+        {
+          "args": [
+            "selfcheck"
+          ],
+          "expectedOutput": "selfcheck passed"
+        }
+      ]
+    },
+    {
+      "id": "go-native-command",
+      "ambitionId": "multilingual-self-host",
+      "title": "Build bounded native Go subprocess execution",
+      "language": "go",
+      "body": "Add command.go using the Go standard library for an engine-owned subprocess primitive. Accept a concrete CommandOptions with absolute executable argv, absolute cwd, explicit environment, optional raw stdin, finite positive timeout and bounded combined stdout/stderr. No implicit shell, cwd or inherited environment. Validate invalid NULs and duplicate environment names. Use exec.Cmd with the macOS POSIX process group, asynchronous waiting, and group cleanup on time or output limit. Reap the leader and close pipes. Preserve arbitrary stdout and stderr bytes independently within the combined limit and distinguish normal exit, signal, timeout, and output-limit termination, including actual exit code/signal when known. An uncertain start or cleanup fails closed rather than claiming success. Keep all output/error messages bounded and independent of credential values. Use the smallest design you can verify with an in-memory fixture for binary output, shared byte cap, input validation, and status classification. Expose it as --fixture-go-command through main.go, printing exactly PASS GoCommandFixture. Do not launch a real subprocess in this fixture because the TypeScript candidate runtime denies fork. Preserve existing help, versions, selfcheck and other fixtures. Do not build provider transport or queue dispatch yet. The TypeScript gate has a separate trusted controller receipt kind selfcheck. Compare Go expectedOutput only to the matching kind check receipts after the Go build.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/command.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-go-command"
+          ],
+          "expectedOutput": "PASS GoCommandFixture"
+        },
         {
           "args": [
             "--fixture-go-contracts"
