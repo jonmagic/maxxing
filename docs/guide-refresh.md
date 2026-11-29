@@ -36,6 +36,12 @@ The first pass verifies the verdict format. Durable outage parking belongs to th
 - C# runs accepted and incomplete verdicts through the normal queue path in a [credential-free selfcheck](../implementations/csharp/src/Maxxing/SelfCheckQueue.cs) at `500d31b`. Separate cases interrupt the run after the ref advances but before the attempt receipt, and wipe all local state after a successful landing. Both replay without another model call or ref update. The normal sandbox gate and health check run this fixture with its own inner checks.
 - TypeScript landed and replayed the [offline status contract](../implementations/typescript/goals/guide-status.json) at `06ca10d`. It reports the exact target tip. The next proof for the native queue is an offline landing and replay fixture.
 
-The C# fixture controls all writes to its target. C# currently recognizes previous landings from Git trailers. A disposable test confirmed that matching trailers alone can also be recognized as a landing. Recovery from mixed-trust history needs authenticated landing records. Abrupt process death with abandoned worktrees also remains open.
+The C# fixture controls all writes to its target. Run `sh implementations/csharp/verify-recovery.sh` on macOS to kill the real queue process after Git advances the ref. The restart replayed without inference or a ref update. The abandoned worktree was still present, so restart cleanup remains open.
+
+C# currently recognizes previous landings from Git trailers. A disposable test confirmed that matching trailers alone can also be recognized as a landing. Recovery from mixed-trust history needs authenticated landing records.
+
+## Go state handoff
+
+Run three bounded contracts in order. First admit private queue storage and hold its [canonical lock](../implementations/go/goals/state-lock.json). Then use that verified lock for [reservation publication and attempt receipts](../implementations/go/goals/state-followups.json), with a separate landing and replay for each. Run the real filesystem check for each boundary before asking for independent review. The executable can join the rotation after the native queue lands and replays a change.
 
 Read the [engine map](engine-map.md) to find where each implementation handles the contract, review and landing. The [first queue walkthrough](first-queue.md) shows how to inspect a real result.

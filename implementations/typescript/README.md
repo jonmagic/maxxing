@@ -33,7 +33,8 @@ Pass the absolute path of your dedicated bare target to see its full `main` comm
 
 ```sh
 umask 077
-demo="$(cd "$(mktemp -d)" && pwd -P)"
+demo="$(mktemp -d "${TMPDIR:-/tmp}/maxxing-typescript.XXXXXX")"
+demo="$(cd "$demo" && pwd -P)"
 target="$demo/target.git"
 git init --bare --template='' --initial-branch=main "$target"
 git -C "$target" fetch --no-tags --no-write-fetch-head "$PWD" refs/heads/main:refs/heads/main

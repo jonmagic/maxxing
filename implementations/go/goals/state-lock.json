@@ -1,0 +1,26 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-6.2-astra", "effort": "low" },
+  "goals": [
+    {
+      "id": "go-native-state-lock",
+      "ambitionId": "multilingual-self-host",
+      "title": "Admit private Go queue storage and hold its canonical lock",
+      "body": "Add the state-directory admission and locking layer in state_lock.go. Require a dedicated canonical absolute path and pin it with os.Root. Before creating queue.lock and again under the lock, reject unrelated entries, symlinks, aliases, unsafe ownership, modes, access grants and linked files. Check an existing openai-reservations file during admission even when there is no model budget. Accept the private layout used by existing Maxxing runners, including recognized candidate or staging paths. On macOS check extended ACLs through a bounded, credential-free command. Hold a nonblocking exclusive flock on the same open queue.lock for the callback and confirm its canonical name and identity before and after the callback. Keep the storage checks available for the later ledger and attempt adapters. Add --fixture-go-state-lock to main.go with pure cases for expected entry names, modes and ACL output, and exact stdout PASS GoStateLockFixture. The operator will separately check real storage, rejected admission, and contention with Ruby. Keep existing routes. Reservation writes and attempt receipts belong to later contracts.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/state_lock.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": [],
+      "checks": [
+        { "args": ["--fixture-go-state-lock"], "expectedOutput": "PASS GoStateLockFixture" },
+        { "args": ["--fixture-go-command"], "expectedOutput": "PASS GoCommandFixture" },
+        { "args": ["--fixture-go-contracts"], "expectedOutput": "PASS GoContractsFixture" }
+      ],
+      "language": "go"
+    }
+  ]
+}
