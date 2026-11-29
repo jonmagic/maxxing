@@ -1,0 +1,21 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-6.2-astra", "effort": "low" },
+  "goals": [
+    {
+      "id": "guide-review-comments-ruby",
+      "ambitionId": "guide-refresh",
+      "title": "Reject comments outside Ruby reviewer verdict strings",
+      "body": "The macOS system Ruby JSON parser accepts C-style comments before, inside and after a JSON object. Tighten only the reviewer verdict parser in native_queue.rb. Before accepting or using a negative reason, reject /* and // markers outside JSON quoted strings, including trailing comments. Reuse the existing JSON parser for syntax, boolean types, decoded duplicate keys and UTF-8. Use a small lexical check that skips whole quoted strings and escaped quotes. Preserve literal comment markers, URLs and escaped characters inside a reason as valid. Keep raw receipts and the existing generic diagnostic for malformed replies. Add focused accepted and rejected cases to the existing native queue fixture. Use short disjoint source edits.",
+      "editableFiles": ["implementations/ruby/src/Maxxing/native_queue.rb"],
+      "contextFiles": [],
+      "checks": [
+        { "args": ["--fixture-native-queue"], "expectedOutput": "PASS RubyNativeQueue" }
+      ],
+      "language": "ruby"
+    }
+  ]
+}

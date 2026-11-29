@@ -1,6 +1,6 @@
 # Bring Maxxing up to the updated engine guide
 
-The guide update turns lessons from a running continuous software engine into specific proofs. This campaign applies those proofs to each Maxxing implementation and uses the same evidence to decide when a runner is ready for more responsibility. The campaign baseline is guide commit `7e7bcf8`, and the requirements below track the changes through `7dc9caa`. [Guide comparison](https://github.com/jonmagic/thisistheway.to/compare/7e7bcf8d01c5009d65015541d67b7eda7aa6be41...7dc9caa714edf38ff1debc6a6cc46a65065cdb0b)
+The guide update turns lessons from a running continuous software engine into specific proofs. This campaign applies those proofs to each Maxxing implementation and uses the same evidence to decide when a runner is ready for more responsibility. The campaign baseline is guide commit `7e7bcf8`, and the requirements below track the changes through `8f2299f`. [Guide comparison](https://github.com/jonmagic/thisistheway.to/compare/7e7bcf8d01c5009d65015541d67b7eda7aa6be41...8f2299f45d4237b10210ab59735c898002079dee)
 
 ## Shared goals
 
@@ -24,7 +24,7 @@ The first pass sets the OpenAI call allowance to zero. GitHub Copilot supplies t
 | Runner | First-pass contract or entry condition |
 | --- | --- |
 | TypeScript | [Reasoned review](../implementations/typescript/goals/guide-review.json) landed and replayed at `3e52a07`. |
-| Ruby | [Reasoned review](../implementations/ruby/goals/guide-review.json) landed and replayed at `3001370`. |
+| Ruby | [Reasoned review](../implementations/ruby/goals/guide-review.json) landed and replayed at `3001370`. The [comment rejection follow-up](../implementations/ruby/goals/guide-review-comments.json) landed and replayed at `425b8ac`. |
 | C# | Reasoned review passed the protected landing selfcheck and historical replay at `a3f0345`. The native [local status contract](../implementations/csharp/goals/guide-status.json) landed and replayed at `af9cf89`. It reports the exact target tip without inference. |
 | Swift | [Reasoned review](../implementations/swift/goals/guide-review.json) passed its native gate and independent review. A compiler process failed to start during health, so the live target stayed at its previous tip. |
 | Go, Java, Python | Use the shared goals while bootstrapping. Join the rotation after the native runner proves its own landing and replay. |
