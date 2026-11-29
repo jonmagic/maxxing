@@ -1,8 +1,8 @@
 # Maxxing ambitions
 
-## Priority 1 · Open source Maxxing
+## Open-source release
 
-Publish the current Maxxing reference implementations under the [ISC License](LICENSE), with one root license that covers the full project and a brief link in the [README](README.md#license). Verify both from a public view of the repository. Give this goal priority over the next language handoff. The remaining v1s can continue after release.
+The Maxxing reference implementations are public under the [ISC License](LICENSE). The [README](README.md#license) and root license were verified from a signed-out view of the [GitHub repository](https://github.com/jonmagic/maxxing). The remaining v1 handoffs can continue.
 
 ## Multilingual self-hosting
 
