@@ -21,6 +21,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return writeOutput(stdout, stderr, usage)
 		case "selfcheck":
 			return selfcheck(stdout, stderr)
+		case "--fixture-go-command":
+			if err := goCommandFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoCommandFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoCommandFixture\n")
 		case "--fixture-go-contracts":
 			if err := goContractsFixture(); err != nil {
 				fmt.Fprintf(stderr, "GoContractsFixture: %v\n", err)
