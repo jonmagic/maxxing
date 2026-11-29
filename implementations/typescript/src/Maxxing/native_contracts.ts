@@ -61,7 +61,7 @@ function decode(raw: Buffer, limit: number, label: string): string {
   return clean(value, limit, label);
 }
 
-function parseJson(source: string): unknown {
+export function parseJson(source: string): unknown {
   clean(source, maxDocumentBytes, 'JSON');
   let next = 0;
   const stringToken = /"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
