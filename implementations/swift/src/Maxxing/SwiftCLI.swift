@@ -3,6 +3,56 @@ import Foundation
 private let usage = "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
 
 #if os(macOS)
+private func fixtureScopedGuides() throws {
+    let implementation = "implementations"
+    let nested = implementation + "/\u{0301}swift"
+    let decomposed = nested + "/e\u{0301}"
+    let composed = nested + "/\u{00E9}"
+    let untracked = nested + "/untracked/AGENTS.md"
+    let expected = ["AGENTS.md", implementation + "/AGENTS.md", nested + "/AGENTS.md",
+                    decomposed + "/AGENTS.md", composed + "/AGENTS.md"]
+    let tracked = expected + [implementation + "/sibling/AGENTS.md", composed + "/deeper/AGENTS.md"]
+    var entries: [Data: Data] = [:]
+    var blobs: [String: Data] = [:]
+    for (index, path) in tracked.enumerated() {
+        let object = String(index)
+        let mode = index == 2 ? "100755" : "100644"
+        entries[Data(path.utf8)] = Data("\(mode) blob \(object)\t\(path)\0".utf8)
+        blobs[object] = Data("guide \(index)\r\n".utf8)
+    }
+    let invalid = nested + "/invalid/AGENTS.md"
+    let oversized = nested + "/oversized/AGENTS.md"
+    let link = nested + "/link/AGENTS.md"
+    let alias = nested + "/alias/AGENTS.md"
+    entries[Data(invalid.utf8)] = Data("100644 blob invalid\t\(invalid)\0".utf8)
+    entries[Data(oversized.utf8)] = Data("100644 blob oversized\t\(oversized)\0".utf8)
+    entries[Data(link.utf8)] = Data("120000 blob link\t\(link)\0".utf8)
+    entries[Data(alias.utf8)] = Data("100644 blob alias\t\(nested)/Alias/AGENTS.md\0".utf8)
+    blobs["invalid"] = Data([0xFF])
+    blobs["oversized"] = Data(String(repeating: "\u{00E9}", count: 4_001).utf8)
+    var lookups = Set<Data>()
+    var reads: [String] = []
+    let guides = try NativeQueue.scopedGuides([
+        composed + "/First.swift", decomposed + "/Second.swift", nested + "/Third.swift",
+        nested + "/untracked/Absent.swift", nested + "/invalid/File.swift", nested + "/oversized/File.swift",
+        nested + "/link/File.swift", nested + "/alias/File.swift"
+    ], treeEntry: { path in
+        let key = Data(path.utf8)
+        lookups.insert(key)
+        return entries[key] ?? Data()
+    }, readBlob: { object in
+        reads.append(object)
+        guard let data = blobs[object] else { throw NativeQueue.Failure("Unexpected fixture blob read: \(object)") }
+        return data
+    })
+    let expectedReads = Set(expected.indices.map { String($0) } + ["invalid", "oversized"])
+    guard guides.map({ Data($0.path.utf8) }) == expected.map({ Data($0.utf8) }),
+          guides.map({ Data($0.content.utf8) }) == expected.indices.map({ Data("guide \($0)\r\n".utf8) }),
+          lookups.contains(Data(untracked.utf8)), Set(reads) == expectedReads, reads.count == expectedReads.count else {
+        throw NativeQueue.Failure("Unexpected scoped guide selection, order, or blob reads.")
+    }
+}
+
 private func fixtureCandidateRetry() throws {
     enum Step: Equatable { case rejected, success, ineligible }
     func check(_ enabled: Bool, _ script: [Step], calls expected: Int, result: Step) throws {
@@ -78,6 +128,14 @@ private func fixtureDisjointEdits() throws {
 func runSwiftCli(_ arguments: [String]) {
     switch arguments {
     #if os(macOS)
+    case ["--fixture-scoped-guides"]:
+        do {
+            try fixtureScopedGuides()
+            print("PASS SwiftScopedAgentGuides")
+        } catch {
+            writeError("scoped guides fixture failed: \(error.localizedDescription)")
+            exit(1)
+        }
     case ["--fixture-gate-classification"]:
         guard NativeQueue.isDeterministicGateRejection(NativeQueue.Failure("gate failed; see gate.json.")),
               !NativeQueue.isDeterministicGateRejection(NativeQueue.Failure("gate failed; see gate.json")),
