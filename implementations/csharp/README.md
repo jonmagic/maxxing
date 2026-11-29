@@ -9,7 +9,7 @@ dotnet build implementations/csharp/src/Maxxing
 dotnet run --project implementations/csharp/src/Maxxing -- selfcheck
 ```
 
-`selfcheck` uses disposable Git repositories and fixture providers. It exercises rebase, provenance recovery, failed gates and health checks, negative and malformed reviewer verdicts, a concurrent ref update, and inference budget and fallback behavior. It uses no model credentials.
+`selfcheck` uses disposable Git repositories and fixture providers. The queue fixture loads a manifest, applies a proposed edit, and runs real Git and content checks. Look for `PASS QueueLand`, `PASS QueueIncompleteReview`, `PASS QueueInterruptedAfterAdvance`, and `PASS QueueWipedState`. Those cases cover a single landing, rejection before health, and replay without new inference after a simulated interruption or a complete state wipe. The selfcheck also covers failed gates, failed health checks, concurrent ref updates, and inference routing. It uses no model credentials.
 
 ## Live queues
 

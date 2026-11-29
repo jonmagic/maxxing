@@ -13,7 +13,7 @@ dotnet build implementations/csharp/src/Maxxing
 dotnet run --project implementations/csharp/src/Maxxing -- selfcheck
 ```
 
-Look for `selfcheck passed`. The selfcheck uses temporary repositories and test providers, so you can see how Maxxing handles a landing, a rejected review, and a replay without setting up an AI account.
+Look for `selfcheck passed`. The selfcheck uses temporary repositories and test providers. It exercises a queue landing, a rejected review, and replay after a simulated interruption or a state wipe without setting up an AI account.
 
 Next, [run your first queue](docs/first-queue.md). You'll give Maxxing a one-file change to its own CLI, inspect the landed commit, and rerun the queue to see how it remembers the work.
 

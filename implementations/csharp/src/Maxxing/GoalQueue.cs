@@ -32,11 +32,15 @@ internal static partial class GoalQueue
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
-    public static async Task<int> RunAsync(string repository, string state, string queueFile, IInference inference)
+    public static Task<int> RunAsync(string repository, string state, string queueFile, IInference inference)
+        => RunAsync(repository, state, queueFile, inference, new Verification().RunAsync);
+
+    internal static async Task<int> RunAsync(string repository, string state, string queueFile, IInference inference,
+        Func<string, ContractCheck[], Task<CommandResult>> verify, Action? afterRefAdvance = null)
     {
-        if (!OperatingSystem.IsMacOS())
+        if (OperatingSystem.IsWindows())
         {
-            throw new InvalidOperationException("Live verification requires the macOS sandbox-exec adapter.");
+            throw new PlatformNotSupportedException("The queue requires Unix file permissions.");
         }
 
         var repoPath = Path.GetFullPath(repository);
@@ -50,7 +54,6 @@ internal static partial class GoalQueue
         var settings = JsonSerializer.Deserialize<QueueSettings>(await File.ReadAllTextAsync(queueFile), Json)
             ?? throw new InvalidOperationException("The queue must contain settings.");
         Validate(settings);
-        var verification = new Verification();
         state = Path.GetFullPath(state);
         Directory.CreateDirectory(state, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         using var queueLock = new FileStream(Path.Combine(state, "queue.lock"), new FileStreamOptions
@@ -84,7 +87,7 @@ internal static partial class GoalQueue
                     await SourceEdits.ApplyAsync(path, item, reply.Text);
                     builder = reply.Route;
                 },
-                path => verification.RunAsync(path, item.Checks),
+                path => verify(path, item.Checks),
                 async input =>
                 {
                     var prompt = """
@@ -97,8 +100,8 @@ internal static partial class GoalQueue
                         """ + "\n" + JsonSerializer.Serialize(input, PromptJson);
                     return (await router.ReviewAsync(prompt, builder!)).Text;
                 },
-                path => verification.RunAsync(path, item.Checks),
-                requireOriginalBase: true);
+                path => verify(path, item.Checks),
+                requireOriginalBase: true, afterRefAdvance: afterRefAdvance);
             Console.WriteLine($"goal {item.Id} {outcome}");
             if (outcome is not ("landed" or "already-landed"))
             {

@@ -24,7 +24,8 @@ internal static class Landing
         Func<string, Task<CommandResult>> gate,
         Func<ReviewInput, Task<string>> review,
         Func<string, Task<CommandResult>> health,
-        bool requireOriginalBase = false)
+        bool requireOriginalBase = false,
+        Action? afterRefAdvance = null)
     {
         var baseCommit = await repo.TipAsync(target);
         var previous = await FindAsync(repo, baseCommit, goal);
@@ -122,6 +123,10 @@ internal static class Landing
             }
 
             var update = await repo.AdvanceAsync(target, candidate, liveTip);
+            if (update.ExitCode == 0)
+            {
+                afterRefAdvance?.Invoke();
+            }
             await SaveAsync(attempt, "advance", update);
             return update.ExitCode == 0 ? "landed" : "advance-failed";
         }

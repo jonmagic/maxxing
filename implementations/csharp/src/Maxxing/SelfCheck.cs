@@ -41,6 +41,7 @@ internal static class SelfCheck
             await VerifyAsync(fixtures.FullName, Scenario.LegacyReview, "review-rejected");
             await VerifyAsync(fixtures.FullName, Scenario.FailedHealth, "health-failed");
             await VerifyAsync(fixtures.FullName, Scenario.StaleTip, "advance-failed");
+            await SelfCheckQueue.RunAsync(fixtures.FullName);
             await SelfCheckInference.RunAsync(fixtures.FullName);
             VerifySourceScopes();
             VerifySwiftSourceIndex();
