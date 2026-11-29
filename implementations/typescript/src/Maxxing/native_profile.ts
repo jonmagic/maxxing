@@ -14,6 +14,10 @@ export function isSourcePath(language: SourceLanguage, path: string): boolean {
   return /^[A-Za-z0-9_][A-Za-z0-9_.-]*(?![\s\S])/.test(stem);
 }
 
+export function isSourceGuidePath(language: SourceLanguage, path: string): boolean {
+  return path === sourceProfiles[language].root + 'AGENTS.md';
+}
+
 export function isEditableSourcePath(language: SourceLanguage, path: string): boolean {
   if (!isSourcePath(language, path)) return false;
   const { root, entry } = sourceProfiles[language];

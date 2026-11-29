@@ -5,7 +5,7 @@ import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runCommand } from './native_command.ts';
 import type { CommandResult } from './native_command.ts';
-import { isEditableSourcePath, isSourcePath, sourceProfiles } from './native_profile.ts';
+import { isEditableSourcePath, isSourceGuidePath, isSourcePath, sourceProfiles } from './native_profile.ts';
 import type { SourceLanguage } from './native_profile.ts';
 
 const executable = '/Library/Developer/CommandLineTools/usr/bin/git';
@@ -68,7 +68,7 @@ function checkPath(path: string, mode: Mode): void {
       check(actual === expected && (parts.length !== i + 1 || mode === '40000'), 'aliased or non-tree source root');
     }
     if (path.startsWith(root)) {
-      check(mode !== '40000' && isSourcePath(language, path), `invalid ${language} source entry`);
+      check(mode !== '40000' && (isSourcePath(language, path) || isSourceGuidePath(language, path)), `invalid ${language} source entry`);
     }
   }
 }
@@ -582,7 +582,16 @@ export async function validateGitFixture(): Promise<void> {
   const goRoot = sourceProfiles.go.root;
   const goPath = goRoot + 'adapter.go';
   const goFixture = goRoot + 'AdapterFixture.go';
-  for (const { root, components } of sourceRoots) {
+  for (const { language, root, components } of sourceRoots) {
+    const guide = root + 'AGENTS.md';
+    checkPath(guide, '100644');
+    checkPath(guide, '100755');
+    assert.throws(() => checkPath(guide, '40000'), /invalid .* source entry/);
+    for (const name of ['agents.md', 'AGENTS.MD', 'nested/AGENTS.md', 'README.md']) {
+      assert.throws(() => checkPath(root + name, '100644'), /invalid .* source entry/);
+    }
+    assert.throws(() => checkPath(root.replace('/Maxxing/', '/maxxing/') + 'AGENTS.md', '100644'), /source root/);
+    assert.throws(() => editPath(language, guide), /protected or out-of-scope edit path/);
     for (let n = 1; n <= components.length; n++) {
       const ancestor = components.slice(0, n).join('/');
       assert.throws(() => checkPath(ancestor, '100644'), /source root/);
