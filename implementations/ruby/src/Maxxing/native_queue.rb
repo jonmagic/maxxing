@@ -93,6 +93,9 @@ module NativeQueue
   def require_review_approval(review)
     message = 'independent review rejected candidate'
     verdict = NativeContracts.parse(review)
+    review.b.scan(%r{"(?:[^"\\]++|\\.)*"|/[/*]}m) do |token|
+      raise Error, message if token.start_with?('/')
+    end
     NativeContracts.fields(verdict, %w[accept reason], 'review verdict')
     reason = NativeContracts.text(verdict['reason'], 1024, 'review reason')
     raise Error, message unless reason.match?(/[^[:space:]]/)
@@ -435,12 +438,19 @@ module NativeQueue
     identity = { 'Goal-Id' => 'fixture', 'Contract-Hash' => NativeContracts.goal_hash(goal), 'Ambition-Id' => 'fixture' }
     common = %i[lock pin replay attempt reserve builder overflow stage gate]
     reason = "Run --version\nExpected new; got \e[31mold\e[0m"
+    literal_markers = "See \"https://example.test\" and /* literal */ at C:\\tmp"
     approvals = {
       land: ' {"accept":true,"reason":"Diff satisfies the contract"} ',
-      land_reason_first: JSON.generate('reason' => "\u00e9" * 512, 'accept' => true)
+      land_reason_first: JSON.generate('reason' => "\u00e9" * 512, 'accept' => true),
+      land_literal_markers: JSON.generate('accept' => true, 'reason' => literal_markers)
     }
     rejected_reviews = {
       actionable: " \t#{JSON.generate('accept' => false, 'reason' => reason)}\r\n".b,
+      actionable_literal_markers: JSON.generate('accept' => false, 'reason' => literal_markers),
+      leading_comment: '/* before */ {"accept":true,"reason":"looks good"}',
+      interior_comment: "{\"accept\":true,// inside\n\"reason\":\"looks good\"}",
+      trailing_comment: '{"accept":false,"reason":"defect"} /* after */',
+      trailing_line_comment: "#{JSON.generate('accept' => true, 'reason' => literal_markers)} // after\n",
       legacy_approval: '{"approved":true}', legacy_rejection: '{"approved":false,"reason":"defect"}',
       missing_reason: '{"accept":true}', missing_accept: '{"reason":"looks good"}',
       malformed: '{"accept":true,"reason":',
@@ -549,6 +559,7 @@ module NativeQueue
         if rejected_reviews.key?(scenario)
           message = 'independent review rejected candidate'
           message += ': "Run --version\nExpected new; got \e[31mold\e[0m"' if scenario == :actionable
+          message += ": #{literal_markers.dump}" if scenario == :actionable_literal_markers
         end
         raise unless error.message == message
       end
