@@ -72,6 +72,16 @@ async function main(args: string[]): Promise<number> {
       case '--version':
         console.log('maxxing-typescript 0.1.0');
         return 0;
+      case '--fixture-native-gate':
+        try {
+          const { validateGateFixture } = await import('./native_gate.ts');
+          await validateGateFixture();
+          console.log('PASS TypeScriptNativeGate');
+          return 0;
+        } catch (error) {
+          console.error(`native gate fixture failed: ${error instanceof Error ? error.message : String(error)}`);
+          return 1;
+        }
       case '--fixture-native-command':
         try {
           const { validateCommandFixture } = await import('./native_command.ts');
