@@ -11,6 +11,14 @@ dotnet run --project implementations/csharp/src/Maxxing -- selfcheck
 
 `selfcheck` uses disposable Git repositories and fixture providers. The queue fixture loads a manifest, applies a proposed edit, and runs real Git and content checks. Look for `PASS QueueLand`, `PASS QueueIncompleteReview`, `PASS QueueInterruptedAfterAdvance`, and `PASS QueueWipedState`. Those cases cover a single landing, rejection before health, and replay without new inference after a simulated interruption or a complete state wipe. The selfcheck also covers failed gates, failed health checks, concurrent ref updates, and inference routing. It uses no model credentials.
 
+On macOS, you can also kill a disposable queue immediately after Git advances its ref and verify the restart.
+
+```sh
+sh implementations/csharp/verify-recovery.sh
+```
+
+Look for `PASS CSharpQueueAbruptRefAdvanceReplay`. The fixture providers use no credentials. The command reports whether an abandoned worktree was present after replay and removes its temporary test repositories on success.
+
 ## Live queues
 
 Live execution uses macOS `sandbox-exec`, an installed .NET SDK, and an authenticated `copilot` CLI on PATH. When the manifest gives OpenAI a positive allowance, C# also uses the authenticated `codex` CLI for those builds. Codex uses its existing login. Copilot starts with an empty session configuration and uses its Keychain login or `COPILOT_GITHUB_TOKEN` from the environment. Model IDs and reasoning effort come from the queue.
