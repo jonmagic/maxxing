@@ -16,6 +16,7 @@ module NativeGate
     (deny default)
     (allow sysctl-read)
     (allow file-read-metadata)
+    (allow file-read* (literal "/"))
     (allow file-read* (subpath "/System/Library")
                       (subpath "/usr/lib")
                       (literal "/dev/null") (literal "/dev/urandom")
@@ -23,6 +24,7 @@ module NativeGate
                       (subpath (param "SNAPSHOT"))
                       (subpath (param "SCRATCH")))
     (allow file-write* (subpath (param "SCRATCH")))
+    (allow file-write* (literal "/dev/null"))
     (allow process-exec (literal "#{RUBY}"))
   SB
   TRUSTED = <<~SB.freeze
@@ -246,7 +248,12 @@ module NativeGate
            trusted[2].scan(exec_literals).flatten == ['/usr/bin/ruby', '/Library/Developer/CommandLineTools/usr/bin/git'] &&
            trusted[2].include?('(allow process-fork)') &&
            !syntax[2].include?('(allow signal') && trusted[2].include?('(allow signal (target same-sandbox))') &&
-           [syntax, explicit, trusted].none? { |argv| argv[2].include?(HDIUTIL) }
+           [syntax, explicit, trusted].all? { |argv|
+             rules = argv[2].lines.map(&:strip)
+             rules.include?('(allow file-read* (literal "/"))') &&
+               rules.include?('(allow file-write* (literal "/dev/null"))') &&
+               !argv[2].include?('(subpath "/")') && !argv[2].include?(HDIUTIL)
+           }
       raise 'Native gate argv or sandbox policy mismatch'
     end
     bytes = "\x00\xff".b
