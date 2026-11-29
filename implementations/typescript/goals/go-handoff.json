@@ -189,7 +189,7 @@
       "ambitionId": "multilingual-self-host",
       "title": "Build bounded native Go subprocess execution",
       "language": "go",
-      "body": "Add command.go using the Go standard library for an engine-owned subprocess primitive. Accept a concrete CommandOptions with absolute executable argv, absolute cwd, explicit environment, optional raw stdin, finite positive timeout and bounded combined stdout/stderr. No implicit shell, cwd or inherited environment. Validate invalid NULs and duplicate environment names. Use exec.Cmd with the macOS POSIX process group, asynchronous waiting, and group cleanup on time or output limit. Reap the leader and close pipes. Preserve arbitrary stdout and stderr bytes independently within the combined limit and distinguish normal exit, signal, timeout, and output-limit termination, including actual exit code/signal when known. An uncertain start or cleanup fails closed rather than claiming success. Keep all output/error messages bounded and independent of credential values. Use the smallest design you can verify with an in-memory fixture for binary output, shared byte cap, input validation, and status classification. Expose it as --fixture-go-command through main.go, printing exactly PASS GoCommandFixture. Do not launch a real subprocess in this fixture because the TypeScript candidate runtime denies fork. Preserve existing help, versions, selfcheck and other fixtures. Do not build provider transport or queue dispatch yet. The TypeScript gate has a separate trusted controller receipt kind selfcheck. Compare Go expectedOutput only to the matching kind check receipts after the Go build.",
+      "body": "Add command.go using the Go standard library for an engine-owned subprocess primitive. Accept a concrete CommandOptions with absolute executable argv, absolute cwd, explicit environment, optional raw stdin, finite positive timeout and bounded combined stdout/stderr. No implicit shell, cwd or inherited environment. Validate invalid NULs and duplicate environment names. Use the Go standard library to start a child in its own macOS POSIX process group. Bound waiting and clean up the group on time or output limit. Keep signalling and reaping under one owner. Reap the leader and close pipes. Preserve arbitrary stdout and stderr bytes independently within the combined limit and distinguish normal exit, signal, timeout, and output-limit termination, including actual exit code/signal when known. An uncertain start or cleanup fails closed rather than claiming success. Keep all output/error messages bounded and independent of credential values. Use the smallest design you can verify with an in-memory fixture for binary output, shared byte cap, input validation, and status classification. Expose it as --fixture-go-command through main.go, printing exactly PASS GoCommandFixture. Do not launch a real subprocess in this fixture because the TypeScript candidate runtime denies fork. Preserve existing help, versions, selfcheck and other fixtures. Do not build provider transport or queue dispatch yet. The TypeScript gate has a separate trusted controller receipt kind selfcheck. Compare Go expectedOutput only to the matching kind check receipts after the Go build. Require a non-nil explicit environment, including an explicitly empty environment when requested. Use a single reaping owner and never send a signal to the negative PGID after the leader has been reaped. Keep cleanup within an independent deadline, and retain captured with-bounds output even when cleanup cannot be confirmed. The submitted candidate starts from the previous live TypeScript-generated Go patch and includes operator changes to synchronize group signalling and reaping. It passed real Go subprocess tests for exact binary stdout and distinct stderr, a nonzero exit, a timeout, an output limit on a still-running child, and rejection of an omitted environment. Observe an already-detected output limit before reaping the leader, even if both pipe drains complete first. On a cleanup deadline, preserve captured bytes, fail closed, and transfer an unreaped leader to a single asynchronous waiter. Real subprocess tests pass, including an immediate parent exit with a same-group child whose output is redirected.",
       "editableFiles": [
         "implementations/go/src/Maxxing/command.go",
         "implementations/go/src/Maxxing/main.go"
@@ -213,6 +213,38 @@
             "selfcheck"
           ],
           "expectedOutput": "selfcheck passed"
+        }
+      ]
+    },
+    {
+      "id": "go-native-state",
+      "ambitionId": "multilingual-self-host",
+      "title": "Add Go queue locking, rolling allowance, and durable attempt evidence",
+      "language": "go",
+      "body": "Add state.go with standard-library local state for the native Go queue. Use a canonical dedicated state path, owner-only storage, a single nonblocking exclusive macOS flock on queue.lock, and a callback or close discipline that keeps the same opened lock for the whole queue. Reject path aliases, symlinks and wrong file types before state writes. Use the shared openai-reservations format: UTF-8 UTC ISO timestamps with newline, Z or +00:00 and up to seven fractional digits. Reserve before inference with a rolling 24-hour window. A zero limit never claims a reservation. Keep the bounded ledger under the lock, validate it before every reservation, and replace it atomically only after fsync. No clock sleeps. Create evidence/<32 lowercase hex characters>/ as an owner-only attempt directory using crypto/rand, with size-bounded exclusive regular-file writes for safe receipt basenames. Preserve arbitrary receipt bytes and error when an operation cannot be confirmed. Add an in-memory --fixture-go-state route in main.go that exercises strict timestamp parsing, cutoff semantics, persisted bytes, zero budget, attempt name/path validation, and oversize or malformed ledger rejection. Its only stdout is PASS GoStateFixture. The fixture must avoid filesystem writes or process forks because the TypeScript candidate runtime denies both. The operator will run real temp directory and lock interoperability checks separately. Preserve all existing CLI and fixture routes. No provider invocation or queue dispatch yet. The trusted TypeScript controller selfcheck receipt is separate from every Go kind check receipt.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/state.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-go-state"
+          ],
+          "expectedOutput": "PASS GoStateFixture"
+        },
+        {
+          "args": [
+            "--fixture-go-command"
+          ],
+          "expectedOutput": "PASS GoCommandFixture"
+        },
+        {
+          "args": [
+            "--fixture-go-contracts"
+          ],
+          "expectedOutput": "PASS GoContractsFixture"
         }
       ]
     }
