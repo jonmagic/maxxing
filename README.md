@@ -1,14 +1,42 @@
-# maxxing
+# Maxxing
 
-Maxxing is an experiment in building a continuous software engine in multiple languages. The engine takes a bounded goal contract through isolated implementation, independent verification, and safe Git landing.
+Maxxing is a set of reference implementations that complement the [Build a Continuous Software Engine guide](https://thisistheway.to/engine/). Pick a language to see how the guide works in code and get a starting point for building an engine of your own.
 
-| Implementation | Status |
+Give Maxxing one small change and a way to tell if it worked. It asks a coding agent for a patch, runs checks in isolation, and sends the diff and evidence to a fresh reviewer. If the change also passes a separate health check, Maxxing records it in Git. You can follow what happened from the commit back to the checks and review.
+
+## Try it
+
+Open a terminal at the root of this checkout. You'll need the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), Git, and a standard macOS or Linux shell.
+
+```sh
+dotnet build implementations/csharp/src/Maxxing
+dotnet run --project implementations/csharp/src/Maxxing -- selfcheck
+```
+
+Look for `selfcheck passed`. The selfcheck uses temporary repositories and test providers, so you can see how Maxxing handles a landing, a rejected review, and a replay without setting up an AI account.
+
+Next, [run your first queue](docs/first-queue.md). You'll give Maxxing a one-file change to its own CLI, inspect the landed commit, and rerun the queue to see how it remembers the work.
+
+## Pick an implementation
+
+The v1 campaign starts with C#. Each version after C# is bootstrapped by its predecessor, then proves it can land a verified improvement to its own code. After its v1 proof and any successor handoff, each version waits for Jonathan Hoyt to assign a project beyond Maxxing. The [multilingual ambition](AMBITION.md) tracks the handoffs and proof requirements.
+
+| Implementation | Verified milestone |
 | --- | --- |
-| [C#](implementations/csharp/README.md) | Verified live self-builds in the campaign repository |
-| [Swift](implementations/swift/README.md) | Verified live self-builds in a disposable pilot. Campaign handoff under review. |
-| [Ruby](implementations/ruby/README.md) | Verified live self-build and replay in the pilot |
-| [TypeScript](implementations/typescript/README.md) | Ruby landed the executable and is building its native queue |
+| [C#](implementations/csharp/README.md) | Live self-builds in the campaign repository |
+| [Swift](implementations/swift/README.md) | Live self-build and replay in the pilot |
+| [Ruby](implementations/ruby/README.md) | Live self-build and replay in the pilot |
+| [TypeScript](implementations/typescript/README.md) | Live self-build and replay in the pilot |
+| Go | TypeScript is building the handoff |
+| Java | Planned |
+| Python | Planned |
 
-New implementations live in `implementations/<language>/` and own their toolchains. The [continuous software engine specification](https://thisistheway.to/engine/llms-full.txt) describes the shared behavior and adversarial proof obligations. Cross-language fixtures can live at the root once a second implementation needs them.
+## Read and contribute
 
-The [multilingual self-hosting ambition](AMBITION.md) defines the implementation order and the proof required to hand execution to each successor.
+- [Find a component in the code](docs/engine-map.md). Start with one chapter of the engine guide and follow it to the corresponding code in your language. The [full engine specification](https://thisistheway.to/engine/llms-full.txt) includes the interfaces and proof requirements.
+- [Read the ethos](docs/ethos.md). It explains what we mean by working continuously, being approachable, and staying reachable when something fails.
+- [Open an issue](https://github.com/jonmagic/maxxing/issues/new) if you have a question or get stuck. Tell us which language you tried, the command you ran, and the output you saw. Questions and fixes to the walkthrough are welcome.
+
+## License
+
+Maxxing and all of its implementations are available under the [ISC License](LICENSE).

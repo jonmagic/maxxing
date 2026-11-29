@@ -1,14 +1,18 @@
 # Swift implementation
 
-Follow the [Swift agent guide](AGENTS.md) for implementation-specific checks and boundaries.
-
-The native Swift executable was bootstrapped by the C# Maxxing queue. The landing ran the Swift compiler and native Git fixture inside the workspace sandbox, passed independent review, and reran health checks before updating the isolated target ref.
-
-In the pilot, the native Swift queue then landed its own help alias at `ff98a5f`. The rebuilt runner recognized the landing on replay. That queue also landed the Ruby entry point and its native queue before handing execution to Ruby.
-
-Build and run from the repository root using the macOS Command Line Tools:
+Use macOS with the Command Line Tools. Build from the root of the checkout, then run the local selfcheck with fixture providers.
 
 ```sh
 bash implementations/swift/build.sh implementations/swift/src/Maxxing implementations/swift/bin/maxxing-swift
 implementations/swift/bin/maxxing-swift selfcheck
 ```
+
+Look for `selfcheck passed`. The check covers the Swift Git fixture, provider routing, sandbox isolation, and process cleanup.
+
+For live work, use a dedicated local bare Git target with committed Swift source, its separate state directory, a Swift queue manifest, and authenticated provider CLIs for the selected routes. Replace the three placeholders with your paths.
+
+```sh
+implementations/swift/bin/maxxing-swift run-queue BARE_TARGET STATE_DIRECTORY QUEUE_JSON
+```
+
+The [Swift self-build contract](goals/self-host.json) records the help alias that landed at `ff98a5f` in the pilot. The rebuilt runner recognized the change on replay. Follow the [first queue walkthrough](../../docs/first-queue.md) for an example that adds a new change, then use the [engine map](../../docs/engine-map.md) and [Swift agent guide](AGENTS.md) to find Swift's implementation and checks.

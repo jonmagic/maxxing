@@ -1,0 +1,26 @@
+{
+  "openAiCallsPerDay": 0,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "gpt-6.2-sol", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-6.2-astra", "effort": "low" },
+  "goals": [
+    {
+      "id": "first-cli-about",
+      "ambitionId": "first-queue",
+      "title": "Add a one-line about command",
+      "body": "Accept the single argument about and print exactly Maxxing runs verified goals. followed by a newline, then exit zero. Preserve the existing commands, help text, and unknown-command behavior. Edit only Program.cs.",
+      "editableFiles": ["implementations/csharp/src/Maxxing/Program.cs"],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": ["run", "--no-build", "--project", "implementations/csharp/src/Maxxing", "--", "about"],
+          "expectedOutput": "Maxxing runs verified goals."
+        },
+        {
+          "args": ["run", "--no-build", "--project", "implementations/csharp/src/Maxxing", "--", "--version"],
+          "expectedOutput": "maxxing 1.0.0"
+        }
+      ]
+    }
+  ]
+}

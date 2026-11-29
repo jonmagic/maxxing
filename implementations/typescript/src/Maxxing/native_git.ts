@@ -5,11 +5,15 @@ import type { BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runCommand } from './native_command.ts';
 import type { CommandResult } from './native_command.ts';
+import { isEditableSourcePath, isSourcePath, sourceProfiles } from './native_profile.ts';
+import type { SourceLanguage } from './native_profile.ts';
 
 const executable = '/Library/Developer/CommandLineTools/usr/bin/git';
 const ref = 'refs/heads/main';
-const scope = ['implementations', 'typescript', 'src', 'Maxxing'];
-const prefix = scope.join('/') + '/';
+const sourceRoots = (['typescript', 'go'] as const).map(language => {
+  const { root } = sourceProfiles[language];
+  return { language, root, components: root.slice(0, -1).split('/') };
+});
 const cap = 8 * 1024 * 1024;
 const aggregate = 4 * cap;
 const zero = '0'.repeat(40);
@@ -32,7 +36,6 @@ function check(ok: unknown, detail: string): asserts ok {
 
 const hex = (s: string, n: number) => s.length === n && !/[^0-9a-f]/.test(s);
 const fold = (s: string) => s.replace(/[A-Z]/g, c => c.toLowerCase());
-const sourceName = (s: string) => s.length <= 240 && !/[^A-Za-z0-9_.-]/.test(s) && /^[A-Za-z0-9_]/.test(s) && s.endsWith('.ts');
 
 function oid(s: string): string {
   check(hex(s, 40) && s !== zero, 'invalid SHA-1 object ID');
@@ -57,18 +60,21 @@ function checkPath(path: string, mode: Mode): void {
   check(!/[^\x20-\x7e]/.test(path), 'non-ASCII tree path');
   const parts = path.split('/');
   check(parts.length <= 64 && parts.every(p => p && p !== '.' && p !== '..' && fold(p) !== '.git'), 'invalid tree path');
-  for (let n = 1; n <= Math.min(parts.length, scope.length); n++) {
-    const actual = parts.slice(0, n).join('/');
-    const expected = scope.slice(0, n).join('/');
-    if (fold(actual) !== fold(expected)) break;
-    check(actual === expected && (parts.length !== n || mode === '40000'), 'aliased or non-tree source root');
+  for (const { language, root, components } of sourceRoots) {
+    for (let i = 0; i < Math.min(parts.length, components.length); i++) {
+      const actual = parts[i];
+      const expected = components[i];
+      if (fold(actual) !== fold(expected)) break;
+      check(actual === expected && (parts.length !== i + 1 || mode === '40000'), 'aliased or non-tree source root');
+    }
+    if (path.startsWith(root)) {
+      check(mode !== '40000' && isSourcePath(language, path), `invalid ${language} source entry`);
+    }
   }
-  check(!path.startsWith(prefix) || (mode !== '40000' && sourceName(path.slice(prefix.length))), 'invalid TypeScript source entry');
 }
 
-function editPath(path: string): void {
-  const name = path.slice(prefix.length);
-  check(path.startsWith(prefix) && sourceName(name) && !/^main\.ts$|fixture/i.test(name), 'protected or out-of-scope edit path');
+function editPath(language: SourceLanguage, path: string): void {
+  check(isEditableSourcePath(language, path), 'protected or out-of-scope edit path');
 }
 
 type ObjectBudget = { remaining: number };
@@ -324,7 +330,8 @@ function configOkay(bytes: Buffer): void {
   check(seen.has('core.bare') && seen.has('core.repositoryformatversion'), 'missing bare repository configuration');
 }
 
-export async function pinGit(store: string) {
+export async function pinGit(store: string, language: SourceLanguage = 'typescript') {
+  check(language === 'typescript' || language === 'go', 'unsupported source language');
   check(isAbsolute(store) && resolve(store) === store && !store.includes('\0') && store !== '/', 'expected exact absolute repository path');
   const root = exact(store, 'directory');
   const env = {
@@ -434,7 +441,7 @@ export async function pinGit(store: string) {
       const edited = new Set<string>();
       let size = 0;
       for (const { path, content } of edits) {
-        editPath(path);
+        editPath(language, path);
         const key = fold(path);
         const old = original.get(path);
         check(!edited.has(key) && (!spellings.has(key) || old) && old?.mode !== '40000', 'aliased or duplicate edit');
@@ -570,12 +577,34 @@ export async function pinGit(store: string) {
 }
 
 export async function validateGitFixture(): Promise<void> {
-  for (const path of ['Implementations/typescript/src/Maxxing/a.ts', 'implementations/TypeScript/src/Maxxing/a.ts', 'implementations/typescript/src/maxxing/a.ts', ...scope.map((_, i) => scope.slice(0, i + 1).join('/'))]) {
-    assert.throws(() => checkPath(path, '100644'), /source root/);
+  const prefix = sourceProfiles.typescript.root;
+  const scope = prefix.slice(0, -1).split('/');
+  const goRoot = sourceProfiles.go.root;
+  const goPath = goRoot + 'adapter.go';
+  const goFixture = goRoot + 'AdapterFixture.go';
+  for (const { root, components } of sourceRoots) {
+    for (let n = 1; n <= components.length; n++) {
+      const ancestor = components.slice(0, n).join('/');
+      assert.throws(() => checkPath(ancestor, '100644'), /source root/);
+      checkPath(ancestor, '40000');
+    }
+    checkPath(root.slice(0, -1), '40000');
   }
-  checkPath(scope.join('/'), '40000');
-  editPath(prefix + 'adapter.ts');
-  for (const name of ['main.ts', 'Fixture.ts', 'nested/adapter.ts', '../adapter.ts']) assert.throws(() => editPath(prefix + name));
+  for (const path of ['Implementations/typescript/src/Maxxing/a.ts', 'implementations/TypeScript/src/Maxxing/a.ts', 'implementations/typescript/src/maxxing/a.ts', 'implementations/Go', 'implementations/go/src/maxxing/a.go']) {
+    assert.throws(() => checkPath(path, '40000'), /source root/);
+  }
+  checkPath(goPath, '100755');
+  checkPath(goFixture, '100644');
+  for (const path of [goRoot + 'nested/adapter.go', goRoot + 'adapter.GO']) {
+    assert.throws(() => checkPath(path, '100644'), /invalid go source entry/);
+  }
+  assert.throws(() => checkPath(goPath, '40000'), /invalid go source entry/);
+  editPath('typescript', prefix + 'adapter.ts');
+  for (const name of ['main.ts', 'Fixture.ts', 'nested/adapter.ts', '../adapter.ts']) assert.throws(() => editPath('typescript', prefix + name));
+  assert.throws(() => editPath('typescript', goPath), /out-of-scope/);
+  assert.throws(() => editPath('go', prefix + 'adapter.ts'), /out-of-scope/);
+  assert.throws(() => editPath('go', goFixture), /protected/);
+  editPath('go', goPath);
   assert.ok(legacyOkay('absent', 0));
   assert.ok(legacyOkay('directory', 0));
   assert.ok(!legacyOkay('directory', 1));

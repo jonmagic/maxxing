@@ -1,0 +1,62 @@
+{
+  "openAiCallsPerDay": 1,
+  "retryFailedCandidate": true,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "typescript-go-source-profiles",
+      "ambitionId": "multilingual-self-host",
+      "title": "Add fixed native source profiles for TypeScript and Go",
+      "body": "Implement the first Go handoff prerequisite as native TypeScript code. Add native_profile.ts with two closed immutable profiles named typescript and go, and adjust native_contracts.ts to reuse the TypeScript profile for its existing path and protected-basename validation. Export an exact SourceLanguage union, sourceProfiles with root, extension and entry fields, a flat source filename/path predicate, and an editable path predicate. Use implementations/typescript/src/Maxxing/ with .ts and main.ts, and implementations/go/src/Maxxing/ with .go and main.go. Both predicates must enforce a bounded 256-byte full ASCII path, exact root spelling, flat nonempty basename, exact case-sensitive extension, and reject path traversal, slashes, backslashes, trailing controls, and empty filename stems. Keep main.ts and names containing fixture protected case-insensitively from TypeScript candidate edits. Go main.go may be created in the later Go newcomer bootstrap, and Go fixture names are read-only. The current public contract reader still accepts only TypeScript, and the TypeScript goal hash and spelling checks stay byte-compatible. Do not enable Go goals or touch Git, gate, queue, or the protected main entry in this stage. Test the production source profile predicates from validateContractsFixture through --fixture-native-contracts, including correct Go entry and file, TypeScript/Go cross-scope rejection, wrong case, traversal, trailing newline, basename without stem, overlong paths, and preserved protections. Return one creation and only the exact uniquely matching edits needed in native_contracts.ts.",
+      "language": "typescript",
+      "editableFiles": [
+        "implementations/typescript/src/Maxxing/native_profile.ts",
+        "implementations/typescript/src/Maxxing/native_contracts.ts"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-contracts"
+          ],
+          "expectedOutput": "PASS TypeScriptNativeContracts"
+        }
+      ]
+    },
+    {
+      "id": "typescript-go-git-boundary",
+      "ambitionId": "multilingual-self-host",
+      "title": "Give pinned TypeScript Git a scoped Go staging profile",
+      "body": "Extend the native TypeScript Git adapter for the later Go bootstrap without enabling Go contracts yet. Add an optional closed SourceLanguage argument to pinGit (default typescript), and authorize stage edits solely with isEditableSourcePath for the selected profile. Use fixed sourceProfiles for both tracked source roots when validating raw tree entries during every read. Within either source root require a flat regular file with exact profile extension, correct root case/spelling, and a valid full path. Require each path component that overlaps either protected root case-insensitively to be canonically spelled and be a tree when it is exactly an ancestor. Reject runtime values other than the two fixed language names at pin admission. Preserve the exact TypeScript path policy and default call signature, Git hash and byte authentication, caps, raw staging, mode preservation, sealed patches, expected-ref CAS, and no-network subprocess. Extend the existing production path checks in validateGitFixture to cover Go regular entry, Go protected fixture, mis-cased Go directory, nested Go path, alias, TypeScript staging denial for Go path, Go staging denial for TypeScript path, and legal Go creation path. The existing main.ts --fixture-native-git command must print the same PASS line. Touch only native_git.ts. Read native_profile.ts for its actual exports and reuse those predicates. Queue parsing and sandbox support will be separate verified changes.",
+      "language": "typescript",
+      "editableFiles": [
+        "implementations/typescript/src/Maxxing/native_git.ts"
+      ],
+      "contextFiles": [
+        "implementations/typescript/src/Maxxing/native_profile.ts"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-git"
+          ],
+          "expectedOutput": "PASS TypeScriptNativeGit"
+        }
+      ]
+    }
+  ]
+}

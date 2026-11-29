@@ -1,5 +1,7 @@
 # C# implementation
 
+Start with the selfcheck below, then follow the [first queue walkthrough](../../docs/first-queue.md) to land and replay a small C# change. The [engine map](../../docs/engine-map.md) links the C# code to the guide.
+
 Requires the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), Git, and the standard macOS or Linux `cmp` command. Run from the repository root.
 
 ```sh
@@ -9,33 +11,17 @@ dotnet run --project implementations/csharp/src/Maxxing -- selfcheck
 
 `selfcheck` uses disposable Git repositories and fixture providers. It exercises rebase, provenance recovery, failed gates and health checks, negative and malformed reviewer verdicts, a concurrent ref update, and inference budget and fallback behavior. It uses no model credentials.
 
-## Run a self-build queue
+## Live queues
 
-Live execution uses macOS `sandbox-exec`, an installed .NET SDK, and authenticated `codex` and `copilot` CLIs on PATH. Codex uses its existing login. Copilot starts with an empty session configuration and uses its Keychain login or `COPILOT_GITHUB_TOKEN` from the environment. Model IDs and reasoning effort come from the queue.
+Live execution uses macOS `sandbox-exec`, an installed .NET SDK, and an authenticated `copilot` CLI on PATH. When the manifest gives OpenAI a positive allowance, C# also uses the authenticated `codex` CLI for those builds. Codex uses its existing login. Copilot starts with an empty session configuration and uses its Keychain login or `COPILOT_GITHUB_TOKEN` from the environment. Model IDs and reasoning effort come from the queue.
 
-Once the engine source is committed, initialize a dedicated local target from the project root:
-
-```sh
-umask 077
-maxxing_home="$PWD/implementations/csharp/.maxxing"
-mkdir -p "$maxxing_home"
-git clone --bare --no-local . "$maxxing_home/engine.git"
-git -C "$maxxing_home/engine.git" remote remove origin
-git -C "$maxxing_home/engine.git" config user.name Maxxing
-git -C "$maxxing_home/engine.git" config user.email maxxing@example.invalid
-```
-
-For an existing target, run the queue directly:
+The [first queue walkthrough](../../docs/first-queue.md) shows how to initialize a dedicated local target from committed source. To run another goal, pass the absolute path to your target, the state directory, and the manifest.
 
 ```sh
-maxxing_home="$PWD/implementations/csharp/.maxxing"
-dotnet run --project implementations/csharp/src/Maxxing -- run-queue \
-  "$maxxing_home/engine.git" "$maxxing_home/state" \
-  implementations/csharp/goals/self-host.json
-git -C "$maxxing_home/engine.git" log -3 --format=fuller main
+dotnet run --project implementations/csharp/src/Maxxing -- run-queue BARE_TARGET STATE_DIRECTORY QUEUE_JSON
 ```
 
-The [example queue](goals/self-host.json) has two ordered C# CLI goals. To supply more work, create a queue JSON with unique goal IDs. For each goal specify its body, the source files it may edit, optional read-only context files, and deterministic checks. The checks take arguments for the sandboxed `dotnet` executable and require exit zero and exact stdout apart from trailing newlines. The queue file controls which source is sent to the configured providers. Keep the queue and target under operator control.
+Replace the three placeholders with your paths. The [campaign's self-build queue](goals/self-host.json) records how the version and help commands were built. On current source, start with the first-queue example to exercise a new change. The queue file controls which source is sent to the configured providers.
 
 Maxxing sends the listed source and tracked ancestor `AGENTS.md` guides to a fresh builder session and applies small, exact edits in the goal's allowlist. It gates the staged tree with a build, `selfcheck`, and the goal's checks in an isolated temporary tree with network access denied. The built program and source snapshot are read-only during checks. A fresh Copilot reviewer receives the contract, the exact diff, and gate output. An invalid or negative verdict blocks landing. A separate health run gates the committed tree before Maxxing advances `refs/heads/main` with compare-and-swap. If the base changes, run the queue again to build and review against the new tip.
 

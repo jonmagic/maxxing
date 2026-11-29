@@ -1,8 +1,12 @@
 # TypeScript implementation
 
-The native Ruby queue landed the [TypeScript entry point](goals/bootstrap.json) at `610fa2a` after sandboxed verification, independent review, and a separate health check. Ruby is building the [native engine](goals/engine.json) before handing off the first [TypeScript self-build](goals/self-host.json).
+Run the entry point from the repository root on macOS with the Command Line Tools and Node's native TypeScript support. The pilot used Homebrew Node 26.
 
-Run the entry point from the repository root on macOS with the Command Line Tools and Node's native TypeScript support.
+```sh
+node --no-addons implementations/typescript/src/Maxxing/main.ts selfcheck
+```
+
+Look for `selfcheck passed`. Run the syntax verifier below when changing TypeScript source.
 
 ```sh
 node --no-addons --experimental-vm-modules --input-type=module -e '
@@ -13,7 +17,16 @@ node --no-addons --experimental-vm-modules --input-type=module -e '
   const source = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(0));
   new SourceTextModule(stripTypeScriptTypes(source, { mode: "strip" }));
 ' < implementations/typescript/src/Maxxing/main.ts
-node implementations/typescript/src/Maxxing/main.ts selfcheck
 ```
 
-See the [TypeScript agent guide](AGENTS.md) for source layout and fixture boundaries.
+For live queues, use a dedicated local bare repository with committed TypeScript source, a single `main` branch and empty hook and info directories. Use `--template=''` when creating the target. The native adapters use Homebrew Node and `flock` on macOS. Make the provider CLIs for the selected routes available on PATH with their logins.
+
+```sh
+node --no-addons implementations/typescript/src/Maxxing/main.ts run-queue BARE_TARGET STATE_DIRECTORY QUEUE_JSON
+```
+
+Replace the three placeholders with your paths. For the basic queue and evidence workflow, follow the [first queue walkthrough](../../docs/first-queue.md). Use the [engine map](../../docs/engine-map.md) to find the TypeScript adapters and the [TypeScript agent guide](AGENTS.md) for source layout and fixture boundaries.
+
+## Bootstrapping history
+
+Ruby landed the [TypeScript entry point](goals/bootstrap.json) at `610fa2a` and the [native engine](goals/engine.json) at `ecbc7f8`. The native TypeScript queue landed its own [help alias](goals/self-host.json) at `9335629` with sandboxed checks, independent review, and a fresh health check. The rebuilt runner replayed the goal with the branch still at that commit. TypeScript is now building the [Go handoff](goals/go-handoff.json).
