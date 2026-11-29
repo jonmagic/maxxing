@@ -80,11 +80,31 @@
       ]
     },
     {
+      "id": "typescript-scoped-source-guides",
+      "ambitionId": "multilingual-self-host",
+      "title": "Allow exact read-only AGENTS files at supported source roots",
+      "language": "typescript",
+      "body": "Allow one exact regular AGENTS.md at each fixed TypeScript or Go source package root in the pinned Git tree, so it can be read as a scoped builder guide. Add isSourceGuidePath(language, path) to native_profile.ts, true only for sourceProfiles[language].root plus AGENTS.md, and use it in native_git.ts checkPath alongside isSourcePath. Do not authorize the guide in editPath, isEditableSourcePath, goal file scopes, build inputs, or compiler source names. Reject nonregular modes, wrong case, and other files at the source root exactly as before. Extend validateGitFixture to accept canonical TypeScript and Go guide paths, reject aliases and directories, and prove stage path validation refuses guide edits. Use minimal uniquely matching old fragments. Touch only native_profile.ts and native_git.ts.",
+      "editableFiles": [
+        "implementations/typescript/src/Maxxing/native_profile.ts",
+        "implementations/typescript/src/Maxxing/native_git.ts"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-git"
+          ],
+          "expectedOutput": "PASS TypeScriptNativeGit"
+        }
+      ]
+    },
+    {
       "id": "typescript-go-queue-handoff",
       "ambitionId": "multilingual-self-host",
       "title": "Admit and verify Go bootstrap contracts in the native TypeScript queue",
       "language": "typescript",
-      "body": "Wire the verified Go source profile, pinned Git adapter, and runGoGate into native_contracts.ts and native_queue.ts as the smallest working Go queue path. Goal.language is the fixed typescript or go SourceLanguage, still defaulting missing language to typescript. Make reading, source and context authorization, and exact splice planning use that language and existing canonical breadcrumbs. Old TypeScript contracts, hashes, scope, checks, and replay behavior must remain byte-compatible. Reject unknown language, cross-root paths, wrong extension, case aliases, protected paths, and malformed contracts. Run each admitted goal with pinGit(store, goal.language), including fresh replay pin validation. Trust and verify the TypeScript launch main.ts from the pinned tree for both languages. For Go only, load exact authorized Go blobs and collect its tracked ancestor AGENTS guides, materialize a read-only Go snapshot and verify it with the existing runGoGate({snapshot, sources, checks, store, state}). Run the existing trusted TypeScript selfcheck through runGate with no TypeScript syntax sources or explicit checks before the Go build, preserving both sets of receipts and stopping if the trusted check fails. Use helper roots from native_profile.ts to avoid constructing scopes from input strings. Keep each candidate scope to one language, and provide the complete verified Go receipt on review, health and replay. Preserve independent model selection, source-bounded prompts, evidence ownership and exact verdict, fallback/retry, Git identity and ref CAS throughout. Do not change main.ts or the gate module. Extend the existing contract fixture for default and explicit TypeScript parity, valid Go creation, invalid cross-language and protected paths, and distinct language contract hashes. Add a pure focused queue fixture for selecting the language-specific verification path if useful. Do not compile Go inside the fast TypeScript fixtures. The first real Go candidate will exercise this exact production path in a separate isolated bootstrap goal. Use the actual existing APIs, including isSourcePath(language, path), sourceProfiles[language].root and pinGit(store, language). The new verifier returns ordinary GateResult-compatible build and check receipts.",
+      "body": "Wire the verified Go source profile, pinned Git adapter, and runGoGate into native_contracts.ts and native_queue.ts as the smallest working Go queue path. Goal.language is the fixed typescript or go SourceLanguage, still defaulting missing language to typescript. Make reading, source and context authorization, and exact splice planning use that language and existing canonical breadcrumbs. Old TypeScript contracts, hashes, scope, checks, and replay behavior must remain byte-compatible. Reject unknown language, cross-root paths, wrong extension, case aliases, protected paths, and malformed contracts. Run each admitted goal with pinGit(store, goal.language), including fresh replay pin validation. Trust and verify the TypeScript launch main.ts from the pinned tree for both languages. For Go only, load exact authorized Go blobs and collect its tracked ancestor AGENTS guides, materialize a read-only Go snapshot and verify it with the existing runGoGate({snapshot, sources, checks, store, state}). Run the existing trusted TypeScript selfcheck through runGate with no TypeScript syntax sources or explicit checks before the Go build, preserving both sets of receipts and stopping if the trusted check fails. Use helper roots from native_profile.ts to avoid constructing scopes from input strings. Keep each candidate scope to one language, and provide the complete verified Go receipt on review, health and replay. Preserve independent model selection, source-bounded prompts, evidence ownership and exact verdict, fallback/retry, Git identity and ref CAS throughout. Do not change main.ts or the gate module. Extend the existing contract fixture for default and explicit TypeScript parity, valid Go creation, invalid cross-language and protected paths, and distinct language contract hashes. Add a pure focused queue fixture for selecting the language-specific verification path if useful. Do not compile Go inside the fast TypeScript fixtures. The first real Go candidate will exercise this exact production path in a separate isolated bootstrap goal. Use the actual existing APIs, including isSourcePath(language, path), sourceProfiles[language].root and pinGit(store, language). The new verifier returns ordinary GateResult-compatible build and check receipts. Reuse the existing native_gate.ts export. Reject an invalid tracked source path inside the selected root explicitly. Verify the entire tracked language source package plus edits, including unchanged sources outside the provider context allowlist. Keep the builder context itself bounded by that allowlist. The submission starts from the previous live TypeScript builder patch with operator fixes for module resolution, complete source loading, and the import-resolving queue fixture. The exact code passed strict TypeScript checking and a disposable Go landing and replay with fixture providers. The Go package needed an unchanged helper outside the builder context. Live independent review and health verification still apply. Read canonical source-root AGENTS.md through the verified Git adapter for scoped builder context. Exclude this exact guide from TypeScript and Go compiler inputs with isSourceGuidePath, keep it outside editable files, and reject all other invalid in-scope paths. Rerun the full disposable Go landing and replay with a canonical source-root guide in each language. Only the selected Go guide is visible to the fixture builder and the complete Go package passes the gate.",
       "editableFiles": [
         "implementations/typescript/src/Maxxing/native_contracts.ts",
         "implementations/typescript/src/Maxxing/native_queue.ts"
@@ -98,6 +118,43 @@
             "--fixture-native-contracts"
           ],
           "expectedOutput": "PASS TypeScriptNativeContracts"
+        },
+        {
+          "args": [
+            "--fixture-native-queue"
+          ],
+          "expectedOutput": "PASS TypeScriptNativeQueue"
+        }
+      ]
+    },
+    {
+      "id": "go-native-entry",
+      "ambitionId": "multilingual-self-host",
+      "title": "Bootstrap the standalone Go Maxxing entry point",
+      "language": "go",
+      "body": "Create only implementations/go/src/Maxxing/main.go as a runnable Go package main with standard-library imports. Add a small command function that accepts arguments and output writers, and call it from main with real process arguments and OS streams. Accept exactly a single --version or --help, printing the exact contract line and returning zero. The selfcheck command exercises the production version, help and malformed-command paths with in-memory buffers, returns nonzero on any mismatch, and otherwise prints only selfcheck passed. Malformed arguments return status 2 and usage on stderr. Keep the entry point independent of files, environment, provider credentials, subprocesses and the network. Use only one creation with old null. The native Go queue and help alias come in later goals.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-go 0.1.0"
+        },
+        {
+          "args": [
+            "--help"
+          ],
+          "expectedOutput": "Usage: maxxing-go --help | --version | selfcheck"
+        },
+        {
+          "args": [
+            "selfcheck"
+          ],
+          "expectedOutput": "selfcheck passed"
         }
       ]
     }
