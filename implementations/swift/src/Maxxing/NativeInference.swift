@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 struct NativeRoute: Codable, Equatable {
     let provider: String
@@ -7,7 +12,7 @@ struct NativeRoute: Codable, Equatable {
 }
 
 enum NativeInference {
-    private enum InferenceError: LocalizedError {
+    enum InferenceError: LocalizedError {
         case unknownProvider, promptTooLarge, commandFailed, noCompletion, malformedJSONL, unexpectedReply, fixtureFailed
 
         var errorDescription: String? {
@@ -65,8 +70,14 @@ enum NativeInference {
 
         let result: NativeCommandResult
         do {
-            result = try NativeCommand.run(directory: scratch, executable: "/usr/bin/env", arguments: arguments,
-                                           environment: environment, input: prompt, timeout: 120, strictUTF8Output: isCopilot)
+            let boundedFile = "ulimit -f 256 || exit 125\nexec /usr/bin/env \"$@\""
+            let executable = isCopilot ? "/usr/bin/env" : "/bin/bash"
+            let launched = isCopilot ? arguments : ["-c", boundedFile, "maxxing-inference"] + arguments
+            result = try NativeCommand.run(directory: scratch, executable: executable, arguments: launched,
+                                           environment: environment, input: prompt, timeout: 120, strictUTF8Output: isCopilot,
+                                           pipeLimit: (stdout: 1_048_576, stderr: 131_072))
+        } catch let error as NativeCommand.CleanupFailure {
+            throw error
         } catch {
             throw InferenceError.commandFailed
         }
@@ -74,8 +85,24 @@ enum NativeInference {
         if isCopilot {
             return try readCopilotReply(Data(result.output.utf8), model: route.model)
         }
-        guard FileManager.default.fileExists(atPath: answer.path) else { throw InferenceError.noCompletion }
-        guard let reply = String(validating: try Data(contentsOf: answer), as: UTF8.self), !isBlank(reply) else {
+        return try readAnswerFile(answer)
+    }
+
+    private static func readAnswerFile(_ answer: URL) throws -> String {
+        let maximum = 262_144
+        let descriptor = open(answer.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw InferenceError.noCompletion }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { file.closeFile() }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size >= 0, info.st_size <= maximum else { throw InferenceError.noCompletion }
+        var answerBytes = Data()
+        while let chunk = try file.read(upToCount: min(16_384, maximum - answerBytes.count + 1)), !chunk.isEmpty {
+            guard chunk.count <= maximum - answerBytes.count else { throw InferenceError.noCompletion }
+            answerBytes.append(chunk)
+        }
+        guard let reply = String(validating: answerBytes, as: UTF8.self), !isBlank(reply) else {
             throw InferenceError.noCompletion
         }
         return reply
@@ -94,7 +121,7 @@ enum NativeInference {
         case array
     }
 
-    private static func validateRecord(_ bytes: [UInt8]) throws {
+    static func validateRecord(_ bytes: [UInt8]) throws {
         guard !bytes.starts(with: [0xEF, 0xBB, 0xBF]) else { throw InferenceError.malformedJSONL }
         var containers: [Container] = []
         var stringStart: Int?
@@ -139,7 +166,7 @@ enum NativeInference {
         }
     }
 
-    private static func readCopilotReply(_ output: Data, model: String) throws -> String {
+    static func readCopilotReply(_ output: Data, model: String) throws -> String {
         guard String(validating: output, as: UTF8.self) != nil else { throw InferenceError.malformedJSONL }
         var reply: String?
         for line in output.split(separator: 0x0A) {
@@ -168,43 +195,4 @@ enum NativeInference {
         return reply
     }
 
-    static func selfcheckFixture() throws {
-        let valid = #"{"type":"assistant.message","data":{"model":"fixture","toolRequests":[],"content":" \tquoted \"},\" \\ �\n "}}"#
-        let lifecycle = #"{"type":"session.start"}"# + "\n"
-        let expected = " \tquoted \"},\" \\ \u{FFFD}\n "
-        let reply = try readCopilotReply(Data((lifecycle + valid + "\r\n").utf8), model: "fixture")
-        guard reply.utf8.elementsEqual(expected.utf8) else { throw InferenceError.fixtureFailed }
-
-        let trailing = String(valid.dropLast()) + ",}"
-        let asciiTrailing = #"{"type":"assistant.message","data":{"model":"fixture","toolRequests":[],"content":"fixture"},}"#
-        let invalid = [
-            Data(trailing.utf8),
-            Data(valid.replacingOccurrences(of: "quoted", with: "\u{007F}quoted").utf8),
-            Data(asciiTrailing.utf16.flatMap { [UInt8(truncatingIfNeeded: $0), UInt8($0 >> 8)] }),
-            Data(valid.replacingOccurrences(of: #""fixture""#, with: #""wrong""#).utf8),
-            Data(valid.replacingOccurrences(of: "[]", with: "[{}]").utf8),
-            Data((#"{"type":"tool.execution_start"}"# + "\n" + valid).utf8),
-            Data((#"{"type":"tool.execution_complete"}"# + "\n" + valid).utf8),
-            Data((#"{"type":"tool.\u0301start"}"# + "\n" + valid).utf8),
-            Data((#"{"type":"tool.execution_start","t\u0079pe":"session.start"}"# + "\n" + valid).utf8),
-            Data(valid.replacingOccurrences(of: #""toolRequests":[]"#, with: #""toolRequests":[{}],"tool\u0052equests":[]"#).utf8),
-            Data(valid.replacingOccurrences(of: #""model":"fixture""#, with: #""model":"wrong","m\u006fdel":"fixture""#).utf8),
-            Data((valid + "\n" + valid).utf8),
-            Data([0xEF, 0xBB, 0xBF]) + Data(valid.utf8),
-            Data([0x00]) + Data(valid.utf8),
-            Data(valid.replacingOccurrences(of: "quoted", with: "\u{0}").utf8),
-            Data(valid.utf8.map { $0 == 0xEF ? 0xFF : $0 })
-        ]
-        for stream in invalid {
-            do {
-                _ = try readCopilotReply(stream, model: "fixture")
-            } catch InferenceError.malformedJSONL {
-                continue
-            } catch InferenceError.unexpectedReply {
-                continue
-            }
-            throw InferenceError.fixtureFailed
-        }
-        print("PASS SwiftNativeInference")
-    }
 }
