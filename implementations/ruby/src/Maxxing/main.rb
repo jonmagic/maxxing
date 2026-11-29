@@ -73,6 +73,9 @@ when ['selfcheck']
     warn "selfcheck failed: #{error.message}"
     exit 1
   end
+when ['--fixture-native-state']
+  require_relative 'native_state'
+  NativeState.fixture
 when ['--fixture-native-inference']
   require_relative 'native_inference'
   NativeInference.fixture
