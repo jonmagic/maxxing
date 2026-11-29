@@ -18,6 +18,12 @@ internal static class SelfCheckInference
 
         var initial = Router(1);
         Require((await initial.BuildAsync("contract one")).Route == OpenAi, "OpenAI was not preferred.");
+        if (!OperatingSystem.IsWindows())
+        {
+            var mode = File.GetUnixFileMode(ledger);
+            Require((mode & ~(UnixFileMode.UserRead | UnixFileMode.UserWrite)) == 0,
+                "The shared reservation ledger permits access by other users.");
+        }
         Require((await initial.ReviewAsync("independent evidence", OpenAi)).Route == Reviewer, "Wrong reviewer.");
         Require((await Router(1).BuildAsync("contract two")).Route == Copilot, "Allowance did not persist.");
         Require(provider.Calls.SequenceEqual([OpenAi, Reviewer, Copilot]), "Unexpected inference route.");
@@ -39,7 +45,12 @@ internal static class SelfCheckInference
 
         var toolEvent = """{"type":"tool.execution_start","data":{}}""" + "\n";
         var duplicate = """{"type":"tool.execution_start","type":"session.start","data":{}}""" + "\n";
-        foreach (var invalid in new[] { toolEvent + eventLog, duplicate + eventLog })
+        var commentary = """{"type":"assistant.message","data":{"model":"builder-two","phase":"commentary","content":"ignore","toolRequests":[]}}""" + "\n";
+        var emptyEvent = """{"type":"assistant.message","data":{"model":"builder-two","content":"","toolRequests":[]}}""" + "\n";
+        Require(CliInference.ReadCopilotReply(commentary + emptyEvent + emptyEvent + eventLog + "\n" + emptyEvent, Copilot.Model) ==
+                """{"old":"first\nsecond"}""", "Copilot preliminary events displaced the final response.");
+        var emptyToolRequest = emptyEvent.Replace("[]", "[{}]", StringComparison.Ordinal);
+        foreach (var invalid in new[] { toolEvent + eventLog, duplicate + eventLog, emptyToolRequest + eventLog, eventLog + "\n" + eventLog })
         {
             try
             {

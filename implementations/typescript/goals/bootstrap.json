@@ -1,0 +1,40 @@
+{
+  "openAiCallsPerDay": 1,
+  "retryFailedCandidate": true,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "typescript-native-entry",
+      "ambitionId": "multilingual-self-host",
+      "title": "Bootstrap the native TypeScript Maxxing executable",
+      "body": "Create main.ts for the installed Node 26 TypeScript runtime, with erasable TypeScript syntax, ES modules, and built-in dependencies only. Support --help, --version and selfcheck. Version prints maxxing-typescript 0.1.0. Invalid arguments exit 2. Selfcheck creates an exclusive temp Git repository below the physical TMPDIR, uses the pinned command-line-tools Git executable through child_process with exact argv, clean Git environment, hooks and signing disabled, bounded timeout and bounded output. Commit one fixture file, read exact committed bytes, and clean only the fixture directory. On success print PASS TypeScriptGitFixture and selfcheck passed on separate lines. Use no remote, credentials, package manager or other Maxxing runtime. Return one authorized exact JSON creation with old:null.",
+      "editableFiles": [
+        "implementations/typescript/src/Maxxing/main.ts"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-typescript 0.1.0"
+        }
+      ],
+      "language": "typescript"
+    }
+  ]
+}

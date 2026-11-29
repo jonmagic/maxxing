@@ -1,0 +1,52 @@
+{
+  "openAiCallsPerDay": 1,
+  "retryFailedCandidate": true,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "ruby-cli-help-alias",
+      "ambitionId": "multilingual-self-host",
+      "title": "Add the help alias through the native Ruby engine",
+      "body": "Accept the single argument help as an alias for --help, with the exact same stdout and exit status zero. Use only an exact authorized edit in cli_actions.rb. Preserve --help, --version, selfcheck, run-queue and rejection of malformed reserved commands.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/cli_actions.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--help"
+          ],
+          "expectedOutput": "Usage: ruby main.rb {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
+        },
+        {
+          "args": [
+            "help"
+          ],
+          "expectedOutput": "Usage: ruby main.rb {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
+        }
+      ],
+      "language": "ruby"
+    }
+  ]
+}

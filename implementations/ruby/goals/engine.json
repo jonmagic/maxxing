@@ -1,0 +1,293 @@
+{
+  "openAiCallsPerDay": 1,
+  "retryFailedCandidate": true,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "ruby-native-contracts",
+      "ambitionId": "multilingual-self-host",
+      "title": "Validate Ruby queue contracts and exact source proposals",
+      "body": "Add a pure NativeContracts module in native_contracts.rb for Ruby 2.6. Parse bounded JSON with unknown and duplicate keys rejected at every level. Keep the existing queue fields and per-goal language schema. Accept only explicitly configured openai builder, copilot overflow and independent copilot reviewer routes. Scope Ruby edit paths to flat ASCII .rb files under implementations/ruby/src/Maxxing. Require the complete manifest and the exact global and per-goal field types, enforce finite list and UTF-8 byte limits, and reject duplicate IDs and path spelling aliases. Compute SHA-256 from a deterministic JSON representation of goal id, ambition id, title, body, source scope and checks, excluding provider, allowance and retry settings. Plan edits entirely in memory against caller-provided immutable bytes. Require exact authorized paths, old:null solely for an absent editable path, and one byte-exact match in the original source for each replacement. Support disjoint edits against the same original bytes, reject ambiguous or overlapping edits and duplicate or mixed creations, and reject unchanged proposals and output over the byte caps. Do not read or write Git or spawn a process from this module. Wire the pure --fixture-native-contracts command into main.rb. Test a valid creation, disjoint edits, an exact-code-point lookalike, duplicate keys, malformed scope, size limits and hash stability. Keep selfcheck and version output. Treat a caller-supplied source path that aliases an authorized path by ASCII case as existing, and reject that inconsistent snapshot before planning. Verify a lowercase authorized filename cannot be created if the source map contains the uppercase filename. Validate changed byte outputs first, skip each unchanged output, then check per-source and aggregate limits on the same writes the caller will receive. Test both input orders with effective writes exactly at the aggregate limit and an unchanged edit alongside them. Reject a proposal consisting only of no-ops.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_contracts.rb",
+        "implementations/ruby/src/Maxxing/main.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-contracts"
+          ],
+          "expectedOutput": "PASS RubyNativeContracts"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-native-state",
+      "ambitionId": "multilingual-self-host",
+      "title": "Share the rolling OpenAI allowance and queue lock with C# and Swift",
+      "body": "Add NativeState in native_state.rb for Ruby 2.6. Use an existing or newly created owner-only state directory, a 0600 queue.lock with a nonblocking exclusive flock held through each run, and an owner-only evidence directory. Validate actual opened file identities, ownership, mode, link count and regular file type. Reject symlink, hard-link and unsafe permissions before use. Use the existing openai-reservations ledger shared with C# and Swift. Parse bounded newline-delimited UTC RFC3339 dates with up to seven fractional digits and Z or +00:00, count reservations strictly newer than now minus 86400 seconds, and fail closed on malformed data. Write an owner-only exclusive temporary file, flush and fsync before atomic rename on the same filesystem and sync the directory. Record the reservation before inference and never refund on failure. Limit zero must make no ledger change. The caller holds the queue lock during reserve. Use injectable wall time in a Ruby-only --fixture-native-state using an exclusive private directory created with built-in Dir.mkdir under the bounded TMPDIR, without tmpdir, tempfile, fileutils or rbconfig, with no subprocesses. Verify rolling boundary, incompatible input, lock contention via two file descriptors, mode and symlink or hard-link rejection. Preserve existing CLI and selfcheck outputs. This goal lands the state module and its fixture only. The following ruby-native-queue goal connects it to actual inference. Keep each fixture failure isolated. Before checking unsafe mode and link count, restore a syntactically valid ledger while permissions and link count are normal. Assert the specific expected rejection for unsafe mode, symbolic link and hard link, so malformed timestamp or an unrelated failure cannot satisfy these assertions. Anchor queue.lock and all ledger reads, temporary creation, rename, cleanup and directory sync to the same actual open state directory held throughout the lock. A state-directory path replaced after lock acquisition must never acquire or update the replacement ledger under the original lock. macOS Ruby 2.6 Fiddle has no TYPE_VARIADIC and cannot call Darwin openat with O_CREAT reliably. A tested dependency-free option is Fiddle fchdir with one fixed integer argument, using a process-wide mutex and saved cwd descriptor. Use a short scope containing only relative state I/O, restore cwd in ensure, and call no providers, arbitrary callbacks or subprocesses while cwd is changed. Keep a real directory descriptor and validate its ownership and mode. Use only safe fixed relative names. Add a deterministic no-fork fixture that moves the locked state directory, places a separate valid state at the old spelling, tries a reservation, and proves the replacement ledger was unchanged. Verify the usual rolling allowance and lock fixtures too. Yield an opened, validated owner-only evidence directory handle while the lock is held, instead of yielding a pathname that could be rebound. Read and write ledger bytes with the cwd pinned briefly, and parse timestamps outside those scopes. In Ruby 2.6, assign lock and evidence locals to nil in the surrounding method before assigning them inside the directory block. That preserves lexical visibility during yield and ensure. Check descriptor cleanup on partial initialization. For fixture scratch creation, resolve the physical TMPDIR and verify its parent path. Reject group- or world-writable directory ancestors unless the directory has the sticky bit and belongs to root or the current user. Require each real ancestor to belong to root or the current user. Capture the exclusive 0700 fixture directory device/inode and require the same directory before recursive cleanup. Traverse with lstat and unlink symlinks as leaf entries. Test that a nonsticky world-writable fixture parent is rejected.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_state.rb",
+        "implementations/ruby/src/Maxxing/main.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-state"
+          ],
+          "expectedOutput": "PASS RubyNativeState"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-native-git",
+      "ambitionId": "multilingual-self-host",
+      "title": "Read pinned Git snapshots and advance a verified Ruby target by compare-and-swap",
+      "body": "Add NativeGit in native_git.rb behind NativeCommand. Only use the pinned macOS command-line-tools Git executable. Use an explicit environment with no ambient GIT_* values, no global or system configuration, and command-level hooks and signing disabled. For a dedicated target, require an owner-controlled bare Git directory, no remotes, a direct SHA-1 refs/heads/main, complete history, no replacement refs, and no external Git object alternates or linked worktrees. Reject symlinked Git storage paths and unsafe object or ref directory permissions. Read the pinned commit and exact raw regular blobs by object ID from a bounded NUL-delimited tree listing. Preserve bytes and executable mode and reject Ruby scope aliases, nonregular entries and symlink ancestors. Implement compare-and-swap of refs/heads/main using update-ref --no-deref with explicit old and new object IDs. Do not modify a target during initial validation and do not inherit credentials. Extend the existing Ruby selfcheck with a fully disposable bare Git fixture proving actual reads, changed-base rejection and a successful explicit compare-and-swap. The fixture already runs with pinned Git and Ruby only. Keep its exact PASS RubyGitFixture and selfcheck passed output. Include native_command.rb as context and reuse the adapter actually present there. The Swift bootstrap sandbox allows only the pinned Git executable for the fixture. Initialize a bare fixture directly and write its blob, tree, and commit with Git built-ins. Avoid clone, fetch, and any subprocess that would need git-upload-pack. Reject legacy named remotes in remotes/ and branches/ as well as remote.* configuration. On raw ls-tree paths, reject any component that case-folds to an authorized Ruby-root component while spelling it differently, at each depth while the preceding components match the fixed Ruby root. Do this before selecting Ruby source paths, without requiring the exact or any other spelling to exist. A Git tree containing only Implementations/Ruby/src/Maxxing/Fixture.rb must reject before snapshotting. Also test a later wrong case component when the earlier components use exact casing. Use the real production path parser or actual disposable bare Git tree, preserving all prior fixtures. Require ASCII names for every entry in the dedicated Git store before comparing forbidden storage paths or calling Git. This excludes physical Unicode case aliases in objects, refs, remotes and alternate-file names. This rule is for actual Git storage names, while tracked Git tree path bytes retain their separate source-scope rules. Test a real non-ASCII file name under a disposable Git metadata path and require the explicit storage-name rejection. Keep the existing Darwin descriptor ACL check and narrow no-remotes checks. Use acl_get_fd_np(fd, 0x100) with verified open descriptors for the actual bare-store root and entries inside it. Ruby verified that Darwin reports ENOENT when the opened descriptor has no extended ACL. Host ancestor directories outside the store have metadata-only access in the Swift sandbox. Check those ancestors using lstat and acl_get_link_np without opening them. Recheck their identity and mode afterward, so a disappeared ancestor cannot pass. Keep metadata-only ancestor checks separate from descriptor checks on actual store entries. Do not widen the sandbox. Accept an empty actual remotes/ or branches/ directory. Reject entries inside those legacy directories and reject a non-directory substituting at either name. In the real Git fixture, verify target construction succeeds with both empty legacy directories, then add a named remote to each separately and verify rejection.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_git.rb",
+        "implementations/ruby/src/Maxxing/main.rb"
+      ],
+      "contextFiles": [
+        "implementations/ruby/src/Maxxing/native_command.rb"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-native-gate",
+      "ambitionId": "multilingual-self-host",
+      "title": "Verify an immutable Ruby snapshot under a clean macOS sandbox",
+      "body": "Add NativeGate in native_gate.rb using the existing NativeCommand adapter. Accept an immutable already-materialized Ruby snapshot, bounded argv checks, and a trusted selfcheck source whose digest the caller validated. Require the absolutely pinned /usr/bin/ruby --disable=gems, syntax-check all indexed Ruby sources by raw byte order, run the mandatory Git selfcheck, then execute each original argument check against main.rb. Compare stdout as exact bytes, allowing one final LF or CRLF only when the expectation has no final terminator. Record bounded raw stdout and stderr, exit status, and termination. Use a fixed macOS sandbox profile with no network and clean environment, read-only snapshot and executable, writable private per-command scratch, denied access to the Git store and state, and no ambient Ruby or Git configuration. Deny forks for syntax and explicit argument checks and allow only the exact Ruby executable. The trusted Git fixture can fork only the exact Ruby and pinned CLT Git executables. Use separate fixed-size per-command scratch, a finite process deadline, bounded output, and cleanup on every exit. Build commands with explicit argv including -D sandbox parameters. Add --fixture-native-gate to test actual command construction and stdout matching in-process, without executing commands or loading rbconfig. Preserve existing Ruby entry commands. On macOS, use the pinned /usr/bin/hdiutil outside the candidate sandbox to create and mount a 64 MiB scratch image per invocation. The candidate must never execute hdiutil, write outside that mount, or read provider state. Keep the policy and argv fixture pure by inspecting construction without mounting an image. Reuse NativeCommand.run for the actual sandboxed check as well as hdiutil. Do not maintain a second subprocess loop. Extend it narrowly with optional file-size/process rlimits and an evidence-return mode. Retain bounded partial stdout and stderr plus the actual wait status and termination reason on overflow or timeout in this mode. Keep the existing return and exception behavior for callers that do not request evidence. Keep the process-group ID independent of the direct-child wait state, and clean up the group even if the child has exited and all pipes report EOF. Extend the real Ruby selfcheck with one short pinned Ruby subprocess fixture demonstrating bounded partial stderr/stdout and termination evidence. No external process may run from the separate no-fork --fixture-native-gate. Keep the established selfcheck and verification command stdout. Trusted selfcheck subprocesses must inherit the outer gate process group. Set a dedicated marker in the gate-owned selfcheck environment, use the inherited group for nested NativeCommand calls, and kill only the direct nested child on a nested timeout. The outer NativeCommand still owns and cleans the complete group. Initialize the method-local wait status before entering the Ruby loop block. Otherwise the normal-completion assignment in the block is block-local and the returned status is nil after the PID is cleared. The real fixture must assert ordinary successful command status as well as timeout evidence. Preserve current public help output. Execute every indexed syntax check in raw byte order even after one fails, retaining each result. Skip the selfcheck and requested behavior checks if any syntax check fails. Use the actual production sequencing helper in a no-fork fixture with a failed first syntax result, a subsequent syntax result and an uncalled selfcheck. Preserve the earlier forced-own-group behavior for the outer gate. Put the direct-child wait in an ensure around the process-group or direct-child signal operation. Reap the child even if signaling raises an error other than ESRCH, and retain the actual status. Keep descriptor cleanup in its outer ensure. Define and document the exact production entry point NativeGate.run(snapshot:, sources:, checks:, selfcheck:, selfcheck_digests:, store:, state:). The required selfcheck_digests mapping pins main.rb, native_command.rb and native_git.rb to their lowercase SHA-256 values from the trusted base. Document that every fork-enabled local dependency is validated before execution. Have the in-process fixture call NativeGate.run with all documented keywords and an empty indexed source list, asserting the real preflight rejects missing main.rb before launching or mounting anything. Use exactly -size 64m for hdiutil. On macOS a b suffix counts sectors. Cap the sum of argv bytes plus one NUL terminator per supplied check argument at 65536 before any sandbox, mount or subprocess. Keep the existing individual count and size bounds, leaving space for sandbox profile, paths and clean environment. Exercise the aggregate validator with individually valid arguments that exceed the total. Have the no-fork fixture exercise the production aggregate validation. Required order: collect results for every indexed syntax check. If any syntax check fails, stop before selfcheck. When syntax passes, record the mandatory trusted Git selfcheck. If that selfcheck fails, stop before any requested argument check. Run requested argument checks only after the trusted selfcheck passes. Use the production sequence helper in the fixture to assert a failed selfcheck is retained and no argument callback runs.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_gate.rb",
+        "implementations/ruby/src/Maxxing/main.rb",
+        "implementations/ruby/src/Maxxing/native_command.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-gate"
+          ],
+          "expectedOutput": "PASS RubyNativeGate"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-gate-system-literals",
+      "ambitionId": "multilingual-self-host",
+      "title": "Allow the exact system paths required by the live Ruby sandbox",
+      "body": "The landed macOS Ruby sandbox exits with SIGABRT at interpreter startup unless the common profile allows file-read* on the literal root directory /. The trusted Git fixture also fails opening /dev/null for read and write unless file-write* allows the exact literal /dev/null. A real sandbox run with just these two additions passed every syntax and selfcheck command and the version check. Add those two literal rules only. Do not add a subpath rule for /, a broad read rule, network, or a new executable. Extend the existing pure fixture to assert both literal rules and preserve all current outputs and behavior.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_gate.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-gate"
+          ],
+          "expectedOutput": "PASS RubyNativeGate"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-native-manifest-routing",
+      "ambitionId": "multilingual-self-host",
+      "title": "Accept the shared campaign manifest through the Ruby queue parser",
+      "body": "Extend NativeContracts.parse_manifest in native_contracts.rb to accept the exact existing C#/Swift flat campaign schema and normalize it into the existing Ruby providers, allowance, retry and goals shape. The flat form has openAiCallsPerDay, openAiBuilder, copilotBuilder, copilotReviewer, goals and optional Boolean retryFailedCandidate. Each flat route has provider, model and effort. Require the correct provider and nonempty effort, and retain the configured effort in the normalized route. Ruby legacy manifests still accept their existing model/provider role shape and default to low effort when absent. Both forms permit a zero allowance, and limit openAiCallsPerDay to 0 through 10. Lower-level storage remains unchanged. A zero budget is used by the disposable campaign so it never spends an extra OpenAI request. Reject unknown, duplicate or mixed-schema keys and wrong types. Keep the existing goal contracts and their hashes unchanged. Add fixture coverage for a real flat campaign manifest, zero budget, an explicit non-default effort and rejection of out-of-range budgets and unknown fields. Preserve PASS RubyNativeContracts.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_contracts.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-contracts"
+          ],
+          "expectedOutput": "PASS RubyNativeContracts"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-native-queue",
+      "ambitionId": "multilingual-self-host",
+      "title": "Land bounded Ruby contracts through the native Ruby engine",
+      "body": "Compose the existing Ruby NativeContracts, NativeState, NativeGit, NativeGate and NativeInference APIs in native_queue.rb. Add the native CLI run-queue <bare-repo> <state-directory> <queue.json> and keep all existing commands. Keep main.rb, adapter-owned fixture source and local trust inputs immutable to candidate edits. Keep reserved CLI dispatch in protected main.rb. Extract the CLI version, usage text and an initially empty set of additional help aliases into cli_actions.rb so an authorized small source change can prove self-hosting. Evaluate aliases only after reserved routes. Use the exact help line Usage: ruby main.rb {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}. Take the exclusive queue lock, validate a dedicated target and pinned main, and detect completed identical contracts by exact Goal-Id, Contract-Hash and Ambition-Id Git commit trailers before provider inference. Capture approved Git blob bytes and tracked, exact ancestor AGENTS.md guides within bounded context. Prefer OpenAI after a successful shared allowance reservation. Route unavailable OpenAI, invalid OpenAI candidate or exhausted allowance to Copilot. Apply the exact approved source edits to an isolated Git index based on the pinned tree and verify staged bytes and scope. Do not write into the human checkout. Materialize only verified regular bytes into verification scratch and run NativeGate. Send the bounded exact diff and deterministic evidence to the distinct fresh Copilot reviewer. Require an exact affirmative JSON verdict and save raw contract, diff, gate, review and subsequent health evidence under an owner-only attempt. Rerun health on the exact candidate tree, create the commit with provenance, and perform compare-and-swap against the pinned main. Stop on any gate, review, health or stale-tip failure and leave no candidate workspace behind. Add --fixture-native-queue to test the production decision order using in-process scripted dependencies, without launching a provider or subprocess. Exercise landing, replay, gate/review/health rejection and stale-tip refusal, preserving selfcheck and version output. NativeState yields a validated open evidence directory descriptor. Anchor attempt creation and receipt writes to that descriptor. If necessary add small public methods to NativeState using its existing short, mutex-protected directory helper. Use only safe attempt IDs and artifact names. Restore cwd before calling Git, providers or a fixture callback. If NativeGit only exposes reads and ref compare-and-swap, extend it with a narrow staging API. Use a private explicit index path and only that fixed GIT_INDEX_FILE override. Read the pinned tree, hash raw bytes with git hash-object -w --stdin --no-filters, use update-index --cacheinfo with the verified mode, then write-tree. Verify the staged path and blob bytes before writing a provenance commit with commit-tree. Keep all ref changes in the existing compare-and-swap method. The existing inference entry point is NativeInference.run(provider:, model:, effort:, prompt:, timeout: 120). It returns exact reply bytes or raises. Require native_inference.rb and call that established interface without changing it. Call NativeGate.run(snapshot:, sources:, checks:, selfcheck:, selfcheck_digests:, store:, state:). Pass trusted SHA-256 values for protected main.rb, native_command.rb and native_git.rb, validating against the running protected source and pinned base. Create every verifier workspace beneath the physical directory in ENV.fetch(\"TMPDIR\", \"/tmp\"). The Swift no-fork fixture runs under a per-command TMPDIR and cannot use a hardcoded /tmp. Use the same workspace constructor in production and the in-process fixture and clean up only its own exclusive directory. Initialize the method-local attempt descriptor before assigning it inside the in_directory block. Add a no-fork fixture that uses the real NativeState queue lock, evidence descriptor, with_attempt and write_receipt machinery inside TMPDIR. Assert the resulting exact persisted receipt bytes, directory mode and descriptor closure, without mocking those operations. Use unfold=true for Git provenance values and require the entire value under its own trailer key, including any continuation, to match exactly. Reject duplicate identity trailers. Preserve the independent reviewer and the fixed native fixture rules. Verify actual provenance matching in the real selfcheck using the existing disposable bare Git fixture. Create sibling commits from the same fixture parent for exact, folded and duplicate Goal-Id trailers, so a positive ancestor cannot hide either negative case. Invoke NativeGit.completed? on each pinned fixture tip. Assert only complete exact values match. Keep the no-fork scripted queue fixture and the real NativeState receipt fixture. Keep selfcheck dispatch independent of editable cli_actions.rb. Load editable CLI actions only for help, version or alias handling, after protected routes are selected. Check the currently pinned tip for exact replay before scanning older history. Scan older immutable history in bounded pages of at most 32 commits, using explicit --max-count and --skip and inspecting each page before loading another. Request only the identity trailer keys with unfold=true and retain exactly one full value for each required key. Add coverage proving an early match stops the history scan and a match beyond the first page can be found, using the actual replay implementation. Keep the real folded and duplicate Git fixtures and the real evidence receipt fixture intact.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_queue.rb",
+        "implementations/ruby/src/Maxxing/cli_actions.rb",
+        "implementations/ruby/src/Maxxing/main.rb",
+        "implementations/ruby/src/Maxxing/native_state.rb",
+        "implementations/ruby/src/Maxxing/native_git.rb"
+      ],
+      "contextFiles": [
+        "implementations/ruby/src/Maxxing/native_contracts.rb",
+        "implementations/ruby/src/Maxxing/native_gate.rb"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-queue"
+          ],
+          "expectedOutput": "PASS RubyNativeQueue"
+        },
+        {
+          "args": [
+            "--help"
+          ],
+          "expectedOutput": "Usage: ruby main.rb {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-deny-only-git-acl",
+      "ambitionId": "multilingual-self-host",
+      "title": "Accept valid deny-only Darwin ACLs without accepting permission grants",
+      "body": "The first actual native Ruby run rejected the macOS home directory ACL group:everyone deny delete. Update NativeGit.reject_acl to accept validated empty or deny-only Darwin extended ACLs and still reject any allow tag or invalid/unreadable enumeration. Use existing Fiddle setup, acl_valid, acl_get_entry with ACL_FIRST_ENTRY=0 and ACL_NEXT_ENTRY=-1, and acl_get_tag_type. ACL_EXTENDED_DENY is 2. EINVAL means enumeration ended; any other unexpected error rejects. Release the original acl_t with acl_free exactly once even on failure. Keep the existing descriptor-based ACL check inside Git storage and metadata check for absolute ancestors, along with identity checks. Extend the real Ruby selfcheck with in-process acl_from_text fixtures for deny-only, allow-only, and a mixture. Use the same production ACL validator and verify all ACL buffers are freed. Preserve CLI, Git safety, exact selfcheck output and the queue fixture. Fixtures never alter ACLs on the human checkout.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_git.rb",
+        "implementations/ruby/src/Maxxing/main.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-queue"
+          ],
+          "expectedOutput": "PASS RubyNativeQueue"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-native-stewardship",
+      "ambitionId": "multilingual-self-host",
+      "title": "Allow reviewed Ruby engine upgrades without changing the running verifier",
+      "body": "Ruby has demonstrated a genuine native landing and replay. Allow its normal goal contracts to edit native adapter and queue source files, so Ruby can implement the TypeScript successor rather than relying on the Swift predecessor. Keep main.rb and files named for fixtures protected, with case-alias blocking. Keep exact byte validation of all three executing trusted inputs main.rb, native_git.rb and native_command.rb against the captured base before replay or inference. The running engine and the fork-enabled Git fixture must always use the executing verified base bytes. Proposed adapter changes may be materialized for the candidate sandbox and reviewed, but never loaded into the running verifier or the fork-enabled fixture for that attempt. Only a new invocation from a landed, independently reviewed tip may use updated adapter bytes. Preserve scope checks, exact Git staging, independent review, health and CAS. Extend the existing no-fork fixture to assert main and fixture paths stay protected, actual adapter paths are eligible, and the gate callback receives the executing base digest even when a candidate changes one adapter.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_queue.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-queue"
+          ],
+          "expectedOutput": "PASS RubyNativeQueue"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-trusted-contract-dependency",
+      "ambitionId": "multilingual-self-host",
+      "title": "Stage the Ruby contract dependency as part of the trusted fixture",
+      "body": "Fix the post-TypeScript-profile Ruby deterministic gate failure. The pinned native_git.rb now requires native_contracts.rb, but the fork-enabled NativeGate stages only main.rb, native_git.rb and native_command.rb; live gate reports LoadError for native_contracts. Update native_gate.rb and native_queue.rb only. Add native_contracts.rb to the executing-base source digest closure, the fixed trusted staging map and the explicit file-read literal for fork-enabled selfcheck (TRUSTED_CONTRACTS). Always verify executing bytes against the base before replay or inference and verify the trusted copy digest before writing the fixture. Preserve digest-protected staged file paths, candidate snapshot separation, explicit no-fork syntax/CLI rules, store/state denial and provider behavior. Do not expose any entire trusted directory or stage a candidate copy of native_contracts.rb. Update the exact argv and profile fixture, test its trusted read is narrowly present only in fork-enabled selfcheck, and exercise all four pinned digests in the NativeQueue fixture while authorizing normal reviewed adapter edits.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_gate.rb",
+        "implementations/ruby/src/Maxxing/native_queue.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-gate"
+          ],
+          "expectedOutput": "PASS RubyNativeGate"
+        },
+        {
+          "args": [
+            "--fixture-native-queue"
+          ],
+          "expectedOutput": "PASS RubyNativeQueue"
+        },
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        }
+      ],
+      "language": "ruby"
+    }
+  ]
+}

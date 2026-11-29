@@ -31,6 +31,7 @@ internal static class SelfCheck
             await VerifyAsync(fixtures.FullName, Scenario.StaleTip, "advance-failed");
             await SelfCheckInference.RunAsync(fixtures.FullName);
             VerifySourceScopes();
+            VerifySwiftSourceIndex();
             await VerifyScopedGuidesAsync(fixtures.FullName);
             fixtures.Delete(recursive: true);
             Console.WriteLine("selfcheck passed");
@@ -181,6 +182,33 @@ internal static class SelfCheck
             throw new InvalidOperationException($"Source scope accepted a disallowed path {path}.");
         }
         Console.WriteLine("PASS SourceScopes");
+    }
+
+    private static void VerifySwiftSourceIndex()
+    {
+        const string path = "implementations/swift/src/Maxxing";
+        var index = $"{path}/main.swift\0{path}/Nested/Helper.swift\0{path}/AGENTS.md\0";
+        Require(Verification.IndexedSwiftSources(index).SequenceEqual([$"{path}/Nested/Helper.swift", $"{path}/main.swift"]),
+            "The Swift source index omitted a nested source or included a guide.");
+        foreach (var alias in new[]
+        {
+            "implementations/swift/src/maxxing/Alias.swift",
+            "implementations/SWIFT",
+            "implementations/SWIFT/docs/note.txt",
+            $"{path}/main.SWIFT",
+        })
+        {
+            try
+            {
+                Verification.IndexedSwiftSources(index + alias + "\0");
+            }
+            catch (InvalidOperationException error) when (error.Message.StartsWith("Aliased ", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            throw new InvalidOperationException($"The Swift source index accepted an aliased path: {alias}.");
+        }
+        Console.WriteLine("PASS IndexedSwiftSources");
     }
 
     private static async Task VerifyScopedGuidesAsync(string fixtures)

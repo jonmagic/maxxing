@@ -112,7 +112,12 @@ internal sealed class OpenAiAllowance(string path, int callsPerDay, TimeProvider
             return false;
         }
 
-        using var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.Read };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+        using var file = new FileStream(path, options);
         file.Write(Encoding.UTF8.GetBytes(now.ToString("O", CultureInfo.InvariantCulture) + "\n"));
         file.Flush(flushToDisk: true);
         return true;

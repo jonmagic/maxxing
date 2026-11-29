@@ -1,0 +1,680 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import type { BigIntStats } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { runCommand } from './native_command.ts';
+import type { CommandResult } from './native_command.ts';
+
+const executable = '/Library/Developer/CommandLineTools/usr/bin/git';
+const ref = 'refs/heads/main';
+const scope = ['implementations', 'typescript', 'src', 'Maxxing'];
+const prefix = scope.join('/') + '/';
+const cap = 8 * 1024 * 1024;
+const aggregate = 4 * cap;
+const zero = '0'.repeat(40);
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const keys = ['Goal-Id', 'Ambition-Id', 'Contract-Hash'] as const;
+const trailerArgs = ['interpret-trailers', '--parse', '--no-divider'] as const;
+type Key = typeof keys[number];
+type Trailers = Readonly<Record<Key, string>>;
+type Edit = Readonly<{ path: string; content: Buffer | null }>;
+type Mode = '40000' | '100644' | '100755';
+type Entry = { mode: Mode; id: string };
+type Kind = 'blob' | 'tree' | 'commit';
+type StorageKind = 'directory' | 'file';
+type StorageStat = Pick<BigIntStats, 'uid' | 'mode' | 'nlink' | 'isDirectory' | 'isFile'>;
+type Invoke = (args: readonly string[], input?: Buffer) => Promise<CommandResult>;
+
+function check(ok: unknown, detail: string): asserts ok {
+  if (!ok) throw new Error(`Native Git: ${detail}`);
+}
+
+const hex = (s: string, n: number) => s.length === n && !/[^0-9a-f]/.test(s);
+const fold = (s: string) => s.replace(/[A-Z]/g, c => c.toLowerCase());
+const sourceName = (s: string) => s.length <= 240 && !/[^A-Za-z0-9_.-]/.test(s) && /^[A-Za-z0-9_]/.test(s) && s.endsWith('.ts');
+
+function oid(s: string): string {
+  check(hex(s, 40) && s !== zero, 'invalid SHA-1 object ID');
+  return s;
+}
+
+function answer(bytes: Buffer): string {
+  check(bytes.length === 41 && bytes[40] === 10, 'invalid object ID response');
+  return oid(bytes.subarray(0, 40).toString('latin1'));
+}
+
+function digest(kind: Kind, body: Buffer): string {
+  return createHash('sha1').update(`${kind} ${body.length}\0`).update(body).digest('hex');
+}
+
+function authenticate(kind: Kind, id: string, body: Buffer): Buffer {
+  check(digest(kind, body) === oid(id), `${kind} object hash mismatch`);
+  return body;
+}
+
+function checkPath(path: string, mode: Mode): void {
+  check(!/[^\x20-\x7e]/.test(path), 'non-ASCII tree path');
+  const parts = path.split('/');
+  check(parts.length <= 64 && parts.every(p => p && p !== '.' && p !== '..' && fold(p) !== '.git'), 'invalid tree path');
+  for (let n = 1; n <= Math.min(parts.length, scope.length); n++) {
+    const actual = parts.slice(0, n).join('/');
+    const expected = scope.slice(0, n).join('/');
+    if (fold(actual) !== fold(expected)) break;
+    check(actual === expected && (parts.length !== n || mode === '40000'), 'aliased or non-tree source root');
+  }
+  check(!path.startsWith(prefix) || (mode !== '40000' && sourceName(path.slice(prefix.length))), 'invalid TypeScript source entry');
+}
+
+function editPath(path: string): void {
+  const name = path.slice(prefix.length);
+  check(path.startsWith(prefix) && sourceName(name) && !/^main\.ts$|fixture/i.test(name), 'protected or out-of-scope edit path');
+}
+
+type ObjectBudget = { remaining: number };
+
+function chargeBytes(budget: ObjectBudget, count: number): void {
+  check(count <= budget.remaining, 'tree object-byte budget exceeded');
+  budget.remaining -= count;
+}
+
+async function treeEntries(root: string, read: (id: string) => Promise<Buffer>, budget: ObjectBudget = { remaining: aggregate }): Promise<Map<string, Entry>> {
+  const paths = new Map<string, Entry>();
+  const spellings = new Set<string>();
+  let trees = 0;
+  let pathBytes = 0;
+  async function visit(id: string, directory: string, baseBytes: number, depth: number): Promise<void> {
+    check(depth <= 64 && ++trees <= 4096, 'tree traversal limit');
+    const bytes = await read(oid(id));
+    check(bytes.length < cap, 'tree byte limit');
+    chargeBytes(budget, bytes.length);
+    authenticate('tree', id, bytes);
+    let previous: Buffer | undefined;
+    for (let start = 0; start < bytes.length;) {
+      check(depth < 64 && paths.size < 50000, 'tree entry limit');
+      const space = bytes.indexOf(32, start);
+      check(space === start + 5 || space === start + 6, 'invalid tree mode framing');
+      const mode = bytes.subarray(start, space).toString('latin1');
+      check(mode === '40000' || mode === '100644' || mode === '100755', 'unsupported tree entry');
+      const end = bytes.indexOf(0, space + 1);
+      const length = end - space - 1;
+      check(length > 0 && length <= 255 && end + 21 <= bytes.length, 'invalid or truncated tree record');
+      const component = bytes.subarray(space + 1, end);
+      check(!component.includes(47), 'slash in tree component');
+      const order = mode === '40000' ? Buffer.concat([component, Buffer.from('/')]) : component;
+      check(!previous || previous.compare(order) < 0, 'unordered or duplicate tree entry');
+      previous = order;
+      const fullLength = baseBytes + length;
+      check(fullLength <= 4096 && (pathBytes += fullLength) <= aggregate, 'tree path byte limit');
+      const path = directory + utf8.decode(component);
+      checkPath(path, mode);
+      const name = fold(path);
+      check(!spellings.has(name), 'case collision');
+      spellings.add(name);
+      const child = oid(bytes.subarray(end + 1, end + 21).toString('hex'));
+      paths.set(path, { mode, id: child });
+      start = end + 21;
+      if (mode === '40000') await visit(child, path + '/', fullLength + 1, depth + 1);
+    }
+  }
+  await visit(root, '', 0, 0);
+  return paths;
+}
+
+function capture(result: CommandResult, maximum: number, operation: string): Buffer {
+  check(result.termination === 'exit' && result.code === 0 && result.signal === null && result.stderr.length === 0 && result.stdout.length < maximum, `git ${operation} failed (${result.termination}/${result.code}/${result.signal}; ${result.stdout.length} stdout bytes, ${result.stderr.length} stderr bytes)`);
+  return result.stdout;
+}
+
+async function verifyTreeLeaves(entries: ReadonlyMap<string, Entry>, read: (id: string) => Promise<Buffer>, budget: ObjectBudget): Promise<void> {
+  const verified = new Set<string>();
+  for (const { mode, id } of entries.values()) {
+    if (mode === '40000' || verified.has(id)) continue;
+    const blob = authenticate('blob', id, await read(id));
+    chargeBytes(budget, blob.length);
+    verified.add(id);
+  }
+}
+
+function trailerValue(key: Key, value: string): boolean {
+  return key === 'Contract-Hash' ? hex(value, 64) : value.length <= 256 && /^[A-Za-z0-9]/.test(value) && !/[^A-Za-z0-9._-]/.test(value);
+}
+
+function trailerMatch(block: Buffer, expected: Trailers): boolean {
+  if (!block.length) return false;
+  check(block[block.length - 1] === 10 && !block.includes(0), 'invalid canonical trailer framing');
+  const found = new Set<Key>();
+  let matches = true;
+  for (const line of utf8.decode(block).slice(0, -1).split('\n')) {
+    const colon = line.indexOf(':');
+    check(colon > 0 && line[colon + 1] === ' ', 'invalid canonical trailer line');
+    const name = line.slice(0, colon);
+    const key = keys.find(k => fold(k) === fold(name));
+    if (key === undefined) continue;
+    const value = line.slice(colon + 2);
+    if (name !== key || found.has(key) || !trailerValue(key, value) || value !== expected[key]) matches = false;
+    found.add(key);
+  }
+  return matches && found.size === keys.length;
+}
+
+async function parseTrailers(invoke: Invoke, message: Buffer, expected: Trailers): Promise<boolean> {
+  return trailerMatch(capture(await invoke(trailerArgs, message), cap, trailerArgs[0]), expected);
+}
+
+function commitBody(bytes: Buffer) {
+  const end = bytes.indexOf('\n\n');
+  check(end > 0 && end <= 65536 && !bytes.includes(0), 'invalid commit body');
+  const lines = bytes.subarray(0, end).toString('latin1').split('\n');
+  check(lines[0].startsWith('tree '), 'missing commit tree');
+  const tree = oid(lines[0].slice(5));
+  const parents: string[] = [];
+  let i = 1;
+  while (lines[i]?.startsWith('parent ')) {
+    check(parents.length < 64, 'too many commit parents');
+    parents.push(oid(lines[i++].slice(7)));
+  }
+  check(lines[i]?.startsWith('author ') && lines[i + 1]?.startsWith('committer '), 'invalid commit identities');
+  check(!lines.slice(i + 2).some(line => /^(?:tree|parent|author|committer) /.test(line)), 'duplicate commit header');
+  return { tree, parents, message: bytes.subarray(end + 2) };
+}
+
+function patchArgs(before: string, after: string): string[] {
+  return ['diff-tree', '-r', '-p', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--no-commit-id', '--src-prefix=a/', '--dst-prefix=b/', '--diff-algorithm=myers', before, after, '--'];
+}
+
+const legacyOkay = (kind: 'absent' | 'directory' | 'other', count: number) => kind === 'absent' || (kind === 'directory' && count === 0);
+const packName = (name: string) => /^pack-[0-9a-f]{40}\.(?:pack|idx|rev)$/.test(name) && !/\s/.test(name);
+const bucketName = (name: string) => name === 'info' || name === 'pack' || hex(name, 2);
+const memberName = (bucket: string, name: string) => bucket === 'pack' ? packName(name) : hex(bucket, 2) && hex(name, 38);
+
+function safeType(stat: StorageStat, kind: StorageKind, owner: bigint): boolean {
+  return stat.uid === owner && (stat.mode & 0o7022n) === 0n &&
+    (kind === 'directory' ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n);
+}
+
+function stamp(s: BigIntStats): string {
+  return [s.dev, s.ino, s.mode, s.uid, s.gid, s.nlink, s.size, s.mtimeNs, s.ctimeNs].join(':');
+}
+
+function exact(path: string, kind: StorageKind): BigIntStats {
+  const stat = lstatSync(path, { bigint: true });
+  check(safeType(stat, kind, BigInt(process.getuid!())) && realpathSync.native(path) === path, `unsafe ${kind}: ${path}`);
+  return stat;
+}
+
+function smallFile(path: string, max: number): Buffer {
+  const before = exact(path, 'file');
+  check(before.size <= BigInt(max), `oversized file: ${path}`);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const unchanged = () => stamp(before) === stamp(fstatSync(fd, { bigint: true }));
+    check(unchanged(), `changed file: ${path}`);
+    const bytes = Buffer.alloc(max + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const count = readSync(fd, bytes, length, bytes.length - length, null);
+      if (!count) break;
+      length += count;
+    }
+    check(length === Number(before.size) && unchanged() && stamp(before) === stamp(exact(path, 'file')), `changed file: ${path}`);
+    return bytes.subarray(0, length);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function inspect(store: string) {
+  const seen: { path: string; kind: StorageKind; value: string }[] = [];
+  function observe(path: string, kind: StorageKind): void {
+    check(seen.length < 100000, 'storage entry limit');
+    seen.push({ path, kind, value: stamp(exact(path, kind)) });
+  }
+  function walk(path: string, visit: (name: string, child: string) => void): void {
+    observe(path, 'directory');
+    const directory = opendirSync(path, { encoding: 'latin1' });
+    try {
+      let count = 0;
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        check(++count <= 100000 && entry.name.length > 0 && !/[^\x21-\x7e]/.test(entry.name), 'invalid storage entry');
+        visit(entry.name, join(path, entry.name));
+      }
+    } finally {
+      directory.closeSync();
+    }
+  }
+  const root = new Set<string>();
+  let tip = '';
+  walk(store, (name, path) => {
+    root.add(name);
+    switch (name) {
+      case 'HEAD': case 'config': case 'description': case 'packed-refs':
+        observe(path, 'file');
+        break;
+      case 'hooks': case 'info': case 'remotes': case 'branches': {
+        let count = 0;
+        walk(path, () => check(legacyOkay('directory', ++count), `occupied ${name} directory`));
+        break;
+      }
+      case 'refs':
+        walk(path, (namespace, ns) => {
+          check(namespace === 'heads' || namespace === 'tags', 'unsupported ref namespace');
+          walk(ns, (leaf, file) => {
+            check(namespace === 'heads' && leaf === 'main', 'unexpected ref');
+            observe(file, 'file');
+            tip = answer(smallFile(file, 41));
+          });
+        });
+        break;
+      case 'objects':
+        walk(path, (bucket, directory) => {
+          check(bucketName(bucket), 'unexpected object storage directory');
+          walk(directory, (leaf, file) => {
+            check(memberName(bucket, leaf), 'unexpected object storage member');
+            observe(file, 'file');
+          });
+        });
+        break;
+      default:
+        throw new Error(`Native Git: unexpected repository entry ${name}`);
+    }
+  });
+  check(['HEAD', 'config', 'objects', 'refs'].every(name => root.has(name)), 'incomplete bare repository');
+  check(smallFile(join(store, 'HEAD'), 64).equals(Buffer.from(`ref: ${ref}\n`)), 'HEAD must point directly to main');
+  if (root.has('packed-refs')) {
+    const lines = smallFile(join(store, 'packed-refs'), 512).toString('latin1').split('\n');
+    check(lines.pop() === '', 'invalid packed refs terminator');
+    if (lines[0]?.startsWith('#')) check(/^# pack-refs with:(?: peeled| fully-peeled| sorted)* ?$/.test(lines.shift()!), 'invalid packed refs header');
+    check(lines.length <= 1, 'unexpected packed refs');
+    if (lines.length) {
+      const line = lines[0];
+      check(line.length === 41 + ref.length && line.slice(40) === ` ${ref}`, 'unexpected packed ref');
+      const packed = oid(line.slice(0, 40));
+      tip ||= packed;
+    }
+  }
+  const snapshot = createHash('sha256');
+  seen.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  for (const item of seen) {
+    check(stamp(exact(item.path, item.kind)) === item.value, 'repository changed during storage scan');
+    snapshot.update(`${item.path}\0${item.value}\0`);
+  }
+  return { tip: oid(tip), snapshot: snapshot.digest('hex') };
+}
+
+function configOkay(bytes: Buffer): void {
+  const bool = /^(?:true|false)$/;
+  const allowed = new Map([
+    ['core.repositoryformatversion', /^(?:0|1)$/], ['core.bare', /^true$/],
+    ['core.filemode', bool], ['core.ignorecase', bool], ['core.precomposeunicode', bool],
+    ['core.logallrefupdates', /^false$/], ['extensions.objectformat', /^sha1$/],
+  ]);
+  const seen = new Set<string>();
+  for (let start = 0; start < bytes.length;) {
+    const end = bytes.indexOf(0, start);
+    check(end > start && end - start <= 1024, 'invalid local Git configuration record');
+    const line = bytes.subarray(start, end).toString('latin1');
+    const at = line.indexOf('\n');
+    const key = line.slice(0, at);
+    const value = line.slice(at + 1);
+    check(at > 0 && !seen.has(key) && !value.includes('\n') && allowed.get(key)?.test(value), 'unsafe local Git configuration');
+    seen.add(key);
+    start = end + 1;
+  }
+  check(seen.has('core.bare') && seen.has('core.repositoryformatversion'), 'missing bare repository configuration');
+}
+
+export async function pinGit(store: string) {
+  check(isAbsolute(store) && resolve(store) === store && !store.includes('\0') && store !== '/', 'expected exact absolute repository path');
+  const root = exact(store, 'directory');
+  const env = {
+    HOME: '/dev/null', XDG_CONFIG_HOME: '/dev/null', PATH: dirname(executable), LC_ALL: 'C',
+    GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_SYSTEM: '/dev/null', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1', GIT_ATTR_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: '',
+    GIT_OPTIONAL_LOCKS: '0', GIT_AUTHOR_NAME: 'Maxxing', GIT_AUTHOR_EMAIL: 'maxxing@example.invalid',
+    GIT_COMMITTER_NAME: 'Maxxing', GIT_COMMITTER_EMAIL: 'maxxing@example.invalid',
+  };
+  function invoke(args: readonly string[], stdin?: Buffer, index?: string, config = false): Promise<CommandResult> {
+    const options = config ? [] : [`--git-dir=${store}`, '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotePath=true', '-c', 'core.ignorecase=false', '-c', 'core.precomposeUnicode=false'];
+    return runCommand([executable, '--no-replace-objects', ...options, ...args], {
+      cwd: config ? '/' : store, env: index ? { ...env, GIT_INDEX_FILE: index } : env,
+      stdin, timeoutMs: 10000, maxOutputBytes: config ? 16384 : cap,
+    });
+  }
+  async function git(args: readonly string[], stdin?: Buffer, index?: string): Promise<Buffer> {
+    return capture(await invoke(args, stdin, index), cap, args[0]);
+  }
+  async function gate() {
+    const current = exact(store, 'directory');
+    check(current.dev === root.dev && current.ino === root.ino, 'repository identity changed');
+    const before = inspect(store);
+    const config = smallFile(join(store, 'config'), 16384);
+    configOkay(capture(await invoke(['config', '--file', '-', '--no-includes', '--null', '--list'], config, undefined, true), 16384, 'config'));
+    const after = inspect(store);
+    check(before.snapshot === after.snapshot, 'repository changed during configuration inspection');
+    return after;
+  }
+  async function verified(kind: 'commit' | 'blob', id: string): Promise<Buffer> {
+    return authenticate(kind, id, await git(['cat-file', kind, oid(id)]));
+  }
+  const readTree = (id: string) => git(['cat-file', 'tree', id]);
+  async function unchanged(snapshot: string): Promise<void> {
+    check((await gate()).snapshot === snapshot, 'repository changed during verified read');
+  }
+  const initial = await gate();
+  const commit = initial.tip;
+  const pinned = commitBody(await verified('commit', commit));
+  async function verifiedTree(id: string): Promise<Map<string, Entry>> {
+    const budget = { remaining: aggregate };
+    const entries = await treeEntries(id, readTree, budget);
+    await verifyTreeLeaves(entries, id => git(['cat-file', 'blob', id]), budget);
+    return entries;
+  }
+  const original = await verifiedTree(pinned.tree);
+  await unchanged(initial.snapshot);
+  const staged = new Map<string, Set<string>>();
+  const candidates = new Map<string, string>();
+  let busy = false;
+  async function transaction<T>(operation: (snapshot: string) => Promise<T>): Promise<T> {
+    check(!busy, 'concurrent use of pinned transaction');
+    busy = true;
+    try {
+      return await operation((await gate()).snapshot);
+    } finally {
+      busy = false;
+    }
+  }
+  async function verifyBlobs(ids: Set<string>): Promise<void> {
+    let bytes = 0;
+    for (const id of ids) check((bytes += (await verified('blob', id)).length) <= aggregate, 'changed blob byte limit');
+  }
+  return Object.freeze({
+    commit,
+    async regularPaths(): Promise<string[]> {
+      return transaction(async () => [...original].filter(([, entry]) => entry.mode !== '40000').map(([path]) => path));
+    },
+    async readBlob(path: string): Promise<Buffer> {
+      return transaction(async snapshot => {
+        const entry = original.get(path);
+        check(entry && entry.mode !== '40000', 'path is not a pinned regular file');
+        const bytes = await verified('blob', entry.id);
+        await unchanged(snapshot);
+        return bytes;
+      });
+    },
+    async completed(trailers: Trailers): Promise<boolean> {
+      const expected = { ...trailers };
+      check(keys.every(key => typeof expected[key] === 'string' && trailerValue(key, expected[key])), 'invalid contract trailers');
+      return transaction(async snapshot => {
+        const seen = new Set([commit]);
+        const queue = [commit];
+        let bytes = 0;
+        for (let i = 0; i < queue.length; i++) {
+          const body = await verified('commit', queue[i]);
+          check((bytes += body.length) <= aggregate, 'history byte limit');
+          const parsed = commitBody(body);
+          await unchanged(snapshot);
+          const matched = await parseTrailers(invoke, parsed.message, expected);
+          await unchanged(snapshot);
+          if (matched) return true;
+          for (const parent of parsed.parents) {
+            if (seen.has(parent)) continue;
+            check(queue.length < 4096, 'history commit limit');
+            seen.add(parent);
+            queue.push(parent);
+          }
+        }
+        return false;
+      });
+    },
+    async stage(edits: readonly Edit[], indexPath: string): Promise<string> {
+      check(edits.length > 0 && edits.length <= 256, 'invalid edit count');
+      const authorized = new Map<string, { content: Buffer | null; mode: Mode }>();
+      const spellings = new Set([...original.keys()].map(fold));
+      const edited = new Set<string>();
+      let size = 0;
+      for (const { path, content } of edits) {
+        editPath(path);
+        const key = fold(path);
+        const old = original.get(path);
+        check(!edited.has(key) && (!spellings.has(key) || old) && old?.mode !== '40000', 'aliased or duplicate edit');
+        check(content === null ? old : Buffer.isBuffer(content) && (size += content.length) <= cap / 2, 'invalid edit content');
+        edited.add(key);
+        authorized.set(path, { content: content === null ? null : Buffer.from(content), mode: old?.mode ?? '100644' });
+      }
+      return transaction(async snapshot => {
+        check(staged.size < 32, 'staged tree limit');
+        const parent = dirname(indexPath);
+        check(isAbsolute(indexPath) && resolve(indexPath) === indexPath && indexPath !== store && !indexPath.startsWith(store + '/') && /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(basename(indexPath)) && !/[\0\r\n]/.test(indexPath), 'unsafe index path');
+        const scratch = exact(parent, 'directory');
+        check((scratch.mode & 0o077n) === 0n, 'index requires a private directory');
+        function checkScratch(): void {
+          const current = exact(parent, 'directory');
+          check(current.dev === scratch.dev && current.ino === scratch.ino && (current.mode & 0o077n) === 0n, 'index directory changed');
+        }
+        check(!lstatSync(indexPath + '.lock', { throwIfNoEntry: false }), 'index lock is occupied');
+        const fd = openSync(indexPath, 'wx', 0o600);
+        let result: { tree: string; blobs: Set<string> };
+        try {
+          try {
+            const empty = Buffer.alloc(32);
+            empty.write('DIRC');
+            empty.writeUInt32BE(2, 4);
+            createHash('sha1').update(empty.subarray(0, 12)).digest().copy(empty, 12);
+            writeFileSync(fd, empty);
+          } finally {
+            closeSync(fd);
+          }
+          await treeEntries(pinned.tree, readTree);
+          await unchanged(snapshot);
+          checkScratch();
+          exact(indexPath, 'file');
+          await git(['read-tree', pinned.tree], undefined, indexPath);
+          const updates: Buffer[] = [];
+          for (const [path, { content, mode }] of authorized) {
+            await gate();
+            const id = content === null ? zero : answer(await git(['hash-object', '-w', '--no-filters', '--stdin'], content));
+            if (content !== null) authenticate('blob', id, content);
+            updates.push(Buffer.from(`${content === null ? '0' : mode} ${id}\t${path}\0`));
+          }
+          await gate();
+          checkScratch();
+          exact(indexPath, 'file');
+          await git(['update-index', '-z', '--index-info'], Buffer.concat(updates), indexPath);
+          await gate();
+          checkScratch();
+          exact(indexPath, 'file');
+          const tree = answer(await git(['write-tree'], undefined, indexPath));
+          const current = await gate();
+          const actual = await treeEntries(tree, readTree);
+          const changed = new Set<string>();
+          const ancestors = new Set<string>();
+          for (const path of authorized.keys()) {
+            for (let slash = path.lastIndexOf('/'); slash >= 0; slash = path.lastIndexOf('/', slash - 1)) ancestors.add(path.slice(0, slash));
+          }
+          for (const path of new Set([...original.keys(), ...actual.keys()])) {
+            const old = original.get(path);
+            const next = actual.get(path);
+            if (old?.id === next?.id && old?.mode === next?.mode) continue;
+            if ((!old || old.mode === '40000') && (!next || next.mode === '40000')) {
+              check(ancestors.has(path), 'collateral tree change');
+            } else {
+              changed.add(path);
+            }
+          }
+          check(changed.size === authorized.size && [...changed].every(path => authorized.has(path)), 'staged paths differ from authorized edits');
+          const blobs = new Set<string>();
+          for (const [path, { content, mode }] of authorized) {
+            const entry = actual.get(path);
+            check(content === null ? !entry : entry?.mode === mode && (await verified('blob', entry.id)).equals(content), 'staged bytes or mode differ from authorized edit');
+            const old = original.get(path);
+            if (old) blobs.add(old.id);
+            if (entry) blobs.add(entry.id);
+          }
+          await unchanged(current.snapshot);
+          result = { tree, blobs };
+        } finally {
+          checkScratch();
+          exact(indexPath, 'file');
+          unlinkSync(indexPath);
+        }
+        staged.set(result.tree, result.blobs);
+        return result.tree;
+      });
+    },
+    async diff(tree: string): Promise<Buffer> {
+      return transaction(async snapshot => {
+        const blobs = staged.get(tree);
+        check(blobs, 'tree was not staged by this transaction');
+        await treeEntries(pinned.tree, readTree);
+        await treeEntries(tree, readTree);
+        await verifyBlobs(blobs);
+        await unchanged(snapshot);
+        const patch = await git(patchArgs(pinned.tree, tree));
+        await unchanged(snapshot);
+        return patch;
+      });
+    },
+    async candidateCommit(tree: string, message: string): Promise<string> {
+      check(typeof message === 'string' && message.length > 0 && message.length <= 65536 && Buffer.byteLength(message) <= 65536 && !message.includes('\0'), 'invalid candidate message');
+      return transaction(async snapshot => {
+        check(staged.has(tree) && candidates.size < 32, 'unstaged tree or candidate limit');
+        await verified('commit', commit);
+        await verifiedTree(tree);
+        await unchanged(snapshot);
+        const id = answer(await git(['commit-tree', tree, '-p', commit, '--no-gpg-sign', '-F', '-'], Buffer.from(message)));
+        const current = await gate();
+        const body = commitBody(await verified('commit', id));
+        check(body.tree === tree && body.parents.length === 1 && body.parents[0] === commit, 'invalid candidate ancestry');
+        await unchanged(current.snapshot);
+        candidates.set(id, tree);
+        return id;
+      });
+    },
+    async compareAndSwap(oldTip: string, newTip: string): Promise<void> {
+      return transaction(async snapshot => {
+        const tree = candidates.get(newTip);
+        check(oldTip === commit && tree, 'CAS is not for this pinned candidate');
+        const body = commitBody(await verified('commit', newTip));
+        check(body.tree === tree && body.parents.length === 1 && body.parents[0] === commit, 'invalid candidate ancestry');
+        await verifiedTree(tree);
+        const blobs = staged.get(tree);
+        check(blobs, 'candidate tree no longer staged');
+        await verifyBlobs(blobs);
+        const current = await gate();
+        check(current.snapshot === snapshot && current.tip === oldTip, 'repository or main changed before CAS');
+        await git(['update-ref', '--no-deref', ref, oid(newTip), oid(oldTip)]);
+      });
+    },
+  });
+}
+
+export async function validateGitFixture(): Promise<void> {
+  for (const path of ['Implementations/typescript/src/Maxxing/a.ts', 'implementations/TypeScript/src/Maxxing/a.ts', 'implementations/typescript/src/maxxing/a.ts', ...scope.map((_, i) => scope.slice(0, i + 1).join('/'))]) {
+    assert.throws(() => checkPath(path, '100644'), /source root/);
+  }
+  checkPath(scope.join('/'), '40000');
+  editPath(prefix + 'adapter.ts');
+  for (const name of ['main.ts', 'Fixture.ts', 'nested/adapter.ts', '../adapter.ts']) assert.throws(() => editPath(prefix + name));
+  assert.ok(legacyOkay('absent', 0));
+  assert.ok(legacyOkay('directory', 0));
+  assert.ok(!legacyOkay('directory', 1));
+  assert.ok(!legacyOkay('other', 0));
+  const owner = 42n;
+  const directory: StorageStat = { uid: owner, mode: 0o40700n, nlink: 2n, isDirectory: () => true, isFile: () => false };
+  const file: StorageStat = { uid: owner, mode: 0o100400n, nlink: 1n, isDirectory: () => false, isFile: () => true };
+  const link: StorageStat = { ...file, isFile: () => false };
+  const loose = 'a'.repeat(38);
+  assert.ok(bucketName('ab') && safeType(directory, 'directory', owner));
+  assert.ok(bucketName('ab') && !safeType(file, 'directory', owner));
+  assert.ok(memberName('ab', loose) && safeType(file, 'file', owner));
+  assert.ok(memberName('ab', loose) && !safeType({ ...directory, nlink: 1n }, 'file', owner));
+  assert.ok(!safeType(link, 'directory', owner) && !safeType(link, 'file', owner));
+  assert.ok(!safeType({ ...file, nlink: 2n }, 'file', owner));
+  assert.ok(!bucketName('AB') && !memberName('ab', loose.toUpperCase()));
+  for (const extension of ['pack', 'idx', 'rev']) assert.ok(memberName('pack', `pack-${'a'.repeat(40)}.${extension}`));
+  assert.ok(!memberName('pack', `pack-${'a'.repeat(40)}.promisor`));
+  assert.ok(!memberName('info', 'alternates'));
+  assert.deepEqual(patchArgs('old', 'tree'), ['diff-tree', '-r', '-p', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', '--no-commit-id', '--src-prefix=a/', '--dst-prefix=b/', '--diff-algorithm=myers', 'old', 'tree', '--']);
+  const blob = Buffer.from('hello\n');
+  const id = 'ce013625030ba8dba906f756967f9e9ca394464a';
+  assert.equal(authenticate('blob', id, blob), blob);
+  assert.throws(() => authenticate('blob', id, Buffer.from('world\n')), /hash mismatch/);
+  const record = (mode: string, name: string, child: string) => Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(child, 'hex')]);
+  const child = record('100755', 'adapter.ts', id);
+  const childId = digest('tree', child);
+  const root = record('40000', 'nested', childId);
+  const rootId = digest('tree', root);
+  const objects = new Map([[rootId, root], [childId, child]]);
+  const read = async (requested: string) => {
+    const object = objects.get(requested);
+    assert.ok(object);
+    return object;
+  };
+  assert.deepEqual([...(await treeEntries(rootId, read))], [['nested', { mode: '40000', id: childId }], ['nested/adapter.ts', { mode: '100755', id }]]);
+  const objectBytes = root.length + child.length + blob.length;
+  const exactBudget = { remaining: objectBytes };
+  const entries = await treeEntries(rootId, read, exactBudget);
+  await verifyTreeLeaves(entries, async () => blob, exactBudget);
+  assert.equal(exactBudget.remaining, 0);
+  const shortBudget = { remaining: objectBytes - 1 };
+  const shortEntries = await treeEntries(rootId, read, shortBudget);
+  await assert.rejects(verifyTreeLeaves(shortEntries, async () => blob, shortBudget), /object-byte budget/);
+  const wrongLeaf = new Map([['mislabelled.ts', { mode: '100644', id: childId }]] as const);
+  await assert.rejects(verifyTreeLeaves(wrongLeaf, async () => child, { remaining: aggregate }), /blob object hash mismatch/);
+  await assert.rejects(treeEntries(rootId, async () => child), /tree object hash mismatch/);
+  objects.set(childId, record('100755', 'other.ts', id));
+  await assert.rejects(treeEntries(rootId, read), /tree object hash mismatch/);
+  const aliases = Buffer.concat([record('100755', 'e\u0301.ts', id), record('100755', '\u00e9.ts', id)]);
+  for (const [malformed, error] of [
+    [child.subarray(0, -1), /truncated/], [record('100644', 'a/b', id), /slash/],
+    [record('120000', 'alias', id), /unsupported/], [record('160000', 'gitlink', id), /unsupported/],
+    [record('040000', 'nested', childId), /unsupported/], [Buffer.concat([child, child]), /duplicate/],
+    [Buffer.concat([record('100644', 'A', id), record('100644', 'a', id)]), /collision/], [aliases, /non-ASCII/],
+  ] as const) await assert.rejects(treeEntries(digest('tree', malformed), async () => malformed), error);
+  for (const name of ['\u00e9.ts', 'e\u0301.ts']) assert.throws(() => checkPath(prefix + name, '100644'), /non-ASCII/);
+  assert.throws(() => checkPath('implementations/type\u200cscript/src/Maxxing/a.ts', '100644'), /non-ASCII/);
+  let scoped = aliases;
+  for (const name of [...scope].reverse()) {
+    const subtree = digest('tree', scoped);
+    objects.set(subtree, scoped);
+    scoped = record('40000', name, subtree);
+  }
+  const scopedId = digest('tree', scoped);
+  objects.set(scopedId, scoped);
+  await assert.rejects(treeEntries(scopedId, read), /non-ASCII/);
+  const expected = { 'Goal-Id': 'g', 'Ambition-Id': 'a', 'Contract-Hash': 'b'.repeat(64) };
+  const block = `Goal-Id: g\nAmbition-Id: a\nContract-Hash: ${expected['Contract-Hash']}\n`;
+  const signed = `${block}Signed-off-by: Jane Doe <jane@example.org>\n`;
+  const extended = `${signed}Attempt-Id: attempt-1\nAcked-by: Jane Doe <jane@example.org>\nNotes: Ren\u00e9e Doe\n`;
+  for (const valid of [block, signed, extended]) assert.ok(trailerMatch(Buffer.from(valid), expected));
+  assert.ok(!trailerMatch(Buffer.alloc(0), expected));
+  for (const invalid of [
+    `${extended}Goal-Id: g\n`, `${extended}Goal-Id: other\n`, `${extended}goal-id: g\n`,
+    extended.replace('Goal-Id: g', 'goal-id: g'), extended.replace('Ambition-Id: a', 'Ambition-Id: two words'),
+    extended.replace('Goal-Id: g', 'Other-Id: g'), extended.replace(expected['Contract-Hash'], 'B'.repeat(64)),
+  ]) assert.ok(!trailerMatch(Buffer.from(invalid), expected));
+  const message = Buffer.from(`subject\n\n${block}Signed-off-by:Jane Doe <jane@example.org>\nAttempt-Id:  attempt-1  \nAcked-by: Jane Doe\n <jane@example.org>\n`);
+  const raw = Buffer.concat([Buffer.from(`tree ${rootId}\nauthor A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\n`), message]);
+  const commit = digest('commit', raw);
+  const parsed = commitBody(authenticate('commit', commit, raw));
+  assert.equal(parsed.tree, rootId);
+  assert.deepEqual(parsed.message, message);
+  assert.throws(() => authenticate('commit', commit, Buffer.from(raw.toString().replace('subject', 'altered'))), /hash mismatch/);
+  const success: CommandResult = { stdout: Buffer.from(extended), stderr: Buffer.alloc(0), termination: 'exit', code: 0, signal: null };
+  function stub(result: CommandResult): Invoke {
+    return async (args, input) => {
+      assert.deepEqual(args, ['interpret-trailers', '--parse', '--no-divider']);
+      assert.deepEqual(input, message);
+      return result;
+    };
+  }
+  assert.equal(await parseTrailers(stub(success), parsed.message, expected), true);
+  for (const termination of ['timeout', 'output_limit'] as const) {
+    await assert.rejects(parseTrailers(stub({ ...success, termination }), parsed.message, expected), new RegExp(termination));
+  }
+  for (const result of [{ ...success, stdout: Buffer.alloc(cap) }, { ...success, signal: 'SIGKILL' as const }, { ...success, stderr: Buffer.from('warning') }]) {
+    await assert.rejects(parseTrailers(stub(result), parsed.message, expected), /interpret-trailers failed/);
+  }
+  await assert.rejects(parseTrailers(stub({ ...success, stdout: success.stdout.subarray(0, -1) }), parsed.message, expected), /trailer framing/);
+}

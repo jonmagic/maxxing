@@ -1,0 +1,176 @@
+{
+  "openAiCallsPerDay": 1,
+  "retryFailedCandidate": true,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "ruby-copilot-reasoning-event",
+      "ambitionId": "multilingual-self-host",
+      "title": "Recognize Copilot reasoning metadata in the native Ruby transport",
+      "body": "Update only native_inference.rb. The actual tool-free gpt-6.2-astra invocation emitted a separate assistant.reasoning JSONL event with data fields reasoningId, content, rte, turnId, apiCallId, model, isByok; it can arrive before or after the assistant.message and before the terminal result. Ignore exactly that non-answer event only when data is an object, content is a string, model exactly matches the configured route, optional IDs are strings, optional rte and isByok are booleans, and no unexpected data keys, model error, or tool data is present. Discard reasoning content; do not report or store it and never let it supply the final answer. Preserve unknown and tool event rejection, the terminal ordering and existing reply-validation semantics. Add parser fixture records for valid reasoning before and after the final answer, malformed and wrong-model reasoning, tool-bearing reasoning, and reasoning-only transcript rejection. Scope the change to this distinct event.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_inference.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-inference"
+          ],
+          "expectedOutput": "PASS RubyNativeInference"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-typescript-verifier",
+      "ambitionId": "multilingual-self-host",
+      "title": "Build a TypeScript verification adapter through the native Ruby engine",
+      "body": "Add NativeTypeScriptGate.run(snapshot:, sources:, checks:, store:, state:) in native_typescript_gate.rb. Return the existing NativeGate::Result records. Use the installed /opt/homebrew/bin/node resolved to its physical regular executable under /opt/homebrew/Cellar/node/, owned by root or the invoking user and not writable by other users. Use the Ruby NativeGate fixed 64 MiB scratch lifecycle, NativeCommand bounded evidence and NativeGate exact output and argv validation. Use built-in Node modules and no npm dependencies. Syntax-check UTF-8 source from bounded stdin using a fixed verifier module with flags --no-addons --experimental-vm-modules --input-type=module -e. Use node:module stripTypeScriptTypes in strip mode and construct a node:vm SourceTextModule without linking or executing it. The successful local sandbox permits literal /, /dev/null, /dev/urandom, the exact Node executable, /System/Library and /usr/lib, and read-only Homebrew bottle dependencies under /opt/homebrew/Cellar and /opt/homebrew/opt. Set OPENSSL_CONF=/dev/null, no ambient NODE_OPTIONS, no network, no writable paths beyond per-command scratch and /dev/null, and explicit denials for the state and Git-store paths. Syntax and CLI checks permit only the pinned Node executable and no forks. Run main.ts selfcheck with forks permitted but execute only pinned Node or /Library/Developer/CommandLineTools/usr/bin/git. Require exactly PASS TypeScriptGitFixture and selfcheck passed for selfcheck, and exact outputs for original checks. Collect syntax results in byte order and stop before selfcheck or checks if mandatory verification fails. Add pure argument and policy assertions to NativeQueue.fixture. Do not introduce the live TypeScript routing in this increment or change existing Ruby routes.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_typescript_gate.rb",
+        "implementations/ruby/src/Maxxing/native_queue.rb"
+      ],
+      "contextFiles": [
+        "implementations/ruby/src/Maxxing/native_gate.rb",
+        "implementations/ruby/src/Maxxing/native_command.rb"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-queue"
+          ],
+          "expectedOutput": "PASS RubyNativeQueue"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-typescript-profile",
+      "ambitionId": "multilingual-self-host",
+      "title": "Route TypeScript bootstrap goals through the native Ruby engine",
+      "body": "Add explicit typescript as a second per-goal language, scoped to flat ASCII .ts source files under implementations/typescript/src/Maxxing. Preserve all Ruby behavior and existing Ruby hashes. For TypeScript hash the language along with behavioral fields. Use the already-verified NativeTypeScriptGate.run(snapshot:, sources:, checks:, store:, state:) for gate and health. Use raw pinned Git blobs, bounded source sizes, byte-exact scopes and explicit unaliased directory checks for each language. Validate the TypeScript source-root spelling and ancestors before inference. A valid base may contain no TypeScript files before the seed, and the private index must permit creation of the first authorized main.ts. In NativeGit.stage pass only the validated fixed profile scope, preserving regular modes, checked raw blob bytes and compare-and-swap. Keep all Ruby trusted fixture and runner digest checks, budget routing, independent review and receipt writes. Select tracked scoped AGENTS.md for the actual editable language. Extend the existing pure fixture for mixed and cross-root rejection, absent TypeScript root, matching gate and health profile, and Ruby compatibility. Do not write any TypeScript source in this increment.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_contracts.rb",
+        "implementations/ruby/src/Maxxing/native_git.rb",
+        "implementations/ruby/src/Maxxing/native_queue.rb"
+      ],
+      "contextFiles": [
+        "implementations/ruby/src/Maxxing/native_typescript_gate.rb"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-queue"
+          ],
+          "expectedOutput": "PASS RubyNativeQueue"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-review-diagnostics",
+      "ambitionId": "multilingual-self-host",
+      "title": "Keep bounded repair evidence from a native Ruby rejection",
+      "body": "Change only native_queue.rb. Keep the strict approval form exactly {\"approved\":true}, including current rejection of additional keys on approval, duplicate keys, malformed JSON and unknown outcomes. Ask the fresh reviewer to report either that approval form or {\"approved\":false,\"reason\":\"one concise reproducible defect\"}. Keep old {\"approved\":false} as rejection. On a well-formed negative JSON verdict with a single bounded UTF-8 reason (1 to 1024 bytes, no unescaped controls), persist the exact already captured review and report a safely escaped diagnostic so the next candidate can be corrected without a second reviewer invocation. Keep arbitrary reviewer text inert and escaped in logs. Other negative, malformed and oversized verdicts retain generic rejection. No negative or malformed verdict can run health or promote. Reuse the existing strict JSON parser, keep positive path and byte budgets stable. Add a pure fixture proving actionable negative, old negative, malformed, duplicate keys, approving extra fields and no health/CAS from any rejection.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_queue.rb"
+      ],
+      "contextFiles": [
+        "implementations/ruby/src/Maxxing/native_contracts.rb"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-queue"
+          ],
+          "expectedOutput": "PASS RubyNativeQueue"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-lossless-review-diff",
+      "ambitionId": "multilingual-self-host",
+      "title": "Send the exact review patch without unnecessary provider encoding overhead",
+      "body": "Change native_queue.rb only. The configured Copilot reviewer reports a session credit warning for large Base64-encoded Git patches. Preserve the exact deterministic candidate.diff receipt, independent reviewer and health/CAS. Add a small pure helper selecting exactly one review field. When the exact raw patch is valid UTF-8 and can be represented losslessly in JSON, send diff_utf8 containing the original bytes as a UTF-8 string, without trimming or changing whitespace or normalization. Otherwise use diff_base64 with strict ordinary Base64 of the exact bytes; omit the other field entirely. Use a duplicate of the raw frozen input for encoding, never mutate candidate bytes. Do not change review budgets, configured Copilot credits, fallback, or any verdict checks. Keep the gate report and formal contract unchanged. Include pure no-fork fixtures for newline and multibyte round trips (including canonically distinct Unicode spellings), embedded ASCII control bytes that JSON can encode and recover, and invalid UTF-8 Base64 fallback. Assert exact bytes and no duplicate diff field for both cases. The actual macOS Ruby 2.6 gate rejected splatting the string-keyed diff hash as keyword arguments (TypeError: hash key diff_utf8 is not a Symbol). Build the ordinary positional review-fields hash first, merge the string-keyed result via Hash#merge, and pass that single hash to JSON.generate. Avoid keyword splats and ensure the actual queue fixture still passes.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_queue.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-queue"
+          ],
+          "expectedOutput": "PASS RubyNativeQueue"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-batch-review-findings",
+      "ambitionId": "multilingual-self-host",
+      "title": "Return material review findings together",
+      "body": "Change only the independent-review instruction in native_queue.rb. Request all material reproducible contract defects that fit the existing 1024-byte reason limit, prioritized by severity, with up to three findings in one rejection. Ask the reviewer to inspect the entire candidate before responding instead of stopping at the first finding. Keep the existing schema with one reason string, the exact approval object, lossless patch data, separate fresh reviewer, budgets and fail-closed behavior. Add a small pure queue fixture assertion that the normal review prompt requests multiple material findings and retains the size limit and exact affirmative verdict. Do not add a second reviewer invocation.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_queue.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-queue"
+          ],
+          "expectedOutput": "PASS RubyNativeQueue"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-copilot-placeholder-provider-metadata",
+      "ambitionId": "multilingual-self-host",
+      "title": "Recognize tool-free provider metadata on an empty Copilot placeholder",
+      "body": "Change only native_inference.rb. Actual configured Copilot reviews sometimes emit two assistant.message events. The first has no phase, the expected model, toolRequests:[], and serverTools with exactly one nonblank provider field; the later final_answer contains the verdict. The existing parser accepts empty unphased placeholders only when serverTools is absent or empty. Treat a provider-only serverTools object as safe metadata for an unphased placeholder only when content is nil or a whitespace-only String, toolRequests is exactly [], and the expected model matches. Keep the existing final_answer rule and fail closed for nonblank unphased messages with provider-only object, other tool fields, nonempty tool requests, wrong models, misordered events, or tool activity. The placeholder cannot supply an answer. Add deterministic fixture cases for valid provider-only placeholders, a nonempty unphased event with this metadata, extra keys and a wrong model, preserving exact ordinary retrieval and strict argv. In the negative fixture for a nonblank unphased message with tagged serverTools, make it the only assistant answer-like event before the terminal record. Do not append a separate valid answer, which would mask incorrect acceptance as a duplicate-answer failure. Test the provider-tagged nonblank event alone with the necessary ordinary metadata and terminal result. The new provider-only unphased placeholder is accepted only before the final assistant verdict. In the assistant.message case, before skipping the tagged placeholder, fail if answer is already set. Do not change ordinary existing commentary/empty-event rules or the reasoning-event rules. Add a negative fixture with before + [message, tagged_placeholder] + after, specifically the tagged placeholder between the final answer and the terminal result; the normal terminal-arrival check alone does not exercise it.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_inference.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-inference"
+          ],
+          "expectedOutput": "PASS RubyNativeInference"
+        }
+      ],
+      "language": "ruby"
+    }
+  ]
+}

@@ -103,13 +103,38 @@ internal sealed class CliInference : IInference
                 }
 
                 var message = entry.GetProperty("data");
-                if (reply is not null || message.GetProperty("model").GetString() != model ||
-                    message.GetProperty("toolRequests").GetArrayLength() != 0)
+                if (message.GetProperty("model").GetString() != model)
                 {
-                    throw new ProviderUnavailableException("Copilot did not return a single response from the configured model without tools.");
+                    throw new ProviderUnavailableException("Copilot returned a response from a different model.");
+                }
+                if (message.GetProperty("toolRequests").GetArrayLength() != 0)
+                {
+                    throw new ProviderUnavailableException("Copilot reported a tool request.");
+                }
+                if (message.TryGetProperty("phase", out var phase))
+                {
+                    if (phase.GetString() == "commentary" && reply is null)
+                    {
+                        continue;
+                    }
+                    if (phase.GetString() != "final_answer")
+                    {
+                        throw new ProviderUnavailableException("Copilot returned an unexpected message phase.");
+                    }
+                }
+                var content = message.GetProperty("content").GetString()
+                    ?? throw new ProviderUnavailableException("Copilot returned a null final response.");
+                // The CLI can emit empty assistant events without a phase before the answer.
+                if (phase.ValueKind == JsonValueKind.Undefined && content.Length == 0)
+                {
+                    continue;
+                }
+                if (reply is not null)
+                {
+                    throw new ProviderUnavailableException("Copilot returned multiple final responses.");
                 }
 
-                reply = message.GetProperty("content").GetString();
+                reply = content;
             }
         }
         catch (Exception error) when (error is JsonException or InvalidOperationException or KeyNotFoundException)

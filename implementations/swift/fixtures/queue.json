@@ -1,15 +1,72 @@
 {
   "openAiCallsPerDay": 0,
-  "openAiBuilder": { "provider": "openai", "model": "fixture-openai", "effort": "low" },
-  "copilotBuilder": { "provider": "copilot", "model": "fixture-builder", "effort": "low" },
-  "copilotReviewer": { "provider": "copilot", "model": "fixture-review", "effort": "low" },
-  "goals": [{
-    "id": "swift-native-queue-fixture",
-    "ambitionId": "multilingual-self-host",
-    "title": "Update the fixture CLI version",
-    "body": "Report version maxxing-swift 0.1.1.",
-    "editableFiles": ["implementations/swift/src/Maxxing/main.swift"],
-    "contextFiles": [],
-    "checks": [{ "args": ["--version"], "expectedOutput": "maxxing-swift 0.1.1" }]
-  }]
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "fixture-openai",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "fixture-builder",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "fixture-review",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "swift-native-queue-fixture",
+      "ambitionId": "multilingual-self-host",
+      "title": "Update the fixture CLI version",
+      "body": "Report version maxxing-swift 0.1.1.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/SwiftActions.swift"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-swift 0.1.1"
+        },
+        {
+          "args": [],
+          "expectedOutput": "fixture empty args"
+        },
+        {
+          "args": [
+            "--fixture-no-fork"
+          ],
+          "expectedOutput": "fork denied"
+        },
+        {
+          "args": [
+            "--fixture-executable-source"
+          ],
+          "expectedOutput": "fixture mode executable"
+        },
+        {
+          "args": [
+            "--fixture-clean-snapshot"
+          ],
+          "expectedOutput": "fixture tree unchanged"
+        },
+        {
+          "args": [
+            "--help"
+          ],
+          "expectedOutput": "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
+        },
+        {
+          "args": [
+            "--fixture-stdout-pipe"
+          ],
+          "expectedOutput": "fixture stdout is pipe"
+        }
+      ]
+    }
+  ]
 }

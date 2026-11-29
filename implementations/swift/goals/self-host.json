@@ -20,9 +20,9 @@
       "id": "swift-cli-help-alias",
       "ambitionId": "multilingual-self-host",
       "title": "Add the help alias through the native Swift queue",
-      "body": "Accept the single argument help as an alias for --help, with identical stdout and exit code zero. Preserve --help, --version, selfcheck and run-queue behavior. Use one exact JSON edit in main.swift to update the existing dispatch in place.",
+      "body": "Accept the single argument help as an alias for --help, with identical stdout and exit code zero. Preserve --help, --version, selfcheck and run-queue behavior. Use one exact JSON edit in SwiftActions.swift to add help to the existing swiftHelpArguments set.",
       "editableFiles": [
-        "implementations/swift/src/Maxxing/main.swift"
+        "implementations/swift/src/Maxxing/SwiftActions.swift"
       ],
       "contextFiles": [],
       "checks": [
@@ -50,9 +50,10 @@
       "id": "swift-disjoint-edits",
       "ambitionId": "multilingual-self-host",
       "title": "Support disjoint exact edits in a Swift candidate file",
-      "body": "Allow multiple edits to the same existing authorized source file when each old fragment matches exactly once in the original snapshot and the original byte ranges are disjoint. Compute all matches against the original bytes and apply in descending byte order. Reject overlapping, ambiguous and duplicate ranges before writing any file. Preserve one old:null creation per absent file and reject mixing creations with replacements on a path. Preserve path, strict JSON, snapshot and staged scope checks. Update the builder prompt to advertise this policy. Add a deterministic selfcheck fixture for successful disjoint replacements and blocked overlap, called from the existing native queue selfcheck. Limit changes to NativeQueue.swift.",
+      "body": "Allow multiple edits to the same existing authorized source file when each old fragment matches exactly once in the original snapshot and the original byte ranges are disjoint. Compute all matches against the original bytes and apply in descending byte order. Reject overlapping, ambiguous and duplicate ranges before writing any file. Preserve one old:null creation per absent file and reject mixing creations with replacements on a path. Preserve path, strict JSON, snapshot and staged scope checks and per-source and aggregate size limits. Keep the builder prompt and public usage string unchanged in this goal. Limit the NativeQueue.swift edit to the plan function and use one exact edit per file. Preserve the existing protected selfcheck source. Add a separate no-fork fixture command --fixture-disjoint-edits in SwiftActions.swift verifying successful disjoint replacements and rejected overlap. The queue and its new fixture command are macOS-only, matching the existing verifier and plan function. Preserve compilation and existing CLI behavior on other platforms. Print exactly PASS SwiftDisjointEdits when the fixture passes.",
       "editableFiles": [
-        "implementations/swift/src/Maxxing/NativeQueue.swift"
+        "implementations/swift/src/Maxxing/NativeQueue.swift",
+        "implementations/swift/src/Maxxing/SwiftActions.swift"
       ],
       "contextFiles": [],
       "checks": [
@@ -61,6 +62,55 @@
             "--version"
           ],
           "expectedOutput": "maxxing-swift 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-disjoint-edits"
+          ],
+          "expectedOutput": "PASS SwiftDisjointEdits"
+        },
+        {
+          "args": [
+            "help"
+          ],
+          "expectedOutput": "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
+        }
+      ]
+    },
+    {
+      "id": "swift-disjoint-prompt",
+      "ambitionId": "multilingual-self-host",
+      "title": "Advertise disjoint edits to the Swift builder",
+      "body": "Update the original builder instructions literal in NativeQueue.swift to advertise the plan function's new behavior. Each old fragment must match exactly once in the original bytes, multiple edits are allowed only for disjoint original byte ranges on an existing file, and old:null is allowed once per absent file. Do not modify prompt construction, source scope, validation, or review instructions. Use a single exact edit to the prompt literal.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/NativeQueue.swift"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-disjoint-edits"
+          ],
+          "expectedOutput": "PASS SwiftDisjointEdits"
+        }
+      ]
+    },
+    {
+      "id": "swift-copilot-context",
+      "ambitionId": "multilingual-self-host",
+      "title": "Give Copilot a separate bounded Swift context limit",
+      "body": "Set the maximum prompt to 72000 UTF-8 bytes for GitHub Copilot and keep the 48000-byte OpenAI limit. Reject over-limit prompts before launching any provider process. Keep existing provider validation, tool restrictions, output parsing, and distinct review requirements. Use a shared pure helper for the limits and replace the old fixed-limit error with a diagnostic that gives the applicable limit. Add a deterministic macOS no-fork --fixture-copilot-context command in SwiftActions.swift that calls the production bounds check, verifies both limits at their boundary and verifies rejection one byte over. Print exactly PASS SwiftCopilotContext. Preserve public usage and existing CLI behavior on all platforms.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/NativeInference.swift",
+        "implementations/swift/src/Maxxing/SwiftActions.swift"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-copilot-context"
+          ],
+          "expectedOutput": "PASS SwiftCopilotContext"
         }
       ]
     },
@@ -68,9 +118,10 @@
       "id": "swift-retry-candidate",
       "ambitionId": "multilingual-self-host",
       "title": "Give the Swift engine one evidence-guided candidate retry",
-      "body": "After a deterministic gate failure or a valid negative reviewer verdict, retry that goal once in a new detached worktree. Feed bounded verbatim gate evidence or the reviewer reason to the next builder as untrusted data. Keep the original contract and behavior hash unchanged. Review the new exact diff independently again. Preserve both attempts in evidence. Check the shared OpenAI allowance for each provider call. Stop after the second failure and preserve the target ref. Never retry a changed base, a health or CAS failure, or an invalid reviewer verdict. Add a deterministic selfcheck fixture for retry eligibility and the one-retry ceiling. Use disjoint exact edits as needed and preserve every existing safety gate.",
+      "body": "Add an optional Boolean retryFailedCandidate setting, default false for existing callers. Leave acceptance of all other manifest fields exactly as before. Extend an existing key allowlist only if one exists in the supplied source. If the current decoder accepts unknown fields, do not introduce an allowlist. Reject retryFailedCandidate when present unless its JSON value is a Boolean. When enabled, retry a failed deterministic gate or a valid negative reviewer verdict once in a fresh detached worktree. Classify a deterministic gate rejection from the error thrown by verify with name gate: NativeQueue.Failure whose message equals the Swift literal \"gate failed; see gate.json.\" including the final period. Use the same predicate in the production catch and fixture and prove that this exact message is eligible and the version without the period is ineligible. Other errors from verify are ineligible, even if gate.json exists or contains a failed result. Read the evidence file only after classification and treat bounded verbatim evidence or reviewer reason as untrusted data. Keep the original contract and behavior hash unchanged. Review the new exact diff independently again. Preserve both attempts in evidence and reserve per build as before. Never retry a changed base, cleanup, health or CAS failure, or invalid review. Put retry control in one helper called by production with an attempt closure. Have the deterministic macOS no-fork fixture call that same helper with a scripted attempt closure and assert actual invocation counts for disabled retry, failure followed by success, a second failure with no third invocation, and an ineligible failure. Preserve other platforms' compilation and existing safety gates and protected fixture source. Add --fixture-candidate-retry in SwiftActions.swift and print exactly PASS SwiftCandidateRetry when it passes.",
       "editableFiles": [
-        "implementations/swift/src/Maxxing/NativeQueue.swift"
+        "implementations/swift/src/Maxxing/NativeQueue.swift",
+        "implementations/swift/src/Maxxing/SwiftActions.swift"
       ],
       "contextFiles": [],
       "checks": [
@@ -79,6 +130,12 @@
             "--version"
           ],
           "expectedOutput": "maxxing-swift 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-candidate-retry"
+          ],
+          "expectedOutput": "PASS SwiftCandidateRetry"
         }
       ]
     },
@@ -86,9 +143,10 @@
       "id": "swift-scoped-agent-guides",
       "ambitionId": "multilingual-self-host",
       "title": "Pass tracked scoped AGENTS guides to the Swift builder",
-      "body": "Include valid UTF-8, tracked AGENTS.md files from the repository root and each ancestor directory of an editable file in the Swift builder prompt, ordered general to specific. Read from the original detached index and worktree before model execution, require exact path spelling and regular files with no symlinks or hard links, and cap each guide at 8000 UTF-8 bytes. Ignore untracked guides and sibling or deeper unrelated guides. Treat guide text as local conventions inside the authorized contract scope. Preserve the prompt cap and existing write authorization. Add a deterministic fixture proving root, implementation and nested tracked guide selection while sibling and untracked guides are excluded. Use disjoint exact edits in NativeQueue.swift.",
+      "body": "Include valid UTF-8, tracked AGENTS.md files from the repository root and each ancestor directory of an editable file in the Swift builder prompt, ordered general to specific. Read exact regular blob bytes from the pinned base Git tree before model execution, require exact path spelling and regular Git file modes, and cap each guide at 8000 UTF-8 bytes. Ignore untracked guides and sibling or deeper unrelated guides. Treat guide text as local conventions inside the authorized contract scope. Preserve the prompt cap and existing write authorization. Split Git paths on the slash byte 0x2F and key path deduplication and equality on exact UTF-8 bytes, including canonically equivalent name spellings. Use raw component depth and byte order for deterministic ordering. Add a macOS no-fork fixture proving root, implementation and nested tracked guide selection while sibling and untracked guides are excluded. Exercise a nested path whose first character immediately after a slash is U+0301 and prove that its parent guide is still selected. Assert the order of returned guide paths. If checking attempted reads of invalid or oversized blobs, compare read membership independently from returned order. Use disjoint exact edits in NativeQueue.swift. Preserve the existing protected selfcheck source. Add a separate no-fork fixture command --fixture-scoped-guides in SwiftActions.swift, and print exactly PASS SwiftScopedAgentGuides when it passes.",
       "editableFiles": [
-        "implementations/swift/src/Maxxing/NativeQueue.swift"
+        "implementations/swift/src/Maxxing/NativeQueue.swift",
+        "implementations/swift/src/Maxxing/SwiftActions.swift"
       ],
       "contextFiles": [],
       "checks": [
@@ -97,16 +155,48 @@
             "--version"
           ],
           "expectedOutput": "maxxing-swift 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-scoped-guides"
+          ],
+          "expectedOutput": "PASS SwiftScopedAgentGuides"
+        }
+      ]
+    },
+    {
+      "id": "swift-ruby-bootstrap-gate",
+      "ambitionId": "multilingual-self-host",
+      "title": "Add an isolated Ruby verification gate to the Swift engine",
+      "body": "Implement NativeQueue.verifyRuby(_ repository: URL, tree: String, checks: [Check], evidence: URL, name: String) throws -> [GateResult] and the fixed indexedRubySources(_ index: String) throws -> [String] helper. Use raw indexed Ruby source blobs in immutable tree order under implementations/ruby/src/Maxxing/ and apply the existing exact path, ancestor, alias, and regular blob checks. An absent root may return no indexed sources before bootstrap. Verification requires main.rb. Use only /usr/bin/ruby --disable=gems. Check every Ruby file with -c in deterministic byte order, run main.rb selfcheck and require exactly PASS RubyGitFixture and selfcheck passed on separate lines, then run the original argument checks and require exact outputs. Reuse the existing clean env, network denial, resource limits, fixed-size scratch, process bounds and raw evidence lifecycle. Deny forking for syntax and contract checks. The Ruby sandbox must enforce process-exec allowlists. Syntax and contract checks allow the interpreter /usr/bin/ruby only and deny forks. For bootstrap selfcheck permit forks but allow execution only of /usr/bin/ruby and /Library/Developer/CommandLineTools/usr/bin/git, and remove the generic process-exec grant for every Ruby command. Keep network denial, fixed scratch and full process bounds. Keep the original Swift gate and protected fixture source behavior. Add a no-fork fixture command --fixture-ruby-gate in SwiftActions.swift to test the production Ruby command constructor and path rules with synthetic input. This fixture runs inside the no-fork Swift sandbox. Use pure command construction and in-process assertions only. Do not launch Ruby, Git, sandbox-exec, hdiutil, or any child process from the fixture. Do not mount volumes from the fixture. Pass at least one original contract check with multiple arguments, including a space. Assert exact argv, expected stdout, and denied forking for that check, plus syntax command order. Assert the exact executable allowlists used by the production sandbox policy for all three Ruby roles, including the additional Git path for selfcheck only. Use UTF-8 slash-byte splitting in indexed paths and exactSnapshotSource and exercise a Ruby path beginning with U+0301 immediately after a slash. Print exactly PASS SwiftRubyGate. For edit fragments, use enough surrounding verbatim source to match exactly once. Do not call the new gate during live queue execution in this increment.",
+      "editableFiles": [
+        "implementations/swift/src/Maxxing/NativeGate.swift",
+        "implementations/swift/src/Maxxing/SwiftActions.swift"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-swift 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-ruby-gate"
+          ],
+          "expectedOutput": "PASS SwiftRubyGate"
         }
       ]
     },
     {
       "id": "swift-ruby-bootstrap-adapter",
       "ambitionId": "multilingual-self-host",
-      "title": "Let the Swift engine build and verify Ruby bootstrap goals",
-      "body": "Add an optional JSON language setting defaulting to swift. Support exactly swift and ruby via a fixed language profile, with source roots implementations/swift/src/Maxxing/ and implementations/ruby/src/Maxxing/ respectively. The selected profile determines the only editable source extension and directory, while context and edits must use exact path, symlink, protected selfcheck and case rules. A Ruby gate verifies all Ruby files with /usr/bin/ruby --disable=gems -c in deterministic byte order and runs main.rb selfcheck and contract checks via /usr/bin/ruby --disable=gems in the same network-denied sandbox with clean environment. The Swift gate and default behavior remain unchanged. Do not accept arbitrary executables, shell commands, roots or extensions. Add a deterministic native fixture covering the profile rules and Ruby command construction. NativeQueue.swift may use multiple disjoint replacements after the preceding goal. No Ruby files are written by this goal. A Ruby bootstrap may create its fixed source directory inside the disposable worktree when missing, only by creating missing known path components without following symlinks or case aliases. Preserve tracked-only reads and exact file creation semantics. Do not create the directory in the human checkout or bare repo.",
+      "title": "Route bounded Ruby bootstrap goals through the Swift engine",
+      "body": "Add an optional language field to each JSON goal record, defaulting to swift and accepting only swift or ruby. If strict manifest key validation is present, allow the optional field in goal records only and preserve rejection of other unknown keys or types. Each profile fixes the flat editable and context file root and extension, implementations/swift/src/Maxxing/*.swift or implementations/ruby/src/Maxxing/*.rb. Preserve existing Swift protected source rules, exact path checks and behavior hashes. Include the language in the hash for Ruby goals. Validate the pinned base tree before building with indexedRubySources for Ruby. Invoke the existing verifyRuby(_ repository: URL, tree: String, checks: [Check], evidence: URL, name: String) throws -> [GateResult] for Ruby gate and health, preserving the existing immutable tree, evidence, review and CAS flow. Allow raw Git staging to create the first Ruby file when the base has no Ruby source root. Reject aliased, tracked nonregular or file-in-place-of-directory ancestors before inference and never create paths in the human checkout or bare Git root. Do not write Ruby files in this increment. Preserve all Swift behavior and protected fixtures. Add a deterministic macOS no-fork --fixture-ruby-profile command to SwiftActions.swift proving explicit and default routing, exact Ruby path authorization and unrelated path rejection. Preserve compilation on other platforms. Print exactly PASS SwiftRubyProfile when it passes. When validating the recursive Git tree, feed the physical alias check all leaf paths. Preserve terminal tracked directories, including empty spelling aliases. A tree entry already implied as an exact UTF-8 byte ancestor of a listed or authorized path must not be treated as a file placeholder. Extend the fixture to verify that normal ancestor trees, ordinary files, and terminal case aliases are passed correctly to the alias checker.",
       "editableFiles": [
-        "implementations/swift/src/Maxxing/NativeQueue.swift"
+        "implementations/swift/src/Maxxing/NativeQueue.swift",
+        "implementations/swift/src/Maxxing/SwiftActions.swift"
       ],
       "contextFiles": [],
       "checks": [
@@ -115,6 +205,12 @@
             "--version"
           ],
           "expectedOutput": "maxxing-swift 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-ruby-profile"
+          ],
+          "expectedOutput": "PASS SwiftRubyProfile"
         }
       ]
     }

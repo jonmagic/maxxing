@@ -1,5 +1,6 @@
 {
   "openAiCallsPerDay": 1,
+  "retryFailedCandidate": true,
   "openAiBuilder": {
     "provider": "openai",
     "model": "gpt-6.2-sol",
@@ -20,7 +21,7 @@
       "id": "ruby-native-entry",
       "ambitionId": "multilingual-self-host",
       "title": "Bootstrap the native Ruby Maxxing executable",
-      "body": "Create a dependency-free Ruby entry point at main.rb compatible with system Ruby 2.6. Support selfcheck, --help and --version. The selfcheck creates a unique temporary Git repository, initializes with no template, commits one fixture file with fixture-local identity and hooks disabled, verifies its exact committed stdout via git show, prints PASS RubyGitFixture and selfcheck passed on success, and fails nonzero on errors. Use standard libraries and argv-based subprocess calls without a shell, time-bounded execution, and cleanup. Clear GIT_* environment overrides, disable system/global Git config, and use no remotes or credentials. --version prints maxxing-ruby 0.1.0. Unexpected arguments fail with exit 2. Ruby itself executes the fixture. Return one JSON edit with old:null. The Swift gate runs Ruby syntax validation and Ruby selfcheck.",
+      "body": "Create a dependency-free Ruby entry point at main.rb compatible with system Ruby 2.6. Support selfcheck, --help and --version. The selfcheck creates a unique temporary Git repository, initializes with no template, commits one fixture file with fixture-local identity and hooks disabled, verifies its exact committed stdout via git show, prints PASS RubyGitFixture and selfcheck passed on success, and fails nonzero on errors. Use standard libraries and argv-based subprocess calls to /Library/Developer/CommandLineTools/usr/bin/git without a shell, time-bounded execution, and cleanup. Clear GIT_* environment overrides, disable system/global Git config, and use no remotes or credentials. --version prints maxxing-ruby 0.1.0. Unexpected arguments fail with exit 2. Ruby itself executes the fixture. macOS Ruby 2.6 tmpdir, tempfile, and fileutils load rbconfig, which executes uname that the gate forbids. Do not load those libraries or rbconfig. Use Random.urandom, Dir.mkdir with mode 0700 below the existing TMPDIR, exclusive File.open or unnamed pipes for Git capture, and built-in byte-safe recursive cleanup that unlinks symlinks instead of following them. Open3 and timeout do not load rbconfig. Do not add commands to the sandbox allowlist. Do not inherit ambient Git process variables. Include GIT_ATTR_NOSYSTEM=1 and use -c core.attributesFile=/dev/null so host attributes cannot transform the fixture. Give each Git invocation its own exclusive capture or unlink an exclusive capture immediately after opening it. Repeated Git commands in the same fixture must never share a leftover named capture. Capture Git stderr and use quiet initial-branch selection, pinned Git argv and disabled signing. Return one JSON edit with old:null. The Swift gate runs Ruby syntax validation and Ruby selfcheck.",
       "editableFiles": [
         "implementations/ruby/src/Maxxing/main.rb"
       ],
@@ -32,8 +33,8 @@
           ],
           "expectedOutput": "maxxing-ruby 0.1.0"
         }
-      ]
+      ],
+      "language": "ruby"
     }
-  ],
-  "language": "ruby"
+  ]
 }

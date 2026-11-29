@@ -1,0 +1,123 @@
+{
+  "openAiCallsPerDay": 1,
+  "retryFailedCandidate": true,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "ruby-native-command",
+      "ambitionId": "multilingual-self-host",
+      "title": "Give Ruby a bounded native subprocess adapter",
+      "body": "Add NativeCommand in native_command.rb, compatible with Ruby 2.6 and the standard library. It must return raw stdout, stderr, and exit status. Use argv, an explicit working directory and environment, no shell, captured stdin, no tempfile, tmpdir, fileutils or rbconfig, a finite monotonic deadline, and a separate process group. Bound captured output, terminate the process group on timeout, and clean up all captures. Route the existing Git fixture through this adapter and use the pinned /Library/Developer/CommandLineTools/usr/bin/git. Disable system and global Git configuration and attributes, hooks and signing. Use an explicit environment with GIT_ATTR_NOSYSTEM=1 and -c core.attributesFile=/dev/null. Preserve the existing selfcheck stdout and exit behavior. The gate runs the real Git fixture through the adapter and checks the version command.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_command.rb",
+        "implementations/ruby/src/Maxxing/main.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-native-inference",
+      "ambitionId": "multilingual-self-host",
+      "title": "Route Ruby inference through isolated provider sessions",
+      "body": "Add NativeInference in native_inference.rb through NativeCommand, with explicit openai and copilot routes, model and effort. Use 48000-byte UTF-8 OpenAI and 72000-byte Copilot prompt caps. Feed stdin and use an exclusive neutral working directory under the physical TMPDIR, with built-in cleanup and no tmpdir, tempfile, fileutils or rbconfig. Preserve the configured CLI search path and neutral HOME, USER, LOGNAME, LANG, LC_ALL and TMPDIR where available so existing CLI sign-in works. Add only CODEX_HOME and OPENAI_API_KEY for Codex or COPILOT_GITHUB_TOKEN for Copilot. For Codex use ephemeral exec, --json, --model, no user settings, hooks, plugins, shell or web, read-only sandbox and a bounded last-message file. Require thread.started, one started and completed turn, one nonblank agent_message completed item matching the exact output file bytes, and reject empty answers, any conflicting items, item.started, item.updated, errors, reroutes, tools and unexpected explicit model fields. Real Codex JSONL does not include a model ID in normal thread or turn events, so the requested --model is the route identity. For Copilot use --silent --output-format json --stream off --no-color --no-auto-update --no-custom-instructions --no-bash-env --no-ask-user --disable-builtin-mcps --sync-session=off --available-tools=maxxing_no_tools --deny-tool=shell --deny-tool=read --deny-tool=write --deny-tool=url --deny-tool=memory --disallow-temp-dir and --max-ai-credits 30. Use a private COPILOT_HOME and COPILOT_CACHE_HOME, COPILOT_PLUGIN_DIR_ONLY=true and COPILOT_DISABLE_LOGIN_SHELL_ENV=true. Observed live Copilot JSONL lifecycle includes session.start, session.info, session.mcp_servers_loaded, session.tools_updated, instruction.update, user.message, assistant.turn_start, model.call_start, model.call_finished, assistant.message, model.call_final_result, assistant.turn_end, session.usage_checkpoint, assistant.idle and terminal result. The assistant.turn_start and turn_end records contain no model. Treat lifecycle records as metadata, never final content, and accept a terminal result after the answer. On assistant.message require data.model matching the route, data.toolRequests as an empty array, and data.serverTools empty if present. Reject all tool events and additional final answers. Ignore commentary and empty unphased assistant messages only after model and tool validation. Final phase is final_answer, with nonblank unphased final also supported. Preserve exact final bytes. Add --fixture-native-inference to main.rb, preserving existing help and selfcheck output. Exercise the exact Copilot argv, full lifecycle with terminal result, an empty unphased message, wrong model, tool event and duplicate final, plus a successful Codex turn and rejection of missing, empty or conflicting Codex events and answer files. Fixtures run no subprocesses and use TMPDIR for the private answer fixture. Print exactly PASS RubyNativeInference. Use literal observed Copilot lifecycle records in the fixture independently of the parser allowlist. For the Codex blank-answer fixture write the same whitespace bytes to both the completed agent_message and the answer file, so only the blank-content check rejects it. Restore the valid answer bytes before testing other failures.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_inference.rb",
+        "implementations/ruby/src/Maxxing/main.rb"
+      ],
+      "contextFiles": [
+        "implementations/ruby/src/Maxxing/native_command.rb"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-inference"
+          ],
+          "expectedOutput": "PASS RubyNativeInference"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-native-inference-live-transport",
+      "ambitionId": "multilingual-self-host",
+      "title": "Accept the observed provider transport without allowing tool execution",
+      "body": "Fix the already-landed Ruby NativeInference. A directly observed valid Copilot final_answer has exact data.model, empty toolRequests and serverTools equal to an object with exactly one key provider and a nonblank string value. Treat that object as provider metadata. Keep acceptance of absent serverTools and empty arrays, and reject any other nonempty tool data, additional keys, tool events, wrong model or duplicate final. Add a literal positive fixture for the observed provider-only object and an independent negative fixture with a tool-shaped extra key. The Codex event protocol also emits item.completed of type reasoning before agent_message. Accept bounded reasoning text only inside the started turn. Require exactly one nonblank completed agent_message and matching answer file. Keep rejecting raw tool items, incompatible partial events, reroutes and unexpected models. Add literal reasoning to a positive Codex fixture and independently test that replacing reasoning with a tool event fails. Use the existing adapters and preserve the public CLI and fixture exact stdout. Test the actual production parser and do not launch any process from the fixture.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_inference.rb"
+      ],
+      "contextFiles": [
+        "implementations/ruby/src/Maxxing/main.rb"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-inference"
+          ],
+          "expectedOutput": "PASS RubyNativeInference"
+        }
+      ],
+      "language": "ruby"
+    },
+    {
+      "id": "ruby-codex-exec-arguments",
+      "ambitionId": "multilingual-self-host",
+      "title": "Use supported tool-free Codex exec arguments from Ruby",
+      "body": "The installed Codex rejects --ignore-user-config before the exec subcommand. Change only native_inference.rb. Extract the production Codex argv to a pure codex_argv method. Use this exact supported argv order: codex exec --ignore-user-config --ignore-rules --ephemeral --skip-git-repo-check --sandbox read-only --disable shell_tool --disable hooks --disable plugins --disable multi_agent_v2 --enable skip_host_skill_discovery -c approval_policy=never -c web_search=disabled -c model_reasoning_effort=EFFECT --model MODEL --color never --json --output-last-message PATH -. Keep the passed model, reasoning effort and answer path as distinct argv values, and keep prompt stdin. Exercise the exact produced array using a literal expectation in the existing no-fork inference fixture. Preserve Copilot, both parsers and exact fixture output.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_inference.rb"
+      ],
+      "contextFiles": [
+        "implementations/ruby/src/Maxxing/main.rb"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-ruby 0.1.0"
+        },
+        {
+          "args": [
+            "--fixture-native-inference"
+          ],
+          "expectedOutput": "PASS RubyNativeInference"
+        }
+      ],
+      "language": "ruby"
+    }
+  ]
+}

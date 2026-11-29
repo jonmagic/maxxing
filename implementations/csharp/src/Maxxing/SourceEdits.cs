@@ -58,7 +58,7 @@ internal static partial class SourceEdits
             whitespace in old, and make each edit as small as practical. The engine applies
             your edits and independently runs the .NET build, selfcheck, and contract checks.
             Follow the tracked repository guides for local conventions within the goal's scope.
-            """ + "\n" + JsonSerializer.Serialize(new { Contract = contract, Guides = guides, Files = files }, GoalQueue.Json);
+            """ + "\n" + JsonSerializer.Serialize(new { Contract = contract, Guides = guides, Files = files }, GoalQueue.PromptJson);
     }
 
     private static async Task<Dictionary<string, string>> ReadGuidesAsync(string workspace, string[] editableFiles)

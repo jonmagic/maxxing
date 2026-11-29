@@ -1,0 +1,52 @@
+{
+  "openAiCallsPerDay": 1,
+  "retryFailedCandidate": true,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "typescript-cli-help-alias",
+      "ambitionId": "multilingual-self-host",
+      "title": "Add the help alias through the native TypeScript engine",
+      "body": "Accept the single argument help as an alias for --help. Include only the exact matching edit in cli.ts, with identical stdout bytes and status zero for both forms. Preserve the version, selfcheck, queue dispatch, and rejection of malformed arguments.",
+      "editableFiles": [
+        "implementations/typescript/src/Maxxing/cli.ts"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-typescript 0.1.0"
+        },
+        {
+          "args": [
+            "--help"
+          ],
+          "expectedOutput": "Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST"
+        },
+        {
+          "args": [
+            "help"
+          ],
+          "expectedOutput": "Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST"
+        }
+      ],
+      "language": "typescript"
+    }
+  ]
+}
