@@ -7,14 +7,15 @@ import { fileURLToPath } from 'node:url';
 import { claimQueueLaunch } from './main.ts';
 import { goalHash, parseQueue, planEdits } from './native_contracts.ts';
 import type { Goal, Queue } from './native_contracts.ts';
-import { runGate } from './native_gate.ts';
+import { runGate, runGoGate } from './native_gate.ts';
+import { isSourceGuidePath, isSourcePath, sourceProfiles } from './native_profile.ts';
+import type { SourceLanguage } from './native_profile.ts';
 import { pinGit } from './native_git.ts';
 import { runInference } from './native_inference.ts';
 import { reviewPrompt, reviewVerdict } from './native_review.ts';
 import { withQueueState } from './native_state.ts';
 
-const scope = 'implementations/typescript/src/Maxxing/';
-const entry = `${scope}main.ts`;
+const entry = `${sourceProfiles.typescript.root}${sourceProfiles.typescript.entry}`;
 const executingEntry = fileURLToPath(new URL('./main.ts', import.meta.url));
 const cap = 128 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -72,24 +73,51 @@ async function scratch<T>(store: string, state: string, use: (directory: string)
   }
 }
 
-async function snapshotGate(store: string, state: string, sources: ReadonlyMap<string, Buffer>, goal: Goal, trustedEntry: Buffer): Promise<Gate> {
-  requireThat(sources.get(entry)?.equals(trustedEntry), 'Snapshot entry differs from pinned entry');
+function belongsToSnapshot(language: SourceLanguage, path: string): boolean {
+  if (!path.startsWith(sourceProfiles[language].root) || isSourceGuidePath(language, path)) return false;
+  requireThat(isSourcePath(language, path), `Invalid tracked source path: ${JSON.stringify(path)}`);
+  return true;
+}
+
+async function withSnapshot<T>(store: string, state: string, language: SourceLanguage, files: ReadonlyMap<string, Buffer>,
+  use: (snapshot: string) => Promise<T>): Promise<T> {
   return scratch(store, state, async snapshot => {
     const directories = new Set([snapshot]);
     try {
-      for (const [path, bytes] of sources) {
-        requireThat(path.startsWith(scope) && /^[A-Za-z0-9_][A-Za-z0-9_.-]*\.ts$/.test(path.slice(scope.length)), 'Invalid snapshot source path');
+      for (const [path, bytes] of files) {
+        requireThat(isSourcePath(language, path), 'Invalid snapshot source path');
         const target = join(snapshot, path);
         mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
         for (let dir = dirname(target); dir !== snapshot; dir = dirname(dir)) directories.add(dir);
         writeFileSync(target, bytes, { flag: 'wx', mode: 0o400 });
       }
       for (const dir of directories) chmodSync(dir, 0o500);
-      return await runGate({ snapshot, sources, checks: goal.checks, trustedEntry, trustedDigest: createHash('sha256').update(trustedEntry).digest('hex'), store, state });
+      return await use(snapshot);
     } finally {
       for (const dir of directories) chmodSync(dir, 0o700);
     }
   });
+}
+
+async function verifySources(language: SourceLanguage, verifyTypeScript: (selfcheckOnly: boolean) => Promise<Gate>,
+  verifyGo: () => Promise<Gate>): Promise<Gate> {
+  const trusted = await verifyTypeScript(language === 'go');
+  if (language === 'typescript' || !passed(trusted)) return trusted;
+  return [...trusted, ...await verifyGo()];
+}
+
+async function snapshotGate(store: string, state: string, sources: ReadonlyMap<string, Buffer>, goal: Goal, trustedEntry: Buffer): Promise<Gate> {
+  const trustedDigest = createHash('sha256').update(trustedEntry).digest('hex');
+  return verifySources(goal.language, async selfcheckOnly => {
+    const files = selfcheckOnly ? new Map([[entry, trustedEntry]]) : sources;
+    requireThat(files.get(entry)?.equals(trustedEntry), 'Snapshot entry differs from pinned entry');
+    return withSnapshot(store, state, 'typescript', files, snapshot => runGate({
+      snapshot, sources: selfcheckOnly ? new Map() : sources, checks: selfcheckOnly ? [] : goal.checks,
+      trustedEntry, trustedDigest, store, state,
+    }));
+  }, () => withSnapshot(store, state, 'go', sources, snapshot => runGoGate({
+    snapshot, sources, checks: goal.checks, store, state,
+  })));
 }
 
 function evidence(results: Gate): string {
@@ -123,7 +151,7 @@ async function executeGoal<Context, Candidate>(retry: boolean, steps: {
   review(candidate: Candidate): Promise<{ approved: boolean; reason?: string }>;
   health(candidate: Candidate): Promise<void>;
   promote(candidate: Candidate): Promise<void>;
-}): Promise<void> {
+}, report = (message: string) => console.error(message)): Promise<void> {
   if (await steps.pinAndCheckReplay()) {
     requireThat(await steps.replayGate(), 'Replay gate rejected the pinned revision');
     return;
@@ -139,7 +167,7 @@ async function executeGoal<Context, Candidate>(retry: boolean, steps: {
     const verdict = await steps.review(candidate);
     if (verdict.approved !== true) {
       diagnostic = verdict.reason ?? 'Independent reviewer rejected the candidate.';
-      console.error(`Review rejected: ${display(diagnostic)}`);
+      report(`Review rejected: ${display(diagnostic)}`);
       continue;
     }
     await steps.health(candidate);
@@ -179,19 +207,21 @@ async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'openAiCal
 }
 
 async function runGoal(store: string, stateDirectory: string, state: State, queue: Queue, goal: Goal, launchedEntry: Buffer): Promise<void> {
-  const git = await pinGit(store);
+  const { language } = goal;
+  const { root: scope } = sourceProfiles[language];
+  const git = await pinGit(store, language);
   const trustedEntry = await git.readBlob(entry);
   const verifyEntry = () => requireThat(trustedEntry.equals(launchedEntry) && trustedEntry.equals(readFileSync(executingEntry)), 'Executing entry does not match pinned main.ts');
   const trailers = { 'Goal-Id': identifier(goal.id), 'Contract-Hash': goalHash(goal), 'Ambition-Id': identifier(goal.ambitionId) };
   const revalidateReplay = async () => {
-    const current = await pinGit(store);
+    const current = await pinGit(store, language);
     requireThat(current.commit === git.commit && (await current.readBlob(entry)).equals(trustedEntry) && await current.completed(trailers), 'Replay pin changed');
     verifyEntry();
   };
   const loadSources = async (paths: Iterable<string>, edits: ReadonlyMap<string, Buffer> = new Map()): Promise<ReadonlyMap<string, Buffer>> => {
     const sources = new Map(edits);
     for (const path of paths) {
-      if (path.startsWith(scope) && path.endsWith('.ts') && !sources.has(path)) sources.set(path, await git.readBlob(path));
+      if (belongsToSnapshot(language, path) && !sources.has(path)) sources.set(path, await git.readBlob(path));
     }
     return sources;
   };
@@ -236,7 +266,7 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
         raw => planEdits(goal, raw, context.originals));
       const tree = await scratch(store, stateDirectory, directory => git.stage([...edits].map(([path, content]) => ({ path, content })), join(directory, 'index')));
       const sources = await loadSources(context.paths, edits);
-      requireThat(sources.get(entry)?.equals(trustedEntry), 'Candidate entry differs from pinned entry');
+      if (language === 'typescript') requireThat(sources.get(entry)?.equals(trustedEntry), 'Candidate entry differs from pinned entry');
       return { attempt, tree, sources, goalJson: context.goalJson };
     },
     async gate(candidate) {
@@ -271,7 +301,7 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
     },
     async promote(candidate) {
       verifyEntry();
-      const message = `Apply TypeScript goal ${trailers['Goal-Id']}\n\nGoal-Id: ${trailers['Goal-Id']}\nContract-Hash: ${trailers['Contract-Hash']}\nAttempt-Id: ${identifier(candidate.attempt.id)}\nAmbition-Id: ${trailers['Ambition-Id']}\n`;
+      const message = `Apply ${language === 'go' ? 'Go' : 'TypeScript'} goal ${trailers['Goal-Id']}\n\nGoal-Id: ${trailers['Goal-Id']}\nContract-Hash: ${trailers['Contract-Hash']}\nAttempt-Id: ${identifier(candidate.attempt.id)}\nAmbition-Id: ${trailers['Ambition-Id']}\n`;
       const commit = await git.candidateCommit(candidate.tree, message);
       verifyEntry();
       await git.compareAndSwap(git.commit, commit);
@@ -304,6 +334,13 @@ export async function runQueue(bareRepo: string, statePath: string, manifest: st
 }
 
 export async function validateQueueFixture(): Promise<void> {
+  assert.equal(belongsToSnapshot('go', `${sourceProfiles.go.root}main.go`), true);
+  assert.equal(belongsToSnapshot('go', entry), false);
+  assert.equal(belongsToSnapshot('go', `${sourceProfiles.go.root}AGENTS.md`), false);
+  assert.equal(belongsToSnapshot('typescript', `${sourceProfiles.typescript.root}AGENTS.md`), false);
+  assert.throws(() => belongsToSnapshot('go', `${sourceProfiles.go.root}agents.md`), /Invalid tracked source path/);
+  assert.throws(() => belongsToSnapshot('typescript', `${sourceProfiles.typescript.root}bad name.ts`), /Invalid tracked source path/);
+  assert.throws(() => belongsToSnapshot('go', `${sourceProfiles.go.root}bad name.go`), /Invalid tracked source path/);
   const identity = (path: string) => path;
   checkStoragePaths('/store', '/state/queue', identity, () => false);
   assert.throws(() => checkStoragePaths('/store', '/state/queue', () => '/store', () => false), /not canonical/);
@@ -370,6 +407,21 @@ export async function validateQueueFixture(): Promise<void> {
     { ...sample, termination: 'exit', code: 9, signal: null },
     { ...sample, termination: 'signal', code: null, signal: 'SIGKILL' },
   ];
+  const trustedReceipt = { ...testResults[0], passed: true, code: 0 };
+  for (const [language, trustedPassed] of [['typescript', true], ['go', true], ['go', false]] as const) {
+    const calls: string[] = [];
+    const trusted = trustedPassed ? trustedReceipt : testResults[0];
+    const results = await verifySources(language, async selfcheckOnly => {
+      calls.push(selfcheckOnly ? 'selfcheck-only' : 'typescript');
+      return [trusted];
+    }, async () => {
+      calls.push('go');
+      return [testResults[1]];
+    });
+    const runsGo = language === 'go' && trustedPassed;
+    assert.deepEqual(calls, [language === 'go' ? 'selfcheck-only' : 'typescript', ...(runsGo ? ['go'] : [])]);
+    assert.deepEqual(results, runsGo ? [trusted, testResults[1]] : [trusted]);
+  }
   const { results: receipts } = JSON.parse(evidence(testResults));
   assert.deepEqual(receipts.map((r: { exitCode: number | null; signal: string | null; stdout: string; stderr: string }) => [r.exitCode, r.signal, r.stdout, r.stderr]), [
     [7, null, 'AP8=', 'AP8='], [9, null, 'AP8=', 'AP8='], [null, 'SIGKILL', 'AP8=', 'AP8='],
@@ -394,7 +446,7 @@ export async function validateQueueFixture(): Promise<void> {
       },
       async health() { calls.push('health'); if (outcome === 'health') throw new Error('health failed'); },
       async promote() { calls.push('cas'); if (outcome === 'cas') throw new Error('stale CAS'); calls.push('promoted'); },
-    });
+    }, () => {});
     if (outcome === 'replay' || outcome === 'accept' || outcome === 'retry') await go();
     else if (outcome === 'replay-gate') await assert.rejects(go, /Replay gate rejected/);
     else await assert.rejects(go);

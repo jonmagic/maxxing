@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { createHash } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { isEditableSourcePath, isSourcePath, sourceProfiles } from './native_profile.ts';
+import type { SourceLanguage } from './native_profile.ts';
 
 export type Route<P extends 'openai' | 'copilot' = 'openai' | 'copilot'> = Readonly<{
   provider: P;
@@ -16,7 +17,7 @@ export type Goal = Readonly<{
   ambitionId: string;
   title: string;
   body: string;
-  language: 'typescript';
+  language: SourceLanguage;
   editableFiles: readonly string[];
   contextFiles: readonly string[];
   checks: readonly Check[];
@@ -145,20 +146,25 @@ function text(input: unknown, limit: number, label: string, allowEmpty = false):
   return clean(input, limit, label);
 }
 
-function path(input: unknown): string {
+function sourceLanguage(input: unknown): SourceLanguage {
+  if (input !== 'typescript' && input !== 'go') invalid('expected typescript or go language');
+  return input;
+}
+
+function path(language: SourceLanguage, input: unknown): string {
   const value = text(input, 256, 'path');
-  if (!isSourcePath('typescript', value)) {
+  if (!isSourcePath(language, value)) {
     invalid(`out-of-scope path ${JSON.stringify(value)}`);
   }
   return value;
 }
 
-function paths(input: unknown, min: number, seen: Set<string>, editable: boolean): readonly string[] {
+function paths(language: SourceLanguage, input: unknown, min: number, seen: Set<string>, editable: boolean): readonly string[] {
   return Object.freeze(array(input, min, maxPaths, 'path').map(item => {
-    const value = path(item);
+    const value = path(language, item);
     const folded = value.toLowerCase();
     if (seen.has(folded)) invalid(`overlapping or case-aliased path ${value}`);
-    if (editable && !isEditableSourcePath('typescript', value)) invalid(`protected path ${value}`);
+    if (editable && !isEditableSourcePath(language, value)) invalid(`protected path ${value}`);
     seen.add(folded);
     return value;
   }));
@@ -172,8 +178,7 @@ function route<P extends 'openai' | 'copilot'>(input: unknown, provider: P): Rou
 
 function readGoal(input: unknown): Goal {
   const fields = object(input, ['id', 'ambitionId', 'title', 'body', 'editableFiles', 'contextFiles', 'checks'], ['language']);
-  const language = fields.language === undefined ? 'typescript' : fields.language;
-  if (language !== 'typescript') invalid('expected typescript language');
+  const language = sourceLanguage(fields.language === undefined ? 'typescript' : fields.language);
   const seen = new Set<string>();
   return Object.freeze({
     id: text(fields.id, 128, 'id'),
@@ -181,8 +186,8 @@ function readGoal(input: unknown): Goal {
     title: text(fields.title, 512, 'title'),
     body: text(fields.body, 64 * 1024, 'body'),
     language,
-    editableFiles: paths(fields.editableFiles, 1, seen, true),
-    contextFiles: paths(fields.contextFiles, 0, seen, false),
+    editableFiles: paths(language, fields.editableFiles, 1, seen, true),
+    contextFiles: paths(language, fields.contextFiles, 0, seen, false),
     checks: Object.freeze(array(fields.checks, 1, 32, 'check').map(input => {
       const check = object(input, ['args', 'expectedOutput']);
       const args = Object.freeze(array(check.args, 0, 32, 'argument').map(arg => text(arg, 1024, 'argument', true)));
@@ -225,10 +230,11 @@ export function parseQueue(raw: Buffer): Queue {
 
 export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<string, Buffer>): ReadonlyMap<string, Buffer> {
   const proposal = object(parseJson(reply), ['edits']);
-  const authorized = new Set(paths(goal.editableFiles, 1, new Set(), true));
+  const language = sourceLanguage(goal.language);
+  const authorized = new Set(paths(language, goal.editableFiles, 1, new Set(), true));
   const edits = array(proposal.edits, 1, maxPaths, 'edit').map(input => {
     const fields = object(input, ['path', 'old', 'new']);
-    const target = path(fields.path);
+    const target = path(language, fields.path);
     if (!authorized.has(target)) invalid(`unauthorized edit path ${target}`);
     const old = fields.old === null ? null : text(fields.old, maxSourceBytes, 'old', true);
     if (old === '') invalid(`empty old text for ${target}`);
@@ -303,7 +309,7 @@ export function goalHash(goal: Goal): string {
 export function validateContractsFixture(): void {
   const target = `${root}example.ts`;
   const alias = `${root}Example.ts`;
-  const goRoot = 'implementations/go/src/Maxxing/';
+  const goRoot = sourceProfiles.go.root;
   assert.equal(sourceProfiles.go.entry, 'main.go');
   for (const [language, prefix, extension, otherPath] of [
     ['typescript', root, '.ts', `${goRoot}example.go`],
@@ -350,6 +356,30 @@ export function validateContractsFixture(): void {
   assert.ok(Object.isFrozen(goal.checks[0].args));
   const expectedHash = createHash('sha256').update('{"id":"example","ambitionId":"native","body":"Replace café","language":"typescript","editableFiles":["implementations/typescript/src/Maxxing/example.ts"],"contextFiles":[],"checks":[{"args":["--version"],"expectedOutput":"ok"}]}', 'utf8').digest('hex');
   assert.equal(goalHash(goal), expectedHash);
+  const withGoal = (overrides: Record<string, unknown>) => parseQueue(Buffer.from(JSON.stringify({
+    ...manifest,
+    goals: [{ ...manifest.goals[0], ...overrides }],
+  }))).goals[0];
+  const explicitTypeScript = withGoal({ language: 'typescript' });
+  assert.deepEqual(explicitTypeScript, goal);
+  assert.equal(goalHash(explicitTypeScript), expectedHash);
+  const goEntry = `${goRoot}${sourceProfiles.go.entry}`;
+  const goGoal = withGoal({ language: 'go', editableFiles: [goEntry] });
+  assert.equal(goGoal.language, 'go');
+  assert.notEqual(goalHash(goGoal), expectedHash);
+  assert.notEqual(goalHash(goGoal), goalHash({ ...goGoal, language: 'typescript' }));
+  const goSource = 'package main\n';
+  assert.deepEqual(planEdits(goGoal, JSON.stringify({ edits: [{ path: goEntry, old: null, new: goSource }] }), new Map()),
+    new Map([[goEntry, Buffer.from(goSource)]]));
+  assert.throws(() => planEdits(goGoal, JSON.stringify({ edits: [{ path: target, old: null, new: goSource }] }), new Map()), /out-of-scope/);
+  assert.throws(() => withGoal({ language: 'rust' }), /language/);
+  assert.throws(() => withGoal({ language: 'go' }), /out-of-scope/);
+  assert.throws(() => withGoal({ editableFiles: [goEntry] }), /out-of-scope/);
+  assert.throws(() => withGoal({ language: 'go', editableFiles: [goEntry], contextFiles: [target] }), /out-of-scope/);
+  assert.throws(() => withGoal({ language: 'go', editableFiles: [`${goRoot}example.ts`] }), /out-of-scope/);
+  assert.throws(() => withGoal({ language: 'go', editableFiles: [goEntry], contextFiles: [`${goRoot}Main.go`] }), /case-aliased/);
+  assert.throws(() => withGoal({ language: 'go', editableFiles: [`${goRoot}sampleFixture.go`] }), /protected/);
+  assert.throws(() => withGoal({ editableFiles: [`${root}MAIN.ts`] }), /protected/);
   assert.equal(goalHash(parseQueue(Buffer.from(raw.replace('Display title', 'Renamed').replace('openai-fixture', 'another-model'))).goals[0]), expectedHash);
   assert.throws(() => parseQueue(Buffer.from(raw.replace('"contextFiles":[]', `"contextFiles":[${JSON.stringify(alias)}]`))), /case-aliased/);
   const nextGoal = (editableFiles: string[], contextFiles: string[] = []) => parseQueue(Buffer.from(JSON.stringify({
