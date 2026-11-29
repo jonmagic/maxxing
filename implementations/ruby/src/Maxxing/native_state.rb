@@ -59,6 +59,38 @@ class NativeState
     end
   end
 
+  def with_attempt(evidence, id)
+    attempt = nil
+    raise Error, 'invalid attempt ID' unless /\A[0-9a-f]{32}\z/.match?(id)
+    raise Error, 'queue.lock is required' unless @locked_directories.key?(Thread.current)
+
+    in_directory(evidence) do
+      Dir.mkdir(id, 0700)
+      attempt = open_directory(id)
+      evidence.fsync
+    end
+    yield attempt
+  ensure
+    attempt.close if attempt && !attempt.closed?
+  end
+
+  def write_receipt(attempt, name, bytes)
+    raise Error, 'invalid receipt name' unless /\A[a-z][a-z0-9-]{0,47}\.[a-z]{1,8}\z/.match?(name)
+    raise Error, 'queue.lock is required' unless @locked_directories.key?(Thread.current)
+
+    in_directory(attempt) do
+      File.open(name, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0600) do |file|
+        verify_open(name, file, false)
+        file.binmode
+        file.write(bytes)
+        file.flush
+        file.fsync
+        verify_open(name, file, false)
+      end
+      attempt.fsync
+    end
+  end
+
   def reserve(limit)
     raise Error, 'invalid OpenAI reservation limit' unless limit.is_a?(Integer) && limit >= 0
     return false if limit.zero?

@@ -115,14 +115,58 @@ def selfcheck
       competing_snapshot.compare_and_swap(base, stale_commit)
     end
     raise 'Fixture main did not advance as expected' unless NativeGit.new(directory).commit == next_commit
+
+    trailers = { 'Goal-Id' => 'fixture', 'Contract-Hash' => 'a' * 64, 'Ambition-Id' => 'fixture-ambition' }
+    tail = "Contract-Hash: #{trailers.fetch('Contract-Hash')}\nAmbition-Id: #{trailers.fetch('Ambition-Id')}"
+    tip = next_commit
+    exact = nil
+    { exact: 'Goal-Id: fixture', folded: "Goal-Id: fixture\n continuation",
+      duplicate: "Goal-Id: fixture\nGoal-Id: fixture",
+      empty_first_duplicate: "Goal-Id:\nGoal-Id: fixture" }.each do |kind, goal_lines|
+      sibling = commit.call(tree, '-p', base, message: "Provenance fixture\n\n#{goal_lines}\n#{tail}")
+      NativeGit.new(directory).compare_and_swap(tip, sibling)
+      pinned = NativeGit.new(directory)
+      unless pinned.commit == sibling && pinned.completed?(trailers) == (kind == :exact)
+        raise "Incorrect Git provenance match: #{kind}"
+      end
+      exact = sibling if kind == :exact
+      tip = sibling
+    end
+
+    replay_calls = []
+    recorder = Module.new do
+      define_method(:git) do |*args, **options|
+        replay_calls << args if %w[show log].include?(args.first)
+        super(*args, **options)
+      end
+      private :git
+    end
+    NativeGit.new(directory).compare_and_swap(tip, exact)
+    pinned = NativeGit.new(directory)
+    pinned.singleton_class.prepend(recorder)
+    unless pinned.completed?(trailers) && replay_calls.map(&:first) == ['show']
+      raise 'Exact tip replay did not stop before history scan'
+    end
+    deep = exact
+    33.times { |i| deep = commit.call(tree, '-p', deep, message: "Paging fixture #{i}") }
+    NativeGit.new(directory).compare_and_swap(exact, deep)
+    pinned = NativeGit.new(directory)
+    pinned.singleton_class.prepend(recorder)
+    replay_calls.clear
+    unless pinned.completed?(trailers) && replay_calls.map(&:first) == %w[show log log] &&
+           replay_calls.drop(1).zip([1, 33]).all? { |args, skip| args.include?('--max-count=32') && args.include?("--skip=#{skip}") && args.include?(deep) }
+      raise 'Older replay did not stop on the matching history page'
+    end
   ensure
     remove_tree(directory)
   end
   puts 'PASS RubyGitFixture', 'selfcheck passed'
 end
 
-usage = 'Usage: ruby main.rb {selfcheck|--fixture-native-contracts|--help|--version}'
 case ARGV
+when ['--fixture-native-queue']
+  require_relative 'native_queue'
+  NativeQueue.fixture
 when ['--fixture-native-gate']
   require_relative 'native_gate'
   NativeGate.fixture
@@ -143,10 +187,28 @@ when ['--fixture-native-inference']
   require_relative 'native_inference'
   NativeInference.fixture
 when ['--help']
-  puts usage
+  require_relative 'cli_actions'
+  puts CliActions::USAGE
 when ['--version']
-  puts 'maxxing-ruby 0.1.0'
+  require_relative 'cli_actions'
+  puts CliActions::VERSION
 else
-  warn usage
-  exit 2
+  if ARGV.first == 'run-queue' && ARGV.length == 4
+    begin
+      require_relative 'native_queue'
+      NativeQueue.run(*ARGV.drop(1))
+    rescue StandardError => error
+      warn "run-queue failed: #{error.message}"
+      exit 1
+    end
+  else
+    require_relative 'cli_actions'
+    reserved = %w[selfcheck --help --version run-queue --fixture-native-queue --fixture-native-gate --fixture-native-contracts --fixture-native-state --fixture-native-inference]
+    if ARGV.length == 1 && !reserved.include?(ARGV.first) && CliActions::HELP_ALIASES.include?(ARGV.first)
+      puts CliActions::USAGE
+    else
+      warn CliActions::USAGE
+      exit 2
+    end
+  end
 end

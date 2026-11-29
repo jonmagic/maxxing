@@ -18,6 +18,8 @@ class NativeGit
     'GIT_NO_REPLACE_OBJECTS' => '1',
     'GIT_NO_LAZY_FETCH' => '1',
     'GIT_TERMINAL_PROMPT' => '0',
+    'GIT_AUTHOR_NAME' => 'Maxxing',
+    'GIT_AUTHOR_EMAIL' => 'maxxing@example.invalid',
     'GIT_COMMITTER_NAME' => 'Maxxing',
     'GIT_COMMITTER_EMAIL' => 'maxxing@example.invalid',
     'LC_ALL' => 'C'
@@ -48,8 +50,12 @@ class NativeGit
   attr_reader :commit
 
   def self.run(directory, *args, stdin: ''.b, accepted: [0])
+    execute(directory, args, stdin, accepted, ENVIRONMENT)
+  end
+
+  def self.execute(directory, args, stdin, accepted, environment)
     result = NativeCommand.run([GIT, *OPTIONS, *args], chdir: directory,
-                               env: ENVIRONMENT, stdin: stdin, output_limit: OUTPUT_LIMIT)
+                               env: environment, stdin: stdin, output_limit: OUTPUT_LIMIT)
     unless accepted.include?(result.status.exitstatus)
       raise Error, "git #{args.first} failed (#{result.status}): #{result.stderr.inspect}"
     end
@@ -57,6 +63,8 @@ class NativeGit
   rescue NativeCommand::TimeoutError, NativeCommand::OutputLimitError => error
     raise Error, "git #{args.first}: #{error.message}"
   end
+
+  private_class_method :execute
 
   def initialize(directory)
     @directory = File.expand_path(directory).freeze
@@ -68,6 +76,99 @@ class NativeGit
     oid, mode = @entries.fetch(path.b) { raise Error, "not a regular snapshot path: #{path.inspect}" }
     validate_store_configuration
     Blob.new(oid, mode, git('cat-file', 'blob', oid).freeze).freeze
+  end
+
+  def regular_paths
+    @entries.keys.sort
+  end
+
+  def completed?(trailers)
+    validate_store_configuration
+    keys = %w[Goal-Id Contract-Hash Ambition-Id]
+    expected = keys.map { |key| "#{key}: #{trailers.fetch(key)}" }
+    # Keep the key in each occurrence so an empty duplicate cannot disappear.
+    format = keys.map do |key|
+      "%(trailers:key=#{key},only=true,unfold=true,separator=%x0a)"
+    end.join('%x00')
+    option = "--format=#{format}"
+    tip = nul_records(git('show', '-s', '-z', option, @commit))
+    raise Error, 'invalid Git tip provenance framing' unless tip.length == keys.length
+    return true if tip == expected
+
+    page_size = 32
+    skip = 1
+    loop do
+      fields = nul_records(git('log', '-z', option, "--max-count=#{page_size}", "--skip=#{skip}", @commit))
+      count, extra = fields.length.divmod(keys.length)
+      raise Error, 'invalid Git history provenance framing' unless extra.zero? && count <= page_size
+      return true if fields.each_slice(keys.length).any? { |values| values == expected }
+      return false if count < page_size
+
+      skip += page_size
+    end
+  end
+
+  def stage(writes, workspace)
+    validate_store_configuration
+    stat = File.lstat(workspace)
+    unless File.realpath(workspace) == workspace && stat.directory? && stat.uid == Process.euid &&
+           (stat.mode & 07777) == 0700 && Dir.empty?(workspace)
+      raise Error, 'staging requires an empty private workspace'
+    end
+
+    index = File.join(workspace, 'index')
+    indexed = lambda do |*args|
+      self.class.send(:execute, @directory, ["--git-dir=#{@directory}", *args], ''.b, [0],
+                      ENVIRONMENT.merge('GIT_INDEX_FILE' => index)).stdout
+    end
+    indexed.call('read-tree', @commit)
+    expected = @entries.dup
+    aliases = expected.keys.to_h { |path| [path.downcase, path] }
+    writes.sort.each do |path, bytes|
+      unless /\Aimplementations\/ruby\/src\/Maxxing\/[A-Za-z0-9_][A-Za-z0-9_.-]*\.rb\z/n.match?(path.b) &&
+             (!aliases.key?(path.downcase) || aliases[path.downcase] == path)
+        raise Error, "invalid staging path: #{path.inspect}"
+      end
+
+      mode = expected.key?(path) ? expected.fetch(path).last : '100644'
+      blob = self.class.run(@directory, "--git-dir=#{@directory}", 'hash-object', '-w', '--stdin',
+                            '--no-filters', stdin: bytes).stdout.delete_suffix("\n")
+      raise Error, 'invalid staged blob ID' unless OID.match?(blob)
+
+      indexed.call('update-index', '--add', '--cacheinfo', "#{mode},#{blob},#{path}")
+      expected[path] = [blob, mode]
+      aliases[path.downcase] = path
+    end
+    tree = indexed.call('write-tree').delete_suffix("\n")
+    raise Error, 'invalid candidate tree ID' unless OID.match?(tree)
+
+    changed = nul_records(git('diff-tree', '-r', '--no-commit-id', '--no-renames', '--name-only',
+                             '-z', @commit, tree))
+    unless changed.sort == writes.keys.sort && read_tree(tree) == expected && writes.all? { |path, bytes|
+      git('cat-file', 'blob', expected.fetch(path).first) == bytes
+    }
+      raise Error, 'staged tree differs from approved edits'
+    end
+    tree
+  end
+
+  def candidate_diff(tree)
+    validate_store_configuration
+    raise Error, 'invalid candidate tree ID' unless OID.match?(tree)
+
+    git('diff-tree', '-r', '-p', '--binary', '--full-index', '--no-renames', '--no-ext-diff',
+        '--no-textconv', '--no-color', '--no-commit-id', @commit, tree)
+  end
+
+  def candidate_commit(tree, message)
+    validate_store_configuration
+    raise Error, 'invalid candidate tree ID' unless OID.match?(tree) && git('cat-file', '-t', tree) == "tree\n"
+
+    oid = self.class.run(@directory, "--git-dir=#{@directory}", 'commit-tree', tree,
+                         '-p', @commit, '-F', '-', stdin: message).stdout.delete_suffix("\n")
+    raise Error, 'invalid candidate commit ID' unless OID.match?(oid)
+
+    oid
   end
 
   def compare_and_swap(old_oid, new_oid)
@@ -250,7 +351,9 @@ class NativeGit
       mode = match[1].split(' ').first.freeze
       directory = mode == '040000'
       paths[key] = [path, directory]
-      if !directory && components.length > RUBY_ROOT.length && components.take(RUBY_ROOT.length) == RUBY_ROOT
+      ruby_source = components.length > RUBY_ROOT.length && components.take(RUBY_ROOT.length) == RUBY_ROOT
+      guide = components.last == 'AGENTS.md' && components[0...-1] == RUBY_ROOT.take(components.length - 1)
+      if !directory && (ruby_source || guide)
         entries[path] = [match[2].freeze, mode].freeze
       end
     end
