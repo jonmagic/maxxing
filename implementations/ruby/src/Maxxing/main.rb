@@ -40,7 +40,43 @@ def selfcheck_command(directory)
   end
 end
 
+def selfcheck_acl
+  handle = Fiddle::Handle::DEFAULT
+  from_text = Fiddle::Function.new(handle['acl_from_text'], [Fiddle::TYPE_VOIDP], Fiddle::TYPE_VOIDP)
+  free = Fiddle::Function.new(handle['acl_free'], [Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
+  validator = NativeGit.allocate
+  freed = []
+  validator.instance_variable_set(:@acl_free, lambda do |acl|
+    result = free.call(acl)
+    freed << acl.to_i if result.zero?
+    result
+  end)
+
+  everyone = 'group:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:::'
+  deny = "#{everyone}deny:delete\n"
+  allow = "#{everyone}allow:read\n"
+  { deny: deny, allow: allow, mixed: deny + allow }.each do |kind, entries|
+    freed.clear
+    acl = from_text.call("!#acl 1\n#{entries}")
+    raise "Cannot create ACL fixture: #{kind}" if acl.null?
+
+    address = acl.to_i
+    begin
+      if kind == :deny
+        validator.send(:reject_acl, kind, acl, 0)
+      else
+        expect_git_rejection('unsupported ACL on Git path:') do
+          validator.send(:reject_acl, kind, acl, 0)
+        end
+      end
+    ensure
+      raise "ACL fixture was not freed exactly once: #{kind}" unless freed == [address]
+    end
+  end
+end
+
 def selfcheck
+  selfcheck_acl
   directory = File.join(File.realpath(ENV.fetch('TMPDIR', '/tmp')).b, unique_name('maxxing-ruby-'))
   Dir.mkdir(directory, 0700)
   begin

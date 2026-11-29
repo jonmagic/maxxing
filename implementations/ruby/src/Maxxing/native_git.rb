@@ -10,6 +10,9 @@ class NativeGit
   OID = /\A[0-9a-f]{40}\z/n.freeze
   OUTPUT_LIMIT = 16 * 1024 * 1024
   ACL_TYPE_EXTENDED = 0x100
+  ACL_FIRST_ENTRY = 0
+  ACL_NEXT_ENTRY = -1
+  ACL_EXTENDED_DENY = 2
   ENVIRONMENT = {
     'GIT_CONFIG_NOSYSTEM' => '1',
     'GIT_CONFIG_SYSTEM' => '/dev/null',
@@ -309,8 +312,38 @@ class NativeGit
     end
     @acl_free ||= Fiddle::Function.new(Fiddle::Handle::DEFAULT['acl_free'],
                                        [Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
-    @acl_free.call(acl)
-    raise Error, "unsupported ACL on Git path: #{path.inspect}"
+    begin
+      @acl_valid ||= Fiddle::Function.new(Fiddle::Handle::DEFAULT['acl_valid'],
+                                          [Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
+      @acl_get_entry ||= Fiddle::Function.new(Fiddle::Handle::DEFAULT['acl_get_entry'],
+                                              [Fiddle::TYPE_VOIDP, Fiddle::TYPE_INT, Fiddle::TYPE_VOIDP],
+                                              Fiddle::TYPE_INT)
+      @acl_get_tag_type ||= Fiddle::Function.new(Fiddle::Handle::DEFAULT['acl_get_tag_type'],
+                                                 [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
+      unreadable = "cannot inspect Git path ACL: #{path.inspect}"
+      raise Error, unreadable unless @acl_valid.call(acl).zero?
+
+      entry = [0].pack('J')
+      tag = [0].pack('I')
+      selector = ACL_FIRST_ENTRY
+      loop do
+        result = @acl_get_entry.call(acl, selector, entry)
+        errno = Fiddle.last_error
+        return if result == -1 && errno == Errno::EINVAL::Errno
+        raise Error, "#{unreadable} (enumeration result #{result}, errno #{errno})" unless result.zero?
+
+        address = entry.unpack1('J')
+        raise Error, unreadable if address.zero? || !@acl_get_tag_type.call(address, tag).zero?
+        unless tag.unpack1('I') == ACL_EXTENDED_DENY
+          raise Error, "unsupported ACL on Git path: #{path.inspect}"
+        end
+        selector = ACL_NEXT_ENTRY
+      end
+    ensure
+      unless @acl_free.call(acl).zero?
+        raise Error, "cannot free Git path ACL: #{path.inspect}"
+      end
+    end
   end
 
   def nul_records(output)
