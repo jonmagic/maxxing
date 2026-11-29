@@ -61,8 +61,11 @@ def selfcheck
   puts 'PASS RubyGitFixture', 'selfcheck passed'
 end
 
-usage = 'Usage: ruby main.rb {selfcheck|--help|--version}'
+usage = 'Usage: ruby main.rb {selfcheck|--fixture-native-contracts|--help|--version}'
 case ARGV
+when ['--fixture-native-contracts']
+  require_relative 'native_contracts'
+  NativeContracts.fixture
 when ['selfcheck']
   begin
     selfcheck
