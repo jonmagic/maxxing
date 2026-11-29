@@ -399,6 +399,10 @@ enum NativeQueue {
         }
     }
 
+    static func isDeterministicGateRejection(_ failure: Failure) -> Bool {
+        failure.message == "gate failed; see gate.json."
+    }
+
     private static let retryEvidenceBytes = 2_048
 
     private static func gateRetryEvidence(_ attempt: URL) throws -> String {
@@ -498,7 +502,7 @@ enum NativeQueue {
                     results = try verify(repository, state: state, tree: tree, selfcheckBase: base,
                                          checks: goal.checks, evidence: attempt, name: "gate")
                 } catch let failure as Failure where settings.retryFailedCandidate == true && previous == nil &&
-                    failure.message == "gate failed; see gate.json" {
+                    isDeterministicGateRejection(failure) {
                     throw CandidateRejection(message: failure.message, evidence: try gateRetryEvidence(attempt))
                 }
                 let input = ReviewInput(contract: goal, contractHash: hash, diff: diff, gate: results)

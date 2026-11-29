@@ -78,6 +78,14 @@ private func fixtureDisjointEdits() throws {
 func runSwiftCli(_ arguments: [String]) {
     switch arguments {
     #if os(macOS)
+    case ["--fixture-gate-classification"]:
+        guard NativeQueue.isDeterministicGateRejection(NativeQueue.Failure("gate failed; see gate.json.")),
+              !NativeQueue.isDeterministicGateRejection(NativeQueue.Failure("gate failed; see gate.json")),
+              !NativeQueue.isDeterministicGateRejection(NativeQueue.Failure("health failed; see health.json.")) else {
+            writeError("gate classification fixture failed: unexpected gate rejection classification")
+            exit(1)
+        }
+        print("PASS SwiftGateClassification")
     case ["--fixture-candidate-retry"]:
         do {
             try fixtureCandidateRetry()
