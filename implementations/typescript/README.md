@@ -27,6 +27,24 @@ node --no-addons implementations/typescript/src/Maxxing/main.ts run-queue BARE_T
 
 Replace the three placeholders with your paths. For the basic queue and evidence workflow, follow the [first queue walkthrough](../../docs/first-queue.md). Use the [engine map](../../docs/engine-map.md) to find the TypeScript adapters and the [TypeScript agent guide](AGENTS.md) for source layout and fixture boundaries.
 
+## Check the local target
+
+Pass the absolute path of your dedicated bare target to see its full `main` commit ID. This works without provider credentials or a state directory. If you need a target, copy the committed `main` branch into a disposable bare repository.
+
+```sh
+umask 077
+demo="$(cd "$(mktemp -d)" && pwd -P)"
+target="$demo/target.git"
+git init --bare --template='' --initial-branch=main "$target"
+git -C "$target" fetch --no-tags --no-write-fetch-head "$PWD" refs/heads/main:refs/heads/main
+```
+
+```sh
+node --no-addons implementations/typescript/src/Maxxing/main.ts status "$target"
+```
+
+Look for one line in the form `main <commit-id>`.
+
 ## Bootstrapping history
 
 Ruby landed the [TypeScript entry point](goals/bootstrap.json) at `610fa2a` and the [native engine](goals/engine.json) at `ecbc7f8`. The native TypeScript queue landed its own [help alias](goals/self-host.json) at `9335629` with sandboxed checks, independent review, and a fresh health check. The rebuilt runner replayed the goal with the branch still at that commit. TypeScript is now building the [Go handoff](goals/go-handoff.json).
