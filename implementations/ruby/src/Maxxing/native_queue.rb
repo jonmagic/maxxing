@@ -11,7 +11,6 @@ module NativeQueue
 
   ROOT = NativeGit::RUBY_ROOT.join('/').freeze
   TRUSTED = %w[main.rb native_command.rb native_git.rb].freeze
-  PROTECTED = (TRUSTED + %w[native_queue.rb native_gate.rb native_state.rb native_contracts.rb native_inference.rb]).freeze
   BUDGET = NativeContracts::MAX_JSON
 
   module_function
@@ -35,19 +34,19 @@ module NativeQueue
         git = open_git.call
         trailers = { 'Goal-Id' => goal.fetch('id'), 'Contract-Hash' => NativeContracts.goal_hash(goal),
                      'Ambition-Id' => goal.fetch('ambitionId') }
+        digests = TRUSTED.to_h do |name|
+          local = File.binread(File.join(__dir__, name), BUDGET + 1)
+          base = git.read_blob("#{ROOT}/#{name}").bytes
+          raise Error, "trusted source differs from pinned base: #{name}" unless local.bytesize <= BUDGET && local == base
+
+          [name, Digest::SHA256.hexdigest(local)]
+        end
         next if git.completed?(trailers)
 
         if goal.fetch('editableFiles').any? { |path| protected?(path) }
           raise Error, 'contract authorizes a protected path'
         end
         paths = git.regular_paths
-        digests = TRUSTED.to_h do |name|
-          local = File.binread(File.join(__dir__, name), BUDGET + 1)
-          base = git.read_blob("#{ROOT}/#{name}").bytes
-          raise Error, "protected source differs from pinned base: #{name}" unless local.bytesize <= BUDGET && local == base
-
-          [name, Digest::SHA256.hexdigest(local)]
-        end
         sources, prompt = builder_context(goal, git, paths)
         state.with_attempt(evidence, random_id) do |attempt|
           receipt = ->(name, bytes) { state.write_receipt(attempt, name, bytes) }
@@ -106,7 +105,7 @@ module NativeQueue
 
   def protected?(path)
     name = File.basename(path).downcase
-    PROTECTED.include?(name) || name.include?('fixture')
+    name == 'main.rb' || name.include?('fixture')
   end
 
   def builder_context(goal, git, paths)
@@ -255,9 +254,16 @@ module NativeQueue
 
   def fixture
     fixture_receipts
-    path = "#{ROOT}/cli_actions.rb"
+    %w[main.rb MAIN.RB native_fixture.rb Native_FiXtUrE.rb].each do |name|
+      raise "unprotected fixture path: #{name}" unless protected?("#{ROOT}/#{name}")
+    end
+    %w[native_command.rb native_git.rb native_queue.rb native_gate.rb native_state.rb native_contracts.rb native_inference.rb].each do |name|
+      raise "protected adapter path: #{name}" if protected?("#{ROOT}/#{name}")
+    end
+    adapter = 'native_git.rb'
+    path = "#{ROOT}/#{adapter}"
     goal = { 'id' => 'fixture', 'ambitionId' => 'fixture', 'title' => 'Queue fixture',
-             'body' => 'Change a CLI action', 'language' => 'ruby', 'editableFiles' => [path],
+             'body' => 'Change a native adapter', 'language' => 'ruby', 'editableFiles' => [path],
              'contextFiles' => [], 'checks' => [{ 'args' => ['--version'], 'expectedOutput' => 'new' }] }
     raw = JSON.generate('goals' => [goal], 'allowance' => { 'maxRequests' => 1 },
                         'retry' => { 'maxAttempts' => 1 }, 'providers' => {
@@ -265,9 +271,11 @@ module NativeQueue
                           'overflow' => { 'provider' => 'copilot', 'model' => 'overflow' },
                           'reviewer' => { 'provider' => 'copilot', 'model' => 'reviewer', 'independent' => true }
                         })
-    proposal = JSON.generate('edits' => [{ 'path' => path, 'old' => 'old', 'new' => 'new' }])
-    trusted = TRUSTED.to_h { |name| ["#{ROOT}/#{name}", File.binread(File.join(__dir__, name))] }
-    sources = trusted.merge(path => 'old')
+    sources = TRUSTED.to_h { |name| ["#{ROOT}/#{name}", File.binread(File.join(__dir__, name))] }
+    original = sources.fetch(path)
+    candidate = original + "\n# Queue fixture candidate\n"
+    proposal = JSON.generate('edits' => [{ 'path' => path, 'old' => original, 'new' => candidate }])
+    base_digests = TRUSTED.to_h { |name| [name, Digest::SHA256.hexdigest(sources.fetch("#{ROOT}/#{name}"))] }
     identity = { 'Goal-Id' => 'fixture', 'Contract-Hash' => NativeContracts.goal_hash(goal), 'Ambition-Id' => 'fixture' }
     common = %i[lock pin replay attempt reserve builder overflow stage gate]
     expected = { land: common + %i[reviewer health commit swap lock pin replay], gate: common,
@@ -295,7 +303,7 @@ module NativeQueue
       git.define_singleton_method(:stage) do |writes, index_root|
         events << :stage
         workspace = File.dirname(index_root)
-        raise 'incorrect staged bytes' unless writes == { path => 'new' }
+        raise 'incorrect staged bytes' unless writes == { path => candidate }
         'b' * 40
       end
       git.define_singleton_method(:candidate_diff) { |_tree| "-old\n+new\n".b }
@@ -322,10 +330,13 @@ module NativeQueue
         when 'reviewer' then JSON.generate('approved' => scenario != :review)
         end
       end
-      gate = lambda do |snapshot:, **_|
+      gate = lambda do |snapshot:, selfcheck:, selfcheck_digests:, **_|
         phase = File.basename(snapshot).to_sym
         events << phase
-        raise 'incorrect materialized bytes' unless File.binread(File.join(snapshot, 'cli_actions.rb')) == 'new'
+        raise 'incorrect materialized bytes' unless File.binread(File.join(snapshot, adapter)) == candidate
+        unless selfcheck == File.join(__dir__, 'main.rb') && selfcheck_digests == base_digests
+          raise 'gate did not receive the executing base identity'
+        end
         [NativeGate::Result.new(:check, [], ''.b, ''.b, nil, :exit, phase != scenario)]
       end
       begin
