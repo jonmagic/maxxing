@@ -1,8 +1,8 @@
 # Go implementation
 
-TypeScript is bootstrapping the Go reference implementation. The first milestone is a standalone CLI with a credential-free selfcheck. The native queue and Go self-build follow that milestone.
+The native TypeScript queue landed the standalone Go CLI at `ed9f8e8` after sandboxed checks, independent review, and a fresh health check. The native Go queue and self-build are the next milestones.
 
-Once the entry point lands, run these commands from the repository root with Go installed.
+Run these commands from the repository root with Go installed.
 
 ```sh
 mkdir -p implementations/go/bin
