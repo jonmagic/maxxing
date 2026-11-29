@@ -82,6 +82,16 @@ async function main(args: string[]): Promise<number> {
           console.error(`native command fixture failed: ${error instanceof Error ? error.message : String(error)}`);
           return 1;
         }
+      case '--fixture-native-inference':
+        try {
+          const { validateInferenceFixture } = await import('./native_inference.ts');
+          validateInferenceFixture();
+          console.log('PASS TypeScriptNativeInference');
+          return 0;
+        } catch {
+          console.error('native inference fixture failed');
+          return 1;
+        }
       case 'selfcheck':
         try {
           selfcheck();
