@@ -1,3 +1,5 @@
+require_relative 'native_command'
+
 GIT = '/Library/Developer/CommandLineTools/usr/bin/git'.freeze
 GIT_ENV = {
   'GIT_CONFIG_NOSYSTEM' => '1',
@@ -23,56 +25,22 @@ def remove_tree(path)
   end
 end
 
-def capture(directory)
-  path = File.join(directory, unique_name('capture-'))
-  File.open(path, File::RDWR | File::CREAT | File::EXCL, 0600) do |file|
-    File.unlink(path)
-    file.binmode
-    yield file
-  end
-end
-
 def git(directory, *args)
-  capture(directory) do |stdout|
-    capture(directory) do |stderr|
-      pid = Process.spawn(GIT_ENV, GIT, '--no-pager',
-                          '-c', 'core.hooksPath=/dev/null',
-                          '-c', 'core.attributesFile=/dev/null',
-                          '-c', 'commit.gpgSign=false', *args,
-                          chdir: directory, unsetenv_others: true,
-                          in: File::NULL, out: stdout, err: stderr)
-      begin
-        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
-        loop do
-          result = Process.waitpid2(pid, Process::WNOHANG)
-          if result
-            pid = nil
-            unless result.last.success?
-              stderr.rewind
-              raise "git #{args.first} failed (#{result.last}): #{stderr.read.inspect}"
-            end
-            break
-          end
-          if Process.clock_gettime(Process::CLOCK_MONOTONIC) >= deadline
-            raise "git #{args.first} timed out"
-          end
-          sleep 0.01
-        end
-        stdout.rewind
-        stdout.read
-      ensure
-        if pid
-          begin
-            Process.kill('KILL', pid)
-          rescue Errno::ESRCH
-            # The child exited before it could be killed.
-          ensure
-            Process.waitpid(pid)
-          end
-        end
-      end
-    end
+  result = NativeCommand.run(
+    [GIT, '--no-pager', '-c', 'core.hooksPath=/dev/null',
+     '-c', 'core.attributesFile=/dev/null', '-c', 'commit.gpgSign=false',
+     '-c', 'tag.gpgSign=false', *args],
+    chdir: directory, env: GIT_ENV
+  )
+  unless result.status.success?
+    raise "git #{args.first} failed (#{result.status}): #{result.stderr.inspect}"
   end
+
+  result.stdout
+rescue NativeCommand::TimeoutError
+  raise "git #{args.first} timed out"
+rescue NativeCommand::OutputLimitError => error
+  raise "git #{args.first} failed: #{error.message}"
 end
 
 def selfcheck
