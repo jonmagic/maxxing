@@ -57,6 +57,49 @@
           "expectedOutput": "PASS TypeScriptNativeGit"
         }
       ]
+    },
+    {
+      "id": "typescript-go-verifier",
+      "ambitionId": "multilingual-self-host",
+      "title": "Build sandboxed Go verification for the TypeScript handoff",
+      "language": "typescript",
+      "body": "Implement an isolated Go verifier as an export runGoGate in native_gate.ts. Keep this helper unconnected to contract parsing and queue dispatch. Accept snapshot, sources, checks, store, and state using the existing GateOptions shapes apart from trustedEntry and trustedDigest. Return ordered GateResult receipts including a new build result kind and exact check receipts. Reuse existing process supervision, bounded output, policy path escaping, protected path normalization, checkSteps and exact output matching, and private mounted scratch cleanup. Leave the TypeScript gate behavior and 64m scratch intact. Let the existing scratch helper return the callback result and make a bounded 256m volume for one Go compile and its checks. Require canonical flat Go source paths using isSourcePath and sourceProfiles from native_profile.ts, exact source bytes matching regular immutable snapshot files, the expected main.go, and existing per-source and count limits. Sort absolute file arguments and reject case aliases. On Apple Silicon macOS, resolve /opt/homebrew/bin/go to /opt/homebrew/Cellar/go/<version>/libexec/bin/go and pin it and the exact compiler, assembler and linker in libexec/pkg/tool/darwin_arm64 with the existing ownership validator. The locally tested build is go build -trimpath -p=1 -buildvcs=false -ldflags=-linkmode=internal -o MOUNT/candidate ABSOLUTE_GO_SOURCE_FILES. Use only sanitized inherited gate variables plus PWD matching the source working directory, explicit GOROOT, private GOPATH and GOCACHE, CGO_ENABLED=0, GOENV=off, GOTOOLCHAIN=local, GO111MODULE=off, GOWORK=off, GOPROXY=off and GOSUMDB=off. The compile profile denies network, allows only pinned compiler executables and their forks, reads the source and Go toolchain, and writes only mounted scratch. Both policies need literal root read and standard system library reads for macOS startup. For compiled candidate checks, use a separate sandbox profile with the executable as the only allowed program, no fork, no network, no writes outside /dev/null, and no source, store, state, credential or Go toolchain reads. Use the mounted volume as runtime cwd and give it a neutral locked-down environment. Require a regular physical binary with the expected mode, keep it non-writable during checks, and run checks only after a successful bounded build. Preserve raw stdout and stderr and process termination in each receipt, and fail closed on errors or incomplete cleanup. Extend the existing fast --fixture-native-gate path with deterministic checks of the production command plans, source paths, and both isolation policies. Never compile Go inside that fast TypeScript candidate fixture. The operator will exercise the new export with a real Go compile and matching/negative check before using it in the Go bootstrap. Touch only native_gate.ts. Independent review of this stage found two concrete integration errors. Check that every directory from the Go package through snapshot is canonical, regular and non-writable, and copy verified source buffers into a new private compile directory before invoking Go so replacing a caller directory entry cannot change what the compiler reads. sourceProfiles.go.root ends in a slash. Compute the package directory with resolve(snapshot, sourceProfiles.go.root) before comparing realpath, never compare a join result with a retained trailing slash. Make the fast TypeScript gate fixture exercise the production Go snapshot validation with a real temporary sealed nested Go directory and main.go. Use the sandbox-provided TMPDIR for its private temporary files, reverse directory permissions in cleanup, validate the canonical paths and retained bytes, and reject a writable package directory. These fixtures must remain Go-tool-independent and exercise the actual happy path for the full Go source root. The submitted candidate is the previous TypeScript-generated Copilot patch with operator corrections to canonical Go source paths, a production-path fixture, and Go executable mode validation under umask 077. The exact candidate passed strict TypeScript checking and a real mounted Go compile with two passing checks and one intentionally rejected output. The live gate, independent reviewer, and fresh health run still apply to this submission. Verify actual directory-entry spelling, including rejecting a sealed on-disk Main.go when the map authorizes main.go on case-insensitive volumes. Exercise that case in the production-path fixture. Reject the supplied snapshot path itself if symlinked or noncanonical before source validation. Exercise a symlink pointing at the valid sealed fixture. Keep private compile source files and directory non-writable, and reject a hardlinked snapshot file.",
+      "editableFiles": [
+        "implementations/typescript/src/Maxxing/native_gate.ts"
+      ],
+      "contextFiles": [
+        "implementations/typescript/src/Maxxing/native_profile.ts"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-gate"
+          ],
+          "expectedOutput": "PASS TypeScriptNativeGate"
+        }
+      ]
+    },
+    {
+      "id": "typescript-go-queue-handoff",
+      "ambitionId": "multilingual-self-host",
+      "title": "Admit and verify Go bootstrap contracts in the native TypeScript queue",
+      "language": "typescript",
+      "body": "Wire the verified Go source profile, pinned Git adapter, and runGoGate into native_contracts.ts and native_queue.ts as the smallest working Go queue path. Goal.language is the fixed typescript or go SourceLanguage, still defaulting missing language to typescript. Make reading, source and context authorization, and exact splice planning use that language and existing canonical breadcrumbs. Old TypeScript contracts, hashes, scope, checks, and replay behavior must remain byte-compatible. Reject unknown language, cross-root paths, wrong extension, case aliases, protected paths, and malformed contracts. Run each admitted goal with pinGit(store, goal.language), including fresh replay pin validation. Trust and verify the TypeScript launch main.ts from the pinned tree for both languages. For Go only, load exact authorized Go blobs and collect its tracked ancestor AGENTS guides, materialize a read-only Go snapshot and verify it with the existing runGoGate({snapshot, sources, checks, store, state}). Run the existing trusted TypeScript selfcheck through runGate with no TypeScript syntax sources or explicit checks before the Go build, preserving both sets of receipts and stopping if the trusted check fails. Use helper roots from native_profile.ts to avoid constructing scopes from input strings. Keep each candidate scope to one language, and provide the complete verified Go receipt on review, health and replay. Preserve independent model selection, source-bounded prompts, evidence ownership and exact verdict, fallback/retry, Git identity and ref CAS throughout. Do not change main.ts or the gate module. Extend the existing contract fixture for default and explicit TypeScript parity, valid Go creation, invalid cross-language and protected paths, and distinct language contract hashes. Add a pure focused queue fixture for selecting the language-specific verification path if useful. Do not compile Go inside the fast TypeScript fixtures. The first real Go candidate will exercise this exact production path in a separate isolated bootstrap goal. Use the actual existing APIs, including isSourcePath(language, path), sourceProfiles[language].root and pinGit(store, language). The new verifier returns ordinary GateResult-compatible build and check receipts.",
+      "editableFiles": [
+        "implementations/typescript/src/Maxxing/native_contracts.ts",
+        "implementations/typescript/src/Maxxing/native_queue.ts"
+      ],
+      "contextFiles": [
+        "implementations/typescript/src/Maxxing/native_profile.ts"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-contracts"
+          ],
+          "expectedOutput": "PASS TypeScriptNativeContracts"
+        }
+      ]
     }
   ]
 }

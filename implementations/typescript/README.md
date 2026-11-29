@@ -19,7 +19,7 @@ node --no-addons --experimental-vm-modules --input-type=module -e '
 ' < implementations/typescript/src/Maxxing/main.ts
 ```
 
-For live queues, use a dedicated local bare repository with committed TypeScript source, a single `main` branch and empty hook and info directories. Use `--template=''` when creating the target. The native adapters use Homebrew Node and `flock` on macOS. Make the provider CLIs for the selected routes available on PATH with their logins.
+For live queues, use a dedicated local bare repository with committed TypeScript source, a single `main` branch and empty hook and info directories. Use `--template=''` when creating the target. The native adapters use Homebrew Node and the macOS `lockf` utility. Make the provider CLIs for the selected routes available on PATH with their logins.
 
 ```sh
 node --no-addons implementations/typescript/src/Maxxing/main.ts run-queue BARE_TARGET STATE_DIRECTORY QUEUE_JSON
