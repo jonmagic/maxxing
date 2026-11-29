@@ -29,6 +29,13 @@ The first pass sets the OpenAI call allowance to zero. GitHub Copilot supplies t
 | Swift | [Reasoned review](../implementations/swift/goals/guide-review.json) landed and replayed at `816eecf` after the first attempt stopped during health. |
 | Go, Java, Python | Use the shared goals while bootstrapping. Join the rotation after the native runner proves its own landing and replay. |
 
-The first pass verifies the verdict format. Durable outage parking belongs to the continuous-work goal. The next local proof brings status and crash recovery into the normal queue path.
+The first pass verifies the verdict format. Durable outage parking belongs to the continuous-work goal.
+
+## Local recovery progress
+
+- C# runs accepted and incomplete verdicts through the normal queue path in a [credential-free selfcheck](../implementations/csharp/src/Maxxing/SelfCheckQueue.cs) at `500d31b`. Separate cases interrupt the run after the ref advances but before the attempt receipt, and wipe all local state after a successful landing. Both replay without another model call or ref update. The normal sandbox gate and health check run this fixture with its own inner checks.
+- TypeScript landed and replayed the [offline status contract](../implementations/typescript/goals/guide-status.json) at `06ca10d`. It reports the exact target tip. The next proof for the native queue is an offline landing and replay fixture.
+
+The C# fixture controls all writes to its target. C# currently recognizes previous landings from Git trailers. A disposable test confirmed that matching trailers alone can also be recognized as a landing. Recovery from mixed-trust history needs authenticated landing records. Abrupt process death with abandoned worktrees also remains open.
 
 Read the [engine map](engine-map.md) to find where each implementation handles the contract, review and landing. The [first queue walkthrough](first-queue.md) shows how to inspect a real result.
