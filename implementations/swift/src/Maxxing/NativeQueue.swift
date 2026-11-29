@@ -625,6 +625,24 @@ enum NativeQueue {
         }
     }
 
+    static func rubyBaseAliasInputs(_ entries: [(path: String, isTree: Bool)], authorized: [String]) -> String {
+        var ancestors = Set<Data>()
+        func collectAncestors(of path: String) {
+            let bytes = path.utf8
+            for index in bytes.indices where bytes[index] == 0x2F {
+                ancestors.insert(Data(bytes[..<index]))
+            }
+        }
+        for entry in entries { collectAncestors(of: entry.path) }
+        for path in authorized { collectAncestors(of: path) }
+
+        var paths = ""
+        for entry in entries where !entry.isTree || !ancestors.contains(Data(entry.path.utf8)) {
+            paths += entry.path + "\0"
+        }
+        return paths
+    }
+
     private static func validateRubyBase(_ goal: Goal, repository: URL, base: String) throws -> Int {
         let authorized = goal.editableFiles + goal.contextFiles
         let listing = try git(repository, ["ls-tree", "-r", "-t", "-z", base, "--"])
@@ -638,17 +656,18 @@ enum NativeQueue {
                 required[prefix] = true
             }
         }
-        var paths = ""
+        var entries: [(path: String, isTree: Bool)] = []
         var total = 0
         for record in listing.split(separator: "\0") {
             guard let tab = record.firstIndex(of: "\t") else { throw Failure("Invalid Ruby base tree record.") }
             let path = String(record[record.index(after: tab)...])
             let fields = record[..<tab].split(separator: " ")
             guard fields.count == 3 else { throw Failure("Invalid Ruby base tree record.") }
-            paths += path + "\0"
+            let isTree = fields[0] == "040000" && fields[1] == "tree"
+            entries.append((path: path, isTree: isTree))
             let regular = fields[1] == "blob" && (fields[0] == "100644" || fields[0] == "100755")
             if let directory = required[Data(path.utf8)] {
-                guard directory ? (fields[0] == "040000" && fields[1] == "tree") : regular else {
+                guard directory ? isTree : regular else {
                     throw Failure("Nonregular Ruby source or non-directory ancestor: \(path)")
                 }
             }
@@ -661,7 +680,7 @@ enum NativeQueue {
                 total += size
             }
         }
-        try verifyGitPathAliases(paths, authorized: authorized)
+        try verifyGitPathAliases(rubyBaseAliasInputs(entries, authorized: authorized), authorized: authorized)
         return total
     }
 

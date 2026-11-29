@@ -22,6 +22,23 @@ private func fixtureRubyProfile() throws {
     }
     for goal in [ruby, implicitSwift, explicitSwift] { try NativeQueue.validateSourcePaths(goal) }
 
+    let root = ruby.profile.root
+    let trackedFile = "implementations/swift/README.md"
+    let fileAncestor = root + "/Blocked"
+    let emptyAlias = "implementations/ruby/src/maxxing"
+    let composed = "implementations/\u{00E9}"
+    let decomposed = "implementations/e\u{0301}"
+    let entries: [(path: String, isTree: Bool)] = [
+        ("implementations", true), ("implementations/swift", true), (trackedFile, false),
+        (root, true), (fileAncestor, false), (emptyAlias, true), (composed, true), (decomposed, true)
+    ]
+    let aliasInputs = NativeQueue.rubyBaseAliasInputs(
+        entries, authorized: ruby.editableFiles + [fileAncestor + "/New.rb", decomposed + "/New.rb"])
+    let expectedInputs = [trackedFile, fileAncestor, emptyAlias, composed].joined(separator: "\0") + "\0"
+    guard aliasInputs.utf8.elementsEqual(expectedInputs.utf8) else {
+        throw NativeQueue.Failure("Ruby base alias inputs did not preserve files and byte-distinct terminal trees.")
+    }
+
     let unrelated = "implementations/ruby/src/Other/First.rb"
     for (path, field) in [(unrelated, rubyField), (swiftPath, rubyField), (rubyPath, ""),
                           (ruby.profile.root + "/\u{0301}First.rb", rubyField),
