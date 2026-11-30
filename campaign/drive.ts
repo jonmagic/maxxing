@@ -12,6 +12,22 @@ import { applyReply, masked, maskedReply } from './reply.ts';
 import { attempt, checkProviders, diagnose, ensureProviders, ensureTarget, integrate, precheck, withLandingLock } from './runner.ts';
 import type { DiagnosticKind } from './runner.ts';
 
+// The reviewer reads a diff, so an edit to a large existing file costs only its changed lines.
+// Count the bytes of lines added or removed, matched as a multiset; a new file counts in full.
+function changedBytes(before: string | null, after: string): number {
+  if (before === null) return Buffer.byteLength(after);
+  const remaining = new Map<string, number>();
+  for (const line of before.split('\n')) remaining.set(line, (remaining.get(line) ?? 0) + 1);
+  let bytes = 0;
+  for (const line of after.split('\n')) {
+    const left = remaining.get(line) ?? 0;
+    if (left > 0) remaining.set(line, left - 1);
+    else bytes += Buffer.byteLength(line) + 1;
+  }
+  for (const [line, left] of remaining) bytes += left * (Buffer.byteLength(line) + 1);
+  return bytes;
+}
+
 function landedGoals(lane: Lane): Set<string> {
   return new Set(git(lane, ['log', '--format=%(trailers:key=Goal-Id,valueonly)']).match(/\S+/g) ?? []);
 }
@@ -138,7 +154,7 @@ function drive(brief: Brief, lane: Lane): boolean {
 
     let size = 0;
     for (const [path, content] of candidate) {
-      if (content !== null && content !== baseFiles.get(path)) size += Buffer.byteLength(content);
+      if (content !== null && content !== baseFiles.get(path)) size += changedBytes(baseFiles.get(path) ?? null, content);
     }
     const limit = cfg.maxCandidateBytes ?? 48000;
     if (size > limit) {
