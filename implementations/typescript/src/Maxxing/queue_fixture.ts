@@ -93,12 +93,13 @@ export async function verifyQueue(): Promise<void> {
   }
 
   const execute = (argv: string[], environment = env) => runCommand(argv, {
-    cwd: directory, env: environment, timeoutMs: 120000, maxOutputBytes: 64 * 1024,
+    // A landing parses every source in its own disk image, once before review and again for health.
+    cwd: directory, env: environment, timeoutMs: argv.includes('run-queue') ? 360_000 : 120_000, maxOutputBytes: 64 * 1024,
   });
 
   async function run(argv: string[], environment = env, code = 0): Promise<string> {
     const result = await execute(argv, environment);
-    assert.equal(result.termination, 'exit', 'Fixture command failed to exit');
+    assert.equal(result.termination, 'exit', `Fixture command failed to exit: ${result.stderr.toString('utf8')}`);
     assert.equal(result.code, code, result.stderr.toString('utf8'));
     return (code === 0 ? result.stdout : result.stderr).toString('utf8').trimEnd();
   }
