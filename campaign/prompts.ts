@@ -32,7 +32,9 @@ export function draftPrompt(lane: Lane, brief: Brief): string {
       '- State only requirements that the intent and the reference sources support. Be exact: name the functions and their signatures, limits, formats and orderings. Never use vague words such as safely, securely, appropriately, robust or etc.\n' +
       '- Prefer fewer exact requirements over broad promises. Say plainly what is out of scope and left to later goals.\n' +
       '- Say that unspecified details follow the reference adapter and are not part of this contract.\n' +
-      '- Require the named fixture command and its exact output line, and list the behaviors the fixture must cover. During checks the program cannot fork, read or write files, or use the network. So state every requirement about real processes or files as a property of a pure helper the fixture can call, such as a function returning an argument list, an environment, or a policy text, and say that the real calls go through injectable seams.\n' +
+      (lane.cfg.targetSettings
+        ? "- The gate runs the repository's own check commands; there is no fixture command. State requirements a reviewer can confirm by reading the diff and the check output, such as which file changes, what each element or link shows, and which existing behavior stays the same.\n"
+        : '- Require the named fixture command and its exact output line, and list the behaviors the fixture must cover. During checks the program cannot fork, read or write files, or use the network. So state every requirement about real processes or files as a property of a pure helper the fixture can call, such as a function returning an argument list, an environment, or a policy text, and say that the real calls go through injectable seams.\n') +
       '- Require that existing commands and fixtures stay unchanged.\n' +
       '- Do not state any limit on file size, line count or fixture length. Size is checked outside the contract.',
     transport,
