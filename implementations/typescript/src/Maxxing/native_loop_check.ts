@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { finishLoop, loopSnapshot, readLandedTrailers, runLoop, singleGoalManifest, splitLoopManifest } from './native_loop.ts';
+import { planPrompt, type ProposedGoal } from './native_planner.ts';
+import type { PassRecord } from './native_planner_pass.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
 
 export async function validateLoopFixture(): Promise<void> {
-  const { goals, queue } = splitLoopManifest({
+  const { goals, objective, queue } = splitLoopManifest({
     label: 'preserved',
     goals: [{ id: 'child', dependsOn: ['parent'], body: 'unchanged' }, { id: 'parent' }],
   });
+  assert.equal(objective, undefined);
   assert.deepEqual(goals, [goal('child', 'parent'), goal('parent')]);
   assert.deepEqual(queue, {
     label: 'preserved',
@@ -19,6 +23,10 @@ export async function validateLoopFixture(): Promise<void> {
   for (const dependsOn of [null, 'parent', [1], ['missing']]) {
     assert.throws(() => splitLoopManifest({ goals: [{ id: 'child', dependsOn }, { id: 'parent' }] }),
       /dependsOn|Unknown dependency/);
+  }
+
+  for (const objective of [null, undefined, 7, false, {}, '', ' \n\t']) {
+    assert.throws(() => splitLoopManifest({ objective, goals: [] }), /objective.*nonblank/);
   }
 
   const snapshot = loopSnapshot([
@@ -109,4 +117,147 @@ export async function validateLoopFixture(): Promise<void> {
       throw error;
     },
   }), { line: 'wait idle new-goal', status: 0 });
+  await validatePlannerLoop();
+}
+
+async function validatePlannerLoop(): Promise<void> {
+  const objective = ' Refresh the guide \u00e9 ';
+  const manifest = { objective, goals: [{ id: 'done' }, { id: 'bad' }, { id: 'miss' }, { id: 'free' }] };
+  const { goals, objective: parsedObjective, queue } = splitLoopManifest(manifest);
+  assert.equal(parsedObjective, objective);
+  assert.deepEqual(queue, { goals: manifest.goals });
+  assert.equal(loopSnapshot(goals, new Set(), new Set(), parsedObjective).plannerAllowed, true);
+  const existingIds = ['done', 'bad', 'miss', 'free'];
+  const proposal = (id: string, dependsOn: string[]): ProposedGoal => ({
+    id, title: 'Refresh docs', acceptance: 'Examples work', nonGoals: [], dependsOn, whyNow: 'Guide is out of date',
+  });
+  const first = proposal('first-proposal', ['done']);
+  const second = proposal('second-proposal', [first.id, 'miss']);
+  const prior = proposal('earlier-proposal', []);
+  const pair = JSON.stringify({ goals: [first, second] });
+  const empty = JSON.stringify({ goals: [], reason: ' Nothing timely ' });
+  const reviewer = { provider: 'copilot', model: 'fixture-reviewer', effort: 'medium' } as const;
+  const view = {
+    ambitionHash: createHash('sha256').update(Buffer.from(objective, 'utf8')).digest('hex'),
+    landingTip: 'a'.repeat(40),
+  };
+  const last = (emptyPasses: number): PassRecord => ({ ...view, finishedAt: 1000, emptyPasses });
+  const wake = 601000;
+  const cases: {
+    name: string;
+    last?: PassRecord;
+    now?: number;
+    raw?: string;
+    prior?: ProposedGoal[];
+    appended?: ProposedGoal[];
+    afterTip?: string;
+    afterObjective?: string;
+    emptyPasses?: number;
+    line?: string;
+    error?: RegExp;
+  }[] = [
+    {
+      name: 'two proposals append and reset the empty count', last: last(2), raw: pair,
+      prior: [prior], appended: [first, second], emptyPasses: 0, line: 'planned 2 proposals',
+    },
+    {
+      name: 'first pass creates proposal and pass files', raw: JSON.stringify({ goals: [first] }),
+      appended: [first], emptyPasses: 0, line: 'planned 1 proposals',
+    },
+    {
+      name: 'empty pass runs at the cooldown boundary', last: last(2), raw: empty,
+      prior: [prior], emptyPasses: 3, line: 'planned none:  Nothing timely ',
+    },
+    { name: 'cooldown skips', last: last(2), now: wake - 1, line: 'plan skipped: cooldown' },
+    { name: 'three empty passes skip after cooldown', last: last(3), line: 'plan skipped: empty-pass-limit' },
+    {
+      name: 'new main tip resets the empty count', last: { ...last(3), landingTip: 'old-tip' }, raw: empty,
+      emptyPasses: 1, line: 'planned none:  Nothing timely ',
+    },
+    {
+      name: 'new objective resets the empty count', last: { ...last(3), ambitionHash: 'old-hash' }, raw: empty,
+      emptyPasses: 1, line: 'planned none:  Nothing timely ',
+    },
+    { name: 'invalid reply is recorded', raw: '{"goals":[]}', emptyPasses: 1, error: /Invalid planner reply/ },
+    {
+      name: 'main moving during inference discards proposals', last: last(2), raw: pair,
+      afterTip: 'b'.repeat(40), emptyPasses: 2, error: /stale/,
+    },
+    {
+      name: 'objective changing during inference discards proposals', raw: pair,
+      afterObjective: 'A new objective', emptyPasses: 0, error: /stale/,
+    },
+  ];
+  for (const test of cases) {
+    const start = test.now ?? wake;
+    let now = start;
+    let calls = 0;
+    let objectiveReads = 0;
+    const landed = new Set(['done']);
+    const dispatches: string[] = [];
+    const failed: string[] = [];
+    const reads: string[] = [];
+    const writes: string[] = [];
+    const state = new Map<string, unknown>();
+    if (test.last) state.set('planner.json', test.last);
+    if (test.prior) state.set('proposals.json', test.prior);
+    const result = runLoop(goals, {
+      readLanded(tip) {
+        assert.equal(tip, view.landingTip, test.name);
+        return new Set(landed);
+      },
+      runGoal(id) {
+        dispatches.push(id);
+        if (id === 'bad') throw new Error('rejected');
+        if (id === 'free') landed.add(id);
+      },
+      reportFailure(id) {
+        failed.push(id);
+      },
+    }, {
+      objective: parsedObjective,
+      reviewer,
+      readTip: () => calls > 0 ? test.afterTip ?? view.landingTip : view.landingTip,
+      readObjective() {
+        objectiveReads++;
+        return test.afterObjective ?? parsedObjective;
+      },
+      async infer(route, prompt) {
+        calls++;
+        assert.deepEqual(route, reviewer, test.name);
+        assert.equal(prompt, planPrompt({
+          objective, existingIds, recentLandings: ['done', 'free'], friction: ['bad', 'miss'],
+        }), test.name);
+        assert.notEqual(test.raw, undefined, test.name);
+        now += 10;
+        return test.raw ?? assert.fail('Unexpected inference');
+      },
+      now: () => now,
+      readState(file) {
+        reads.push(file);
+        return state.get(file);
+      },
+      writeState(file, value) {
+        writes.push(file);
+        state.set(file, value);
+      },
+    });
+    if (test.error) await assert.rejects(result, test.error, test.name);
+    else assert.deepEqual(await result, { line: test.line, status: 1 }, test.name);
+
+    const passed = test.emptyPasses !== undefined;
+    assert.equal(calls, passed ? 1 : 0, test.name);
+    assert.equal(objectiveReads, calls, test.name);
+    assert.deepEqual(dispatches, ['bad', 'miss', 'free'], test.name);
+    assert.deepEqual(failed, ['bad', 'miss'], test.name);
+    assert.deepEqual(reads, test.appended ? ['planner.json', 'proposals.json'] : ['planner.json'], test.name);
+    assert.deepEqual(writes, test.appended ? ['proposals.json', 'planner.json'] : passed ? ['planner.json'] : [], test.name);
+    assert.deepEqual(state.get('planner.json'), passed
+      ? { ...view, finishedAt: start + 10, emptyPasses: test.emptyPasses } : test.last, test.name);
+    assert.deepEqual(state.get('proposals.json'), test.appended
+      ? [...(test.prior ?? []), ...test.appended] : test.prior, test.name);
+    assert.deepEqual(goals, existingIds.map(id => goal(id)), test.name);
+    assert.deepEqual(queue, { goals: existingIds.map(id => ({ id })) }, test.name);
+    assert.deepEqual(manifest, { objective, goals: existingIds.map(id => ({ id })) }, test.name);
+  }
 }
