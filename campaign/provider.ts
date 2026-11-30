@@ -61,3 +61,32 @@ export function askCopilot(lane: Lane, prompt: string, label: string): string | 
     rmSync(work, { recursive: true, force: true });
   }
 }
+
+// One tool-free Claude call for a goal the Copilot builder could not finish. Returns null on any
+// failure, including an exhausted subscription, so the caller falls back to Copilot.
+export function askClaude(lane: Lane, prompt: string, label: string): string | null {
+  const settings = lane.cfg.escalate;
+  if (!settings) return null;
+  const work = mkdtempSync(join(tmpdir(), 'maxxing-escalate-'));
+  try {
+    const started = Date.now();
+    const result = spawnSync(settings.claude, ['-p', '--output-format', 'json', '--model', settings.model, '--tools', '',
+      '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands'], {
+      cwd: work, input: prompt, encoding: 'utf8', timeout: 900_000, killSignal: 'SIGKILL', maxBuffer,
+    });
+    let answer: string | null = null;
+    try {
+      const reply: unknown = JSON.parse(result.stdout);
+      if (isRecord(reply) && reply.is_error !== true && typeof reply.result === 'string' && reply.result) answer = reply.result;
+    } catch {
+      answer = null;
+    }
+    lane.status.escalations = (lane.status.escalations ?? 0) + 1;
+    lane.save();
+    const seconds = ((Date.now() - started) / 1000).toFixed(0);
+    lane.log(`  ${label}: escalated to ${settings.model}, ${Buffer.byteLength(prompt)} prompt bytes, ${Buffer.byteLength(answer ?? '')} answer bytes, ${seconds}s, exit ${result.status}`);
+    return result.status === 0 ? answer : null;
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}

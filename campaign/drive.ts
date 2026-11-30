@@ -7,9 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { CampaignExit, git, nodePath, openLane, readJson, readText, show } from './lane.ts';
 import type { Brief, Files, Goal, Lane } from './lane.ts';
 import { builderPrompt, draftPrompt } from './prompts.ts';
-import { askCopilot } from './provider.ts';
+import { askClaude, askCopilot } from './provider.ts';
 import { applyReply, masked, maskedReply } from './reply.ts';
-import { attempt, checkProviders, diagnose, ensureProviders, ensureTarget, integrate, precheck } from './runner.ts';
+import { attempt, checkProviders, diagnose, ensureProviders, ensureTarget, integrate, precheck, withLandingLock } from './runner.ts';
 import type { DiagnosticKind } from './runner.ts';
 
 function landedGoals(lane: Lane): Set<string> {
@@ -43,6 +43,15 @@ function drive(brief: Brief, lane: Lane): boolean {
   if (existsSync(bodyPath)) {
     body = readText(bodyPath);
   } else if (body === undefined) {
+    // A port of a large reference needs more rounds than a goal gets, so split it before spending any.
+    const limit = cfg.maxReferenceLines ?? 600;
+    const lines = (brief.references ?? []).reduce((sum, path) => sum + readText(resolve(lane.repo, path)).split('\n').length, 0);
+    if (lines > limit) {
+      record.state = 'parked';
+      lane.save();
+      lane.log(`goal ${brief.id}: its references total ${lines} lines, over ${limit}; split it into smaller goals`);
+      return false;
+    }
     const draft = askCopilot(lane, draftPrompt(lane, brief), 'contract draft');
     if (!draft || draft.includes(masked)) {
       lane.log(`goal ${brief.id}: could not draft a contract body${draft ? ': the provider masked part of it' : ''}`);
@@ -57,7 +66,7 @@ function drive(brief: Brief, lane: Lane): boolean {
     id: brief.id, ambitionId: brief.ambitionId, title: brief.title, language: brief.language, body,
     editableFiles: brief.editableFiles, contextFiles: brief.contextFiles, checks: brief.checks,
   };
-  const [target, head] = ensureTarget(lane);
+  const [, head] = ensureTarget(lane);
   const baseFiles: Files = new Map([...goal.editableFiles, ...goal.contextFiles].map(path => [path, show(lane, path, head)]));
   const candidateDir = join(directory, 'candidate');
   let candidate: Files = new Map();
@@ -75,7 +84,9 @@ function drive(brief: Brief, lane: Lane): boolean {
     lane.save();
     if (!candidate.size || diagnostic) {
       const prompt = builderPrompt(lane, goal, brief, baseFiles, candidate, diagnostic, kind);
-      const reply = askCopilot(lane, prompt, `round ${round} builder`);
+      const escalate = cfg.escalate && round > cfg.escalate.afterRound && diagnostic !== null;
+      const reply = (escalate ? askClaude(lane, prompt, `round ${round} builder`) : null) ??
+        askCopilot(lane, prompt, `round ${round} builder`);
       if (reply === null) continue;
       writeFileSync(join(directory, `reply.${round}.txt`), reply);
       const applied = applyReply(goal, reply, candidate, baseFiles);
@@ -140,25 +151,30 @@ function drive(brief: Brief, lane: Lane): boolean {
       continue;
     }
 
-    checkProviders(lane);
-    let result = attempt(lane, goal, target, head, candidate, round);
-    // A failed provider call says nothing about the candidate, so it is not the builder's to repair.
-    const providerFailed = () => result[0] === null && result[2].includes('Native inference');
-    for (let retry = 0; providerFailed() && retry < 2; retry++) {
-      lane.log(`  round ${round}: the runner's provider call failed; retrying the same candidate`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+    const result = withLandingLock(lane, () => {
+      // Another lane may have moved main since this goal started.
+      const [target, head] = ensureTarget(lane);
       checkProviders(lane);
-      result = attempt(lane, goal, target, head, candidate, round);
-    }
-    if (providerFailed()) {
-      record.rounds -= 1;
-      lane.save();
-      throw new CampaignExit(`the runner's provider call failed three times for ${goal.id}; the round was not charged`);
-    }
+      let result = attempt(lane, goal, target, head, candidate, round);
+      // A failed provider call says nothing about the candidate, so it is not the builder's to repair.
+      const providerFailed = () => result[0] === null && result[2].includes('Native inference');
+      for (let retry = 0; providerFailed() && retry < 2; retry++) {
+        lane.log(`  round ${round}: the runner's provider call failed; retrying the same candidate`);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+        checkProviders(lane);
+        result = attempt(lane, goal, target, head, candidate, round);
+      }
+      if (providerFailed()) {
+        record.rounds -= 1;
+        lane.save();
+        throw new CampaignExit(`the runner's provider call failed three times for ${goal.id}; the round was not charged`);
+      }
+      if (result[0] !== null) integrate(lane, goal, target, result[0], round);
+      return result;
+    });
     if (result[0] !== null) {
       const tip = result[0];
       lane.log(`  round ${round}: LANDED ${tip.slice(0, 7)}`);
-      integrate(lane, goal, target, tip, round);
       record.state = 'landed';
       record.commit = tip;
       writeFileSync(join(directory, 'goal.json'), `${JSON.stringify(goal, null, 2)}\n`);

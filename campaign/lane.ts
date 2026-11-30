@@ -36,6 +36,8 @@ export type LaneConfig = {
   maxRounds: number;
   maxCandidateBytes?: number;
   maxNewFileLines?: number;
+  maxReferenceLines?: number;
+  escalate?: { claude: string; model: string; afterRound: number };
   precheck?: Precheck;
   languages?: Record<string, LanguageSettings>;
 };
@@ -57,6 +59,7 @@ export type Status = {
   goals: Record<string, GoalRecord>;
   target?: string;
   targets?: number;
+  escalations?: number;
 };
 
 export type Lane = {

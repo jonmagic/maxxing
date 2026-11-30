@@ -24,6 +24,32 @@ type Receipt = {
   }[];
 };
 
+// Lanes running in parallel share the checkout, so only one at a time may submit and fast-forward main.
+export function withLandingLock<T>(lane: Lane, work: () => T): T {
+  const lock = join(git(lane, ['rev-parse', '--absolute-git-dir']), 'maxxing-landing.lock');
+  for (let waited = 0; ; waited++) {
+    try {
+      mkdirSync(lock);
+      writeFileSync(join(lock, 'pid'), `${process.pid}\n`);
+      break;
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+      let holder = 0;
+      try { holder = Number(readText(join(lock, 'pid'))); } catch { holder = 0; }
+      let alive = holder > 0;
+      if (alive) { try { process.kill(holder, 0); } catch { alive = false; } }
+      if (!alive && waited > 2) rmSync(lock, { recursive: true, force: true });
+      if (waited === 1) lane.log('  waiting for another lane to finish landing');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5_000);
+    }
+  }
+  try {
+    return work();
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
 export function ensureTarget(lane: Lane): [target: string, head: string] {
   const head = git(lane, ['rev-parse', 'HEAD']);
   const current = lane.status.target;

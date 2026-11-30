@@ -10,9 +10,13 @@ Build reference implementations that give engineers a starting point for the con
 
 Each v1 proves self-improvement by running a deterministic selfcheck and landing a real change to its own source through its native entry point. Each live landing needs a bounded contract, an isolated workspace, deterministic gates, an independent reviewer, and a health check before the target ref advances. Git trailers must allow replay to recognize the landing without another model call.
 
-Use the shared OpenAI allowance across handoffs. Prefer OpenAI for builds within that allowance, use GitHub Copilot for overflow and fresh independent review, and leave Claude deferred. Keep review, protected paths, and ref updates under engine control.
+Use the shared OpenAI allowance across handoffs. Prefer OpenAI for builds within that allowance and use GitHub Copilot for overflow and fresh independent review. A goal the Copilot builder cannot finish may escalate to Claude. Keep review, protected paths, and ref updates under engine control.
 
 After verifying its own landing and replay, each implementation bootstraps an executable successor if there is one. Once its v1 proof and any successor handoff are complete, it waits for Jonathan Hoyt to assign a project beyond Maxxing. Stop advancing when verification fails. Resume from the last verified Git tip after diagnosis.
+
+## Lead with one implementation
+
+As of November 29, 2026, TypeScript leads the guide's later milestones: per-repository settings, gates that run a target's own commands, and delivery to a second repository, starting with [thisistheway.to](https://github.com/jonmagic/thisistheway.to) through pull requests. The other implementations finish their current queue work and then port only what TypeScript has proven, from its landed change. This replaces building each guide feature in every language before moving on.
 
 ## Apply the findings from the running engine
 
