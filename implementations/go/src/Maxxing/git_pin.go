@@ -1,0 +1,286 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+)
+
+const (
+	gitPinConfigCap = 16384
+	gitPinOutputCap = 8388608
+	gitPinBudget    = 33554432
+)
+
+type pinnedGit struct {
+	commit string
+	store  string
+	fs     gitStorageFS
+	owner  uint32
+	root   [2]uint64
+	run    func(CommandOptions) (CommandResult, error)
+	paths  []string
+	blobs  map[string]string
+	busy   atomic.Bool
+}
+
+func gitPinCommandOptions(store string, config bool, args []string, stdin []byte) CommandOptions {
+	const bin = "/Library/Developer/CommandLineTools/usr/bin"
+	argv := []string{bin + "/git", "--no-replace-objects"}
+	cwd, cap := "/", gitPinConfigCap
+	if !config {
+		cwd, cap = store, gitPinOutputCap
+		argv = append(argv, "--git-dir="+store,
+			"-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false",
+			"-c", "core.attributesFile=/dev/null", "-c", "core.quotePath=true",
+			"-c", "core.ignorecase=false", "-c", "core.precomposeUnicode=false")
+	}
+	env := []string{
+		"HOME=/dev/null", "XDG_CONFIG_HOME=/dev/null", "PATH=" + bin, "LC_ALL=C",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_TERMINAL_PROMPT=0", "GIT_NO_LAZY_FETCH=1", "GIT_ATTR_NOSYSTEM=1",
+		"GIT_ALLOW_PROTOCOL=", "GIT_OPTIONAL_LOCKS=0",
+		"GIT_AUTHOR_NAME=Maxxing", "GIT_AUTHOR_EMAIL=maxxing@example.invalid",
+		"GIT_COMMITTER_NAME=Maxxing", "GIT_COMMITTER_EMAIL=maxxing@example.invalid",
+	}
+	return gitPinOptions(append(argv, args...), cwd, env, stdin, 10000, cap)
+}
+
+func pinGit(store string) (*pinnedGit, error) {
+	return pinGitWith(store, osGitStorageFS{}, uint32(os.Getuid()), runCommand)
+}
+
+func pinGitWith(store string, fs gitStorageFS, owner uint32, run func(CommandOptions) (CommandResult, error)) (*pinnedGit, error) {
+	if !filepath.IsAbs(store) || filepath.Clean(store) != store || strings.ContainsRune(store, 0) || store == "/" {
+		return nil, fmt.Errorf("expected exact absolute repository path: %q", store)
+	}
+	root, err := exact(fs, store, "directory", owner)
+	if err != nil {
+		return nil, err
+	}
+	p := &pinnedGit{store: store, fs: fs, owner: owner, root: gitPinIdentity(root), run: run}
+	tip, baseline, err := p.gate()
+	if err != nil {
+		return nil, err
+	}
+	p.commit = tip
+	body, err := p.verified("commit", tip)
+	if err != nil {
+		return nil, err
+	}
+	treeID, _, _, err := commitBody(body)
+	if err != nil {
+		return nil, err
+	}
+	remaining := gitPinBudget
+	tree, err := treeEntries(treeID, func(id string) ([]byte, error) {
+		return p.object("tree", id)
+	}, &remaining)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyTreeLeaves(tree, func(id string) ([]byte, error) {
+		return p.object("blob", id)
+	}, &remaining); err != nil {
+		return nil, err
+	}
+	if err := p.unchanged(baseline); err != nil {
+		return nil, err
+	}
+	p.paths, p.blobs = gitPinTreeFiles(tree)
+	return p, nil
+}
+
+func (p *pinnedGit) git(config bool, args []string, stdin []byte) ([]byte, error) {
+	result, err := p.run(gitPinCommandOptions(p.store, config, args, stdin))
+	if err != nil {
+		return nil, err
+	}
+	cap := gitPinOutputCap
+	if config {
+		cap = gitPinConfigCap
+	}
+	return gitPinCapture(result, cap, args[0])
+}
+
+func (p *pinnedGit) gate() (tip, snapshot string, err error) {
+	root, err := exact(p.fs, p.store, "directory", p.owner)
+	if err != nil {
+		return "", "", err
+	}
+	if gitPinIdentity(root) != p.root {
+		return "", "", fmt.Errorf("repository identity changed")
+	}
+	_, before, err := inspectGitStore(p.store, p.fs, p.owner)
+	if err != nil {
+		return "", "", err
+	}
+	config, err := smallFile(p.fs, filepath.Join(p.store, "config"), gitPinConfigCap, p.owner)
+	if err != nil {
+		return "", "", err
+	}
+	output, err := p.git(true, []string{"config", "--file", "-", "--no-includes", "--null", "--list"}, config)
+	if err != nil {
+		return "", "", err
+	}
+	if err := configOkay(output); err != nil {
+		return "", "", err
+	}
+	tip, after, err := inspectGitStore(p.store, p.fs, p.owner)
+	if err != nil {
+		return "", "", err
+	}
+	if before != after {
+		return "", "", fmt.Errorf("repository changed during configuration inspection")
+	}
+	return tip, after, nil
+}
+
+func (p *pinnedGit) unchanged(baseline string) error {
+	_, snapshot, err := p.gate()
+	if err != nil {
+		return err
+	}
+	if snapshot != baseline {
+		return fmt.Errorf("repository changed during verified read")
+	}
+	return nil
+}
+
+func (p *pinnedGit) object(kind, id string) ([]byte, error) {
+	if err := oid(id); err != nil {
+		return nil, err
+	}
+	return p.git(false, []string{"cat-file", kind, id}, nil)
+}
+
+func (p *pinnedGit) verified(kind, id string) ([]byte, error) {
+	body, err := p.object(kind, id)
+	if err != nil {
+		return nil, err
+	}
+	return authenticate(kind, id, body)
+}
+
+func (p *pinnedGit) begin() (string, error) {
+	if !p.busy.CompareAndSwap(false, true) {
+		return "", fmt.Errorf("concurrent use of pinned transaction")
+	}
+	_, snapshot, err := p.gate()
+	if err != nil {
+		p.busy.Store(false)
+	}
+	return snapshot, err
+}
+
+func (p *pinnedGit) regularPaths() ([]string, error) {
+	if _, err := p.begin(); err != nil {
+		return nil, err
+	}
+	defer p.busy.Store(false)
+	return append([]string{}, p.paths...), nil
+}
+
+func (p *pinnedGit) readBlob(path string) ([]byte, error) {
+	baseline, err := p.begin()
+	if err != nil {
+		return nil, err
+	}
+	defer p.busy.Store(false)
+	id, ok := p.blobs[path]
+	if !ok {
+		return nil, fmt.Errorf("path is not a pinned regular file: %q", path)
+	}
+	body, err := p.verified("blob", id)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.unchanged(baseline); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+func gitPinAlnum(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+}
+
+func gitPinTrailerID(value string) bool {
+	if len(value) == 0 || len(value) > 256 || !gitPinAlnum(value[0]) {
+		return false
+	}
+	for i := 1; i < len(value); i++ {
+		b := value[i]
+		if !gitPinAlnum(b) && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *pinnedGit) completed(trailers map[string]string) (bool, error) {
+	expected := make(map[string]string, 3)
+	for _, key := range []string{"Goal-Id", "Ambition-Id", "Contract-Hash"} {
+		value := trailers[key]
+		valid := gitPinTrailerID(value)
+		if key == "Contract-Hash" {
+			valid = gitLowerHex(value, 64)
+		}
+		if !valid {
+			return false, fmt.Errorf("invalid contract trailer %s", key)
+		}
+		expected[key] = value
+	}
+	baseline, err := p.begin()
+	if err != nil {
+		return false, err
+	}
+	defer p.busy.Store(false)
+	queue := []string{p.commit}
+	seen := map[string]bool{p.commit: true}
+	remaining := gitPinBudget
+	for i := 0; i < len(queue); i++ {
+		body, err := p.verified("commit", queue[i])
+		if err != nil {
+			return false, err
+		}
+		if len(body) > remaining {
+			return false, fmt.Errorf("history byte limit exceeded")
+		}
+		remaining -= len(body)
+		_, parents, message, err := commitBody(body)
+		if err != nil {
+			return false, err
+		}
+		if err := p.unchanged(baseline); err != nil {
+			return false, err
+		}
+		output, err := p.git(false, []string{"interpret-trailers", "--parse", "--no-divider"}, message)
+		if err != nil {
+			return false, err
+		}
+		matched, err := trailerMatch(output, expected)
+		if err != nil {
+			return false, err
+		}
+		if err := p.unchanged(baseline); err != nil {
+			return false, err
+		}
+		if matched {
+			return true, nil
+		}
+		for _, parent := range parents {
+			if seen[parent] {
+				continue
+			}
+			if len(queue) == 4096 {
+				return false, fmt.Errorf("history commit limit exceeded")
+			}
+			seen[parent] = true
+			queue = append(queue, parent)
+		}
+	}
+	return false, nil
+}
