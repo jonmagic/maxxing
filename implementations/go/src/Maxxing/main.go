@@ -45,6 +45,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			return writeOutput(stdout, stderr, "PASS GoReviewFixture\n")
+		case "--fixture-go-inference":
+			if err := goInferenceFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoInferenceFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoInferenceFixture\n")
 		case "--fixture-go-command":
 			if err := goCommandFixture(); err != nil {
 				fmt.Fprintf(stderr, "GoCommandFixture: %v\n", err)
