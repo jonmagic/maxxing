@@ -329,9 +329,9 @@ extension NativeQueue {
         ("NativeCommand.swift", "cad89c05096c0bbb97cf98550047b6507fdb777b67c669efa52680928ece8232"),
         ("NativeFixtures.swift", "36f3b00a1e41a7cb2243e929a333ccd2bd4ef75905e48b56e44238dee361327c"),
         ("NativeGitFixture.swift", "dc651645e469da3d6b2b726ad2a296cc3c04d3d049e65d74919aca81776a161b"),
-        ("SwiftBridge.swift", "a31ef0392e7eb0038d7693ba80edbf8b03faf5f44658f684371464b1b29e11e8"),
-        ("SwiftCLI.swift", "778a47a24a23da6a7fa74bee2c693bbb74c5137459544c36c43461866fd32725"),
-        ("SwiftDispatch.swift", "2c99811c1b782d2e957629c234792a7e7365ced70867f202d5fad39f624103d2"),
+        ("SwiftBridge.swift", "cae95851f09c8447c785c265f8110f107741e7009f64063ab2f6b2a76d5110cc"),
+        ("SwiftCLI.swift", "1c0096b3b87f9f7da8797db7e350738b7e4e624bdca94bb65960f1b6ff623839"),
+        ("SwiftDispatch.swift", "a53887546739abbfb92c55629888ee2fc55d70cec967d5401a6b285fb4924134"),
     ].map { (path: project + "/" + $0.0, digest: $0.1) }
     static let protectedSources = pinnedSwiftSources.map(\.path)
 
@@ -552,7 +552,7 @@ extension NativeQueue {
                 (testBinary, [], "PASS SwiftGitFixture", trusted, true, nil),
                 (probe, [previous.path, sources[0]] + privatePaths.map(\.path) + aliases, "PASS SwiftGateIsolation", tree, false, nil),
                 (binary, ["--selfcheck-in-process"], expectedCandidateFixtures, tree, false, nil),
-                (binary, ["--help"], "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}", tree, false, nil)
+                (binary, ["--help"], "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>|status <bare-repo>}", tree, false, nil)
             ] + checks.map { (binary, $0.args, Optional($0.expectedOutput), tree, false, nil) }
             let processLimit = try gateProcessLimit(in: tree)
             func stdoutReserve(_ expected: String?) -> Int { expected.map { $0.utf8.count + 2 } ?? 0 }

@@ -10,6 +10,8 @@ case "$2" in
     fixture-review)
         if [ -f "$(dirname "$0")/omit-review-reason" ]; then
             printf '%s\n' '{"type":"assistant.message","data":{"model":"fixture-review","toolRequests":[],"content":"{\"accept\":true}"}}'
+        elif [ -f "$(dirname "$0")/decline-review" ]; then
+            printf '%s\n' '{"type":"assistant.message","data":{"model":"fixture-review","toolRequests":[],"content":"{\"accept\":false,\"reason\":\"Fixture declined.\"}"}}'
         else
             printf '%s\n' '{"type":"assistant.message","data":{"model":"fixture-review","toolRequests":[],"content":"{\"reason\":\"The candidate passed the fixture checks.\",\"accept\":true}"}}'
         fi

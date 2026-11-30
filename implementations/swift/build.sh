@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ $# != 2 ]]; then
-    echo 'Usage: bash implementations/swift/build.sh <source-directory> <output>' >&2
+if [[ $# != 2 && ( $# != 3 || ${3:-} != --debug ) ]]; then
+    echo 'Usage: bash implementations/swift/build.sh <source-directory> <output> [--debug]' >&2
     exit 2
 fi
 
@@ -11,6 +11,7 @@ mkdir -p "$(dirname "$2")"
 output=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
 tools=/Library/Developer/CommandLineTools
 compiler=("$tools/usr/bin/swiftc" -sdk "$tools/SDKs/MacOSX.sdk")
+if [[ $# == 3 ]]; then compiler+=(-g); fi
 sources=()
 entrypoints=()
 while IFS= read -r -d '' file; do

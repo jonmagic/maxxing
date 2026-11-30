@@ -20,6 +20,21 @@ enum NativeQueue {
         #endif
     }
 
+    static func status(repository input: URL) throws -> String {
+        #if os(macOS)
+        let repository = try physicalRepository(input)
+        let before = DirectoryIdentity(try checkRepository(repository))
+        let commit = try revision(repository, target + "^{commit}")
+        guard DirectoryIdentity(try checkRepository(repository)) == before,
+              try revision(repository, target) == commit else {
+            throw Failure("The dedicated Git target changed during status.")
+        }
+        return commit
+        #else
+        throw Failure("Local status requires the macOS Git adapter.")
+        #endif
+    }
+
     #if os(macOS)
     private struct Settings: Decodable {
         let openAiCallsPerDay: Int
@@ -90,13 +105,7 @@ enum NativeQueue {
             throw Failure("Live verification requires macOS sandbox-exec.")
         }
         _ = try securedTemporaryDirectory()
-        let requestedRepository = statePath(repository)
-        guard let resolved = realpath(requestedRepository.path, nil) else { throw Failure("Cannot resolve the target repository.") }
-        defer { free(resolved) }
-        let repository = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
-        guard repository.path.utf8.elementsEqual(requestedRepository.path.utf8) else {
-            throw Failure("The target repository path must use its physical spelling without symlinks.")
-        }
+        let repository = try physicalRepository(repository)
         let repositoryIdentity = try checkRepository(repository)
         let settings = try loadSettings(manifest)
         let gitRoot = DirectoryIdentity(repositoryIdentity)
@@ -118,6 +127,17 @@ enum NativeQueue {
             try land(goal, settings: settings, repository: repository, identity: repositoryIdentity,
                      state: state, evidence: evidence)
         }
+    }
+
+    private static func physicalRepository(_ input: URL) throws -> URL {
+        let requested = statePath(input)
+        guard let resolved = realpath(requested.path, nil) else { throw Failure("Cannot resolve the target repository.") }
+        defer { free(resolved) }
+        let repository = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+        guard repository.path.utf8.elementsEqual(requested.path.utf8) else {
+            throw Failure("The target repository path must use its physical spelling without symlinks.")
+        }
+        return repository
     }
 
     static func checkTrustedParents(of location: URL, label: String) throws {
