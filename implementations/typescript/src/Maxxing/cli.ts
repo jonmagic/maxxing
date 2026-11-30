@@ -2,8 +2,9 @@ const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-qu
 
 async function run(args: readonly string[]): Promise<number> {
   try {
-    const { runRepositoryLoop } = await import('./native_loop.ts');
-    return await runRepositoryLoop(args[1], args[2], args[3]);
+    // main.ts handles run so that each goal gets a launch token; reaching here means an indirect launch.
+    void args;
+    throw new Error('Queue requires a direct main.ts launch');
   } catch (error) {
     console.error(`Loop failed: ${error instanceof Error ? error.message : String(error)}`);
     return 1;

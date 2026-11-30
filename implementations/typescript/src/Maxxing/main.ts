@@ -202,6 +202,22 @@ async function main(args: string[]): Promise<number> {
     await runQueue(store, state, manifest, token);
     return 0;
   }
+  if (command === 'run') {
+    if (args.length !== 4 || store === undefined || state === undefined || manifest === undefined) {
+      console.error('Usage: maxxing-typescript run BARE_REPO STATE MANIFEST');
+      return 2;
+    }
+    const path = fileURLToPath(import.meta.url);
+    checkLaunchPath(path, process.argv[1]);
+    // Each goal the loop runs claims its own single-use launch token, issued only after this direct launch was checked.
+    const launch = () => {
+      const token = Object.freeze({});
+      pendingLaunch = { token, entry: { path, bytes: readFileSync(path) } };
+      return token;
+    };
+    const { runRepositoryLoop } = await import('./native_loop.ts');
+    return runRepositoryLoop(store, state, manifest, launch);
+  }
   const { dispatch } = await import('./cli.ts');
   return dispatch(args);
 }

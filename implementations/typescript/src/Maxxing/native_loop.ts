@@ -138,7 +138,7 @@ async function readMainLanded(repository: string, goalIds: ReadonlySet<string>):
   return landed;
 }
 
-export async function runRepositoryLoop(bareRepo: string, state: string, manifest: string): Promise<number> {
+export async function runRepositoryLoop(bareRepo: string, state: string, manifest: string, launch: () => object): Promise<number> {
   const repository = resolve(bareRepo);
   const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(manifest));
   const { goals, queue } = splitLoopManifest(parseJson(source));
@@ -151,7 +151,7 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
       readLanded: () => readMainLanded(repository, goalIds),
       async runGoal(id) {
         writeFileSync(path, singleGoalManifest(queue, id), { mode: 0o600 });
-        await runQueue(bareRepo, state, path);
+        await runQueue(bareRepo, state, path, launch());
       },
       reportFailure(id, error) {
         console.error(`Goal ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
