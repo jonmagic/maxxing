@@ -69,6 +69,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			return writeOutput(stdout, stderr, "PASS GoGitObjectsFixture\n")
+		case "--fixture-go-git-storage":
+			if err := goGitStorageFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoGitStorageFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoGitStorageFixture\n")
 		}
 	}
 	fmt.Fprint(stderr, usage)
