@@ -1,0 +1,99 @@
+import assert from 'node:assert/strict';
+import { parseFailures, recordFailure, runLoop } from './native_loop.ts';
+
+const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
+
+export async function validateLoopFailuresFixture(): Promise<void> {
+  const absent = Object.freeze(parseFailures(null));
+  assert.deepEqual(absent, {});
+  const once = Object.freeze(recordFailure(absent, '__proto__', 'original', false));
+  const short = 'x'.repeat(999);
+  assert.deepEqual(recordFailure(once, '__proto__', '\u{1f600}' + short, true),
+    { ['__proto__']: { count: 1, reason: short } });
+  assert.deepEqual(once, { ['__proto__']: { count: 1, reason: 'original' } });
+  assert.deepEqual(parseFailures(JSON.stringify(once)), once);
+  assert.deepEqual(parseFailures('{"max":{"count":9007199254740991,"reason":""}}'),
+    { max: { count: Number.MAX_SAFE_INTEGER, reason: '' } });
+
+  const ids = ['retry', 'miss'];
+  const goals = ids.map(id => goal(id));
+  const suffix = '\u00e9'.repeat(498) + '\u{1f600}';
+  assert.equal(Buffer.byteLength(suffix, 'utf8'), 1000);
+  const missing = 'goal did not land on main';
+  const first = { retry: { count: 1, reason: 'first' }, miss: { count: 1, reason: missing } };
+  const second = { retry: { count: 2, reason: suffix }, miss: { count: 2, reason: missing } };
+  const withoutRetry = { miss: second.miss };
+  const missFriction = { id: 'miss', reason: missing };
+  const both = [{ id: 'retry', reason: suffix }, missFriction];
+  const files = new Map<string, string>();
+  const readFailures = () => files.get('failures.json') ?? null;
+  const cases = [
+    ['first', ids, first, [{ retry: first.retry }, first], []],
+    ['prefix\u{1f600}' + suffix, ids, second, [{ retry: second.retry, miss: first.miss }, second], both],
+    ['must not dispatch', [], second, [], both],
+    [null, ['retry'], withoutRetry, [], [missFriction]],
+  ] as const;
+  for (const [index, [reason, expectedDispatches, saved, expectedWrites, friction]] of cases.entries()) {
+    if (reason === null) files.set('failures.json', JSON.stringify(withoutRetry));
+    const landed = new Set<string>();
+    const dispatches: string[] = [];
+    const writes: unknown[] = [];
+    let calls = 0;
+    assert.deepEqual(await runLoop(goals, {
+      readLanded: () => landed,
+      runGoal(id) {
+        dispatches.push(id);
+        if (id === 'retry') {
+          if (reason !== null) throw new Error(reason);
+          landed.add(id);
+        }
+      },
+      reportFailure() {},
+    }, {
+      objective: 'Refresh the guide',
+      reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'medium' },
+      manifestGoals: [],
+      readTip: () => String(index).repeat(40),
+      readTree: () => [],
+      readObjective: () => 'Refresh the guide',
+      async infer(_route, prompt) {
+        calls++;
+        assert.deepEqual(JSON.parse(prompt).friction, friction);
+        return '{"goals":[],"reason":"fixture"}';
+      },
+      now: () => 1000 + index * 600000,
+      readFailures,
+      readState(file) {
+        const raw = files.get(file);
+        return raw === undefined ? undefined : JSON.parse(raw);
+      },
+      writeState(file, value) {
+        const raw = JSON.stringify(value);
+        files.set(file, raw);
+        if (file === 'failures.json') writes.push(JSON.parse(raw));
+      },
+    }), { line: 'planned none: fixture', status: 1 });
+    assert.equal(calls, 1);
+    assert.deepEqual(dispatches, expectedDispatches);
+    assert.deepEqual(writes, expectedWrites);
+    assert.deepEqual(parseFailures(readFailures()), saved);
+  }
+
+  for (const raw of [
+    '{', 'null', '[]', '1', 'true', '"text"',
+    ...[null, [], 1, {}, { count: 1 }, { reason: '' }, { count: 1, reason: 7 }, { count: 1, reason: suffix + 'x' },
+      ...[0, -1, 1.5, '2', Number.MAX_SAFE_INTEGER + 1].map(count => ({ count, reason: '' })),
+    ].map(entry => JSON.stringify({ retry: entry })),
+  ]) {
+    files.set('failures.json', raw);
+    await assert.rejects(runLoop(goals, {
+      readLanded() { assert.fail('Read landing state after damaged failure state'); },
+      runGoal() { assert.fail('Dispatched after damaged failure state'); },
+      reportFailure() { assert.fail('Reported a goal failure without dispatch'); },
+    }, undefined, {
+      readFailures,
+      readState() { assert.fail('Read other state after damaged failure state'); },
+      writeState() { assert.fail('Wrote state after damaged failure state'); },
+    }), /Invalid failures\.json/);
+  }
+}
