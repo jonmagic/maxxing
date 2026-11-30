@@ -1,0 +1,24 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-5.3-codex", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "claude-sonnet-5.5", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-5.3-codex", "effort": "low" },
+  "goals": [
+    {
+      "id": "guide-typescript-health-ruby",
+      "ambitionId": "guide-refresh",
+      "title": "Use the standalone TypeScript health command from Ruby",
+      "body": "The Ruby predecessor still runs the TypeScript public selfcheck inside the per-command sandbox. TypeScript now has an offline queue selfcheck that needs to launch its own sandbox, so the Ruby gate fails with Operation not permitted before explicit checks on that revision. In NativeQueue.verify select split TypeScript health from the exact committed path implementations/typescript/src/Maxxing/queue_fixture.ts in paths (the pinned base regular paths), never from proposal writes, candidate source contents or failure fallback. Pass that Boolean to NativeTypeScriptGate.run as a split_health keyword defaulting to false. When true, run main.ts --fixture-trusted-health during the sandboxed selfcheck phase and require exactly PASS TypeScriptGitFixture using the existing newline policy. Otherwise preserve historical main.ts selfcheck and its two expected lines. Keep the existing sandbox, result kinds and production Ruby verification unchanged. Extend the existing --fixture-native-queue tests to show the same health choice in gate and health and that a candidate adding the companion file cannot choose the profile. Preserve all existing routes and fixtures. Use exact bounded disjoint edits to the two authorized source files.",
+      "editableFiles": [
+        "implementations/ruby/src/Maxxing/native_queue.rb",
+        "implementations/ruby/src/Maxxing/native_typescript_gate.rb"
+      ],
+      "contextFiles": [],
+      "checks": [
+        { "args": ["--fixture-native-queue"], "expectedOutput": "PASS RubyNativeQueue" }
+      ],
+      "language": "ruby"
+    }
+  ]
+}

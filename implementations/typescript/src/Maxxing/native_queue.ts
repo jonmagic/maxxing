@@ -12,8 +12,9 @@ import { isSourceGuidePath, isSourcePath, sourceProfiles } from './native_profil
 import type { SourceLanguage } from './native_profile.ts';
 import { pinGit } from './native_git.ts';
 import { runInference } from './native_inference.ts';
+import { guardRepair } from './native_repair.ts';
 import { reviewPrompt, reviewVerdict } from './native_review.ts';
-import { withQueueState } from './native_state.ts';
+import { withQueueState, type RepairState } from './native_state.ts';
 
 const entry = `${sourceProfiles.typescript.root}${sourceProfiles.typescript.entry}`;
 const executingEntry = fileURLToPath(new URL('./main.ts', import.meta.url));
@@ -21,7 +22,7 @@ const cap = 128 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 type Gate = Awaited<ReturnType<typeof runGate>>;
 type Attempt = { id: string; write(name: string, data: Buffer): unknown };
-type State = { reserve(limit: number): boolean | Promise<boolean>; newAttempt(): Attempt | Promise<Attempt> };
+type State = { reserve(limit: number): boolean | Promise<boolean>; newAttempt(): Attempt | Promise<Attempt>; repair?: RepairState };
 
 function requireThat(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -142,12 +143,22 @@ function display(text: string): string {
   return JSON.stringify(text).replace(/[^\x20-\x7e]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
+function gateRejection(results: Gate): string | undefined {
+  if (passed(results)) return;
+  const failure = results.find(result => !result.passed)!;
+  return `Deterministic gate rejected the candidate: ${JSON.stringify({
+    kind: failure.kind, args: failure.args, exitCode: failure.code,
+    stdout: failure.stdout.subarray(-2048).toString('utf8'),
+    stderr: failure.stderr.subarray(-2048).toString('utf8'),
+  })}`;
+}
+
 async function executeGoal<Context, Candidate>(retry: boolean, steps: {
   pinAndCheckReplay(): Promise<boolean>;
   replayGate(): Promise<boolean>;
   context(): Promise<Context>;
   build(context: Context, diagnostic: string | undefined, retrying: boolean): Promise<Candidate>;
-  gate(candidate: Candidate): Promise<boolean>;
+  gate(candidate: Candidate): Promise<string | undefined>;
   review(candidate: Candidate): Promise<{ approved: boolean; reason?: string }>;
   health(candidate: Candidate): Promise<void>;
   promote(candidate: Candidate): Promise<void>;
@@ -158,15 +169,18 @@ async function executeGoal<Context, Candidate>(retry: boolean, steps: {
   }
   const context = await steps.context();
   let diagnostic: string | undefined;
+  let finalReason: string | undefined;
   for (let round = 0; round < (retry ? 2 : 1); round++) {
     const candidate = await steps.build(context, diagnostic, round !== 0);
-    if (!await steps.gate(candidate)) {
-      diagnostic = 'Deterministic gate rejected the candidate; inspect the contract checks.';
+    diagnostic = await steps.gate(candidate);
+    if (diagnostic !== undefined) {
+      finalReason = 'Deterministic gate rejected the candidate';
       continue;
     }
     const verdict = await steps.review(candidate);
     if (verdict.approved !== true) {
       diagnostic = verdict.reason ?? 'Independent reviewer rejected the candidate.';
+      finalReason = diagnostic;
       report(`Review rejected: ${display(diagnostic)}`);
       continue;
     }
@@ -174,10 +188,10 @@ async function executeGoal<Context, Candidate>(retry: boolean, steps: {
     await steps.promote(candidate);
     return;
   }
-  throw new Error(`Candidate rejected: ${display(diagnostic ?? 'No accepted candidate')}`);
+  throw new Error(`Candidate rejected: ${display(finalReason ?? 'No accepted candidate')}`);
 }
 
-async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'openAiCallsPerDay' | 'openAiBuilder' | 'copilotBuilder'>,
+async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'openAiCallsPerDay' | 'openAiBuilder' | 'copilotBuilder' | 'claudeBuilder'>,
   retrying: boolean, prompt: string, verifyEntry: () => void, parseEdits: (raw: string) => Edits,
   infer = runInference, diagnose = (message: string) => console.error(message)): Promise<{ attempt: Attempt; edits: Edits }> {
   async function begin(): Promise<Attempt> {
@@ -202,6 +216,22 @@ async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'openAiCal
       }
     }
   }
+  if (retrying && queue.claudeBuilder) {
+    const attempt = await begin();
+    let raw: string | undefined;
+    try {
+      raw = await infer(queue.claudeBuilder, prompt);
+    } catch {
+      diagnose('Claude inference failed; switching to a fresh Copilot attempt');
+    }
+    if (raw !== undefined) {
+      try {
+        return { attempt, edits: parseEdits(raw) };
+      } catch {
+        diagnose('Claude proposal failed contract validation; switching to a fresh Copilot attempt');
+      }
+    }
+  }
   const attempt = await begin();
   return { attempt, edits: parseEdits(await infer(queue.copilotBuilder, prompt)) };
 }
@@ -213,6 +243,7 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
   const trustedEntry = await git.readBlob(entry);
   const verifyEntry = () => requireThat(trustedEntry.equals(launchedEntry) && trustedEntry.equals(readFileSync(executingEntry)), 'Executing entry does not match pinned main.ts');
   const trailers = { 'Goal-Id': identifier(goal.id), 'Contract-Hash': goalHash(goal), 'Ambition-Id': identifier(goal.ambitionId) };
+  const repair = guardRepair(state.repair, git.commit, trailers['Contract-Hash']);
   const revalidateReplay = async () => {
     const current = await pinGit(store, language);
     requireThat(current.commit === git.commit && (await current.readBlob(entry)).equals(trustedEntry) && await current.completed(trailers), 'Replay pin changed');
@@ -225,7 +256,7 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
     }
     return sources;
   };
-  type Candidate = { attempt: Attempt; tree: string; sources: ReadonlyMap<string, Buffer>; goalJson: string; gateJson?: string };
+  type Candidate = { attempt: Attempt; tree: string; sources: ReadonlyMap<string, Buffer>; goalJson: string; gateJson?: string; diff?: Buffer };
   await executeGoal(queue.retryFailedCandidate, {
     async pinAndCheckReplay() {
       verifyEntry();
@@ -270,14 +301,19 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
       return { attempt, tree, sources, goalJson: context.goalJson };
     },
     async gate(candidate) {
+      await repair?.check(candidate.tree, candidate.attempt);
+      candidate.diff = await git.diff(candidate.tree);
+      await candidate.attempt.write('candidate.diff', candidate.diff);
       const results = await snapshotGate(store, stateDirectory, candidate.sources, goal, trustedEntry);
       candidate.gateJson = evidence(results);
       await candidate.attempt.write('gate.json', Buffer.from(candidate.gateJson));
-      return passed(results);
+      const rejection = gateRejection(results);
+      if (rejection !== undefined) await repair?.reject(candidate.tree, candidate.attempt, rejection);
+      return rejection;
     },
     async review(candidate) {
-      const diff = await git.diff(candidate.tree);
-      await candidate.attempt.write('candidate.diff', diff);
+      const { diff } = candidate;
+      requireThat(diff !== undefined, 'Missing candidate diff');
       requireThat(candidate.gateJson !== undefined, 'Missing gate evidence');
       const gateJson = bounded(candidate.gateJson, 'Verbatim gate evidence');
       requireThat(diff.length + Buffer.byteLength(gateJson) <= cap, 'Diff and verbatim gate evidence exceed review context');
@@ -292,6 +328,7 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
         return { approved: true };
       }
       requireThat(verdict.approved === false && Object.keys(verdict).length === 2 && 'reason' in verdict && typeof verdict.reason === 'string' && verdict.reason.trim() && Buffer.byteLength(verdict.reason) <= 4096 && Buffer.from(verdict.reason).toString('utf8') === verdict.reason, 'Invalid independent rejection reason');
+      await repair?.reject(candidate.tree, candidate.attempt, JSON.stringify({ review: verdict.reason }));
       return { approved: false, reason: verdict.reason };
     },
     async health(candidate) {
@@ -346,21 +383,51 @@ export async function validateQueueFixture(): Promise<void> {
   assert.throws(() => checkStoragePaths('/store', '/state/queue', () => '/store', () => false), /not canonical/);
   assert.throws(() => checkStoragePaths('/store', '/state/queue', path => path === '/state' ? path : '/store', () => true), /not canonical/);
   await assert.rejects(() => runQueue('/store', '/state/queue', '/queue.json', {
-    path: executingEntry, bytes: readFileSync(executingEntry),
+    path: executingEntry, bytes: Buffer.alloc(0),
   }), /direct main.ts launch/);
 
-  const routes = {
-    openAiCallsPerDay: 1,
-    openAiBuilder: { provider: 'openai', model: 'openai-test', effort: 'low' } as const,
-    copilotBuilder: { provider: 'copilot', model: 'copilot-test', effort: 'low' } as const,
+  const builders = {
+    openai: { provider: 'openai', model: 'openai-test', effort: 'low' },
+    copilot: { provider: 'copilot', model: 'copilot-test', effort: 'low' },
+    claude: { provider: 'claude', model: 'claude-test', effort: 'medium' },
+  } as const;
+  const first = ['attempt-1', 'identity'];
+  const second = ['attempt-2', 'identity'];
+  const reserve = 'reserve:1';
+  const openAi = ['openai', 'parse:openai'];
+  const copilot = ['copilot', 'parse:copilot'];
+  const path = `${sourceProfiles.typescript.root}native_queue.ts`;
+  const goal = {
+    id: 'fixture', ambitionId: 'fixture', title: 'Fixture', language: 'typescript' as const,
+    body: 'Fixture', editableFiles: [path], contextFiles: [], checks: [],
   };
-  for (const outcome of ['available', 'exhausted', 'inference-error', 'invalid-proposal', 'retry', 'identity-error'] as const) {
+  const edit = { path, old: 'export const original = true;\n', new: 'export {};\n' };
+  const originals = new Map([[path, Buffer.from(edit.old)]]);
+  const valid = JSON.stringify({ edits: [edit] });
+  const malformed = JSON.stringify({ edits: [edit], note: 'extra' });
+  for (const [retrying, configured, reserved, failure, selected, expected] of [
+    [false, false, true, null, 'openai', [reserve, ...first, ...openAi]],
+    [false, false, false, null, 'copilot', [reserve, ...first, ...copilot]],
+    [false, false, true, 'openai', 'copilot', [reserve, ...first, 'openai',
+      'OpenAI inference failed; switching to a fresh Copilot attempt', ...second, ...copilot]],
+    [false, false, true, 'parse', 'copilot', [reserve, ...first, ...openAi,
+      'OpenAI proposal failed contract validation; switching to a fresh Copilot attempt', ...second, ...copilot]],
+    [true, false, true, null, 'copilot', [...first, ...copilot]],
+    [false, false, true, 'identity', null, [reserve, ...first]],
+    [false, true, true, null, 'openai', [reserve, ...first, ...openAi]],
+    [false, true, false, null, 'copilot', [reserve, ...first, ...copilot]],
+    [true, true, true, null, 'claude', [...first, 'claude', 'parse:claude']],
+    [true, true, true, 'claude', 'copilot', [...first, 'claude',
+      'Claude inference failed; switching to a fresh Copilot attempt', ...second, ...copilot]],
+    [true, true, true, 'malformed-claude', 'copilot', [...first, 'claude', 'parse:claude',
+      'Claude proposal failed contract validation; switching to a fresh Copilot attempt', ...second, ...copilot]],
+  ] as const) {
     const calls: string[] = [];
     let attempts = 0;
-    const state = {
-      reserve(limit: number) {
+    const state: State = {
+      reserve(limit) {
         calls.push(`reserve:${limit}`);
-        return outcome !== 'exhausted';
+        return reserved;
       },
       newAttempt() {
         const id = `attempt-${++attempts}`;
@@ -368,36 +435,41 @@ export async function validateQueueFixture(): Promise<void> {
         return { id, write() {} };
       },
     };
-    const choose = () => chooseProposal(state, routes, outcome === 'retry', 'contract', () => {
+    const routes = {
+      openAiCallsPerDay: 1, openAiBuilder: builders.openai, copilotBuilder: builders.copilot,
+      ...(configured ? { claudeBuilder: builders.claude } : {}),
+    };
+    const choose = () => chooseProposal(state, routes, retrying, 'contract', () => {
       calls.push('identity');
-      if (outcome === 'identity-error') throw new Error('identity changed');
+      if (failure === 'identity') throw new Error('identity changed');
     }, raw => {
+      if (failure === 'malformed-claude') {
+        calls.push(raw === malformed ? 'parse:claude' : 'parse:copilot');
+        return planEdits(goal, raw, originals);
+      }
       calls.push(`parse:${raw}`);
-      if (raw === 'openai' && outcome === 'invalid-proposal') throw new Error('invalid edit');
+      if (raw === 'openai' && failure === 'parse') throw new Error('invalid edit');
       return raw;
     }, async (route, prompt) => {
       assert.equal(prompt, 'contract');
+      assert.deepEqual(route, builders[route.provider]);
       calls.push(route.provider);
-      if (route.provider === 'openai' && outcome === 'inference-error') throw new Error('timeout');
+      if (route.provider === failure) throw new Error('timeout');
+      if (failure === 'malformed-claude') return route.provider === 'claude' ? malformed : valid;
       return route.provider;
-    }, () => {});
-    if (outcome === 'identity-error') {
+    }, message => calls.push(message));
+    if (selected === null) {
       await assert.rejects(choose, /identity changed/);
-      assert.deepEqual(calls, ['reserve:1', 'attempt-1', 'identity']);
-      continue;
+    } else {
+      const proposal = await choose();
+      if (failure === 'malformed-claude') {
+        assert.deepEqual(proposal.edits, new Map([[path, Buffer.from(edit.new)]]));
+      } else {
+        assert.equal(proposal.edits, selected);
+      }
+      assert.equal(proposal.attempt.id, expected.filter(call => call.startsWith('attempt-')).at(-1));
     }
-    const proposal = await choose();
-    const usedOpenAi = outcome !== 'exhausted' && outcome !== 'retry';
-    const acceptedOpenAi = outcome === 'available';
-    const selected = acceptedOpenAi ? 'openai' : 'copilot';
-    const selectedAttempt = usedOpenAi && !acceptedOpenAi ? 'attempt-2' : 'attempt-1';
-    assert.equal(proposal.edits, selected);
-    assert.equal(proposal.attempt.id, selectedAttempt);
-    assert.deepEqual(calls, [
-      ...(outcome === 'retry' ? [] : ['reserve:1']),
-      ...(usedOpenAi ? ['attempt-1', 'identity', 'openai', ...(outcome === 'inference-error' ? [] : ['parse:openai'])] : []),
-      ...(acceptedOpenAi ? [] : [selectedAttempt, 'identity', 'copilot', 'parse:copilot']),
-    ]);
+    assert.deepEqual(calls, expected);
   }
 
   const binary = Buffer.from([0, 255]);
@@ -426,19 +498,24 @@ export async function validateQueueFixture(): Promise<void> {
   assert.deepEqual(receipts.map((r: { exitCode: number | null; signal: string | null; stdout: string; stderr: string }) => [r.exitCode, r.signal, r.stdout, r.stderr]), [
     [7, null, 'AP8=', 'AP8='], [9, null, 'AP8=', 'AP8='], [null, 'SIGKILL', 'AP8=', 'AP8='],
   ]);
-  for (const outcome of ['replay', 'replay-gate', 'accept', 'gate', 'reject', 'review-error', 'health', 'cas', 'retry'] as const) {
+  for (const outcome of ['replay', 'replay-gate', 'accept', 'gate', 'reject', 'review-error', 'health', 'cas', 'retry', 'repair-gate'] as const) {
     const calls: string[] = [];
     const replay = outcome === 'replay' || outcome === 'replay-gate';
-    const go = () => executeGoal(outcome === 'retry', {
+    const retry = outcome === 'retry' || outcome === 'repair-gate';
+    const gateDiagnostic = 'Deterministic gate rejected the candidate: {"kind":"check","args":["--version"],"exitCode":7,"stdout":"\\u0000\ufffd","stderr":"\\u0000\ufffd"}';
+    const go = () => executeGoal(retry, {
       async pinAndCheckReplay() { calls.push('pin', 'identity', 'trailers'); return replay; },
       async replayGate() { calls.push('replay-gate'); return outcome !== 'replay-gate'; },
       async context() { calls.push('context'); },
       async build(_, diagnostic, retrying) {
-        if (retrying) assert.equal(diagnostic, 'fixture defect');
+        if (retrying) assert.equal(diagnostic, outcome === 'retry' ? 'fixture defect' : gateDiagnostic);
         calls.push('builder', 'stage');
         return retrying;
       },
-      async gate() { calls.push('gate'); return outcome !== 'gate'; },
+      async gate(retrying) {
+        calls.push('gate');
+        return gateRejection(outcome === 'gate' || (outcome === 'repair-gate' && !retrying) ? [testResults[0]] : [trustedReceipt]);
+      },
       async review(retrying) {
         calls.push('independent-review');
         if (outcome === 'review-error') throw new Error('invalid verdict');
@@ -447,18 +524,18 @@ export async function validateQueueFixture(): Promise<void> {
       async health() { calls.push('health'); if (outcome === 'health') throw new Error('health failed'); },
       async promote() { calls.push('cas'); if (outcome === 'cas') throw new Error('stale CAS'); calls.push('promoted'); },
     }, () => {});
-    if (outcome === 'replay' || outcome === 'accept' || outcome === 'retry') await go();
+    if (outcome === 'replay' || outcome === 'accept' || retry) await go();
     else if (outcome === 'replay-gate') await assert.rejects(go, /Replay gate rejected/);
     else await assert.rejects(go);
     const pinned = ['pin', 'identity', 'trailers'];
     const candidate = ['builder', 'stage', 'gate'];
     assert.deepEqual(calls, replay ? [...pinned, 'replay-gate'] : [
       ...pinned, 'context', ...candidate,
-      ...(outcome === 'gate' ? [] : ['independent-review']),
-      ...(outcome === 'retry' ? [...candidate, 'independent-review'] : []),
-      ...(['accept', 'health', 'cas', 'retry'].includes(outcome) ? ['health'] : []),
-      ...(['accept', 'cas', 'retry'].includes(outcome) ? ['cas'] : []),
-      ...(['accept', 'retry'].includes(outcome) ? ['promoted'] : []),
+      ...(outcome === 'gate' || outcome === 'repair-gate' ? [] : ['independent-review']),
+      ...(retry ? [...candidate, 'independent-review'] : []),
+      ...(retry || ['accept', 'health', 'cas'].includes(outcome) ? ['health'] : []),
+      ...(retry || ['accept', 'cas'].includes(outcome) ? ['cas'] : []),
+      ...(retry || outcome === 'accept' ? ['promoted'] : []),
     ]);
   }
 }

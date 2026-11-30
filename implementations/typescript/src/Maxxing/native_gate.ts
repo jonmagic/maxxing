@@ -13,7 +13,7 @@ const disk = '/usr/bin/hdiutil';
 const sandbox = '/usr/bin/sandbox-exec';
 const sourceLimit = 256 * 1024;
 const outputLimit = 64 * 1024;
-const selfcheckOutput = Buffer.from('PASS TypeScriptGitFixture\nselfcheck passed\n');
+const selfcheckOutput = Buffer.from('PASS TypeScriptGitFixture\n');
 const verifier = `
 import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
@@ -88,7 +88,7 @@ async function runSteps(syntax: Step[], checks: Step[], execute: (step: Step) =>
     return passed;
   }
   for (const step of syntax) await run(step);
-  if (results.every(result => result.passed) && await run({ kind: 'selfcheck', args: ['selfcheck'] })) {
+  if (results.every(result => result.passed) && await run({ kind: 'selfcheck', args: ['--fixture-trusted-health'] })) {
     for (const step of checks) await run(step);
   }
   return results;
@@ -517,7 +517,7 @@ export async function validateGateFixture(): Promise<void> {
     calls.push(step.args[0]);
     return { ...ok, stdout: step.kind === 'selfcheck' ? selfcheckOutput : Buffer.from(step.kind === 'check' ? 'ok\r\n' : '') };
   });
-  assert.deepEqual(calls, [sourceRoot + 'a.ts', sourceRoot + 'z.ts', 'selfcheck', '--version']);
+  assert.deepEqual(calls, [sourceRoot + 'a.ts', sourceRoot + 'z.ts', '--fixture-trusted-health', '--version']);
   assert.deepEqual(results.map(result => result.kind), ['syntax', 'syntax', 'selfcheck', 'check']);
   assert.ok(results.every(result => result.passed));
   assert.equal((await runSteps(syntax, checks, async () => ({ ...ok, code: 1 }))).length, 2);

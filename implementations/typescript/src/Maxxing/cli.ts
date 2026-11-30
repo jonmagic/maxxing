@@ -1,9 +1,170 @@
-const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST';
+const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | run BARE_REPO STATE MANIFEST [--watch] | run-target BARE_REPO STATE MANIFEST SETTINGS [--watch] | status BARE_REPO | pull BARE_REPO STATE SETTINGS REMOTE | push BARE_REPO STATE SETTINGS REMOTE | intake OWNER/REPO ISSUE SETTINGS EDITABLE_PATH...';
 
-export function dispatch(args: readonly string[]): number {
+async function run(args: readonly string[]): Promise<number> {
+  try {
+    // main.ts handles run so that each goal gets a launch token; reaching here means an indirect launch.
+    void args;
+    throw new Error('Queue requires a direct main.ts launch');
+  } catch (error) {
+    console.error(`Loop failed: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+async function runTarget(args: readonly string[]): Promise<number> {
+  try {
+    const { runTargetLoop } = await import('./native_target_loop.ts');
+    const run = () => runTargetLoop(args[1], args[2], args[3], args[4]);
+    if (args[5] !== '--watch') return await run();
+    const { watchRepository } = await import('./native_loop.ts');
+    return await watchRepository(run);
+  } catch (error) {
+    console.error(`Target queue failed: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
+
+async function status(repository: string): Promise<number> {
+  try {
+    const { pinGit } = await import('./native_git.ts');
+    const { commit } = await pinGit(repository);
+    console.log(`main ${commit}`);
+    return 0;
+  } catch {
+    console.error('Status unavailable: invalid or unavailable bare repository');
+    return 1;
+  }
+}
+
+export function dispatch(args: readonly string[]): number | Promise<number> {
   if (args.length === 1 && (args[0] === '--help' || args[0] === 'help')) {
     console.log(usage);
     return 0;
+  }
+  if (args.length === 1 && args[0] === '--version') {
+    console.log('maxxing-typescript 0.1.0');
+    return 0;
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-planner') {
+    return import('./native_planner.ts').then(({ validatePlannerFixture }) => {
+      validatePlannerFixture();
+      console.log('PASS TypeScriptNativePlanner');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-planner-pass') {
+    return import('./native_planner_pass_check.ts').then(({ validatePlannerPassFixture }) => {
+      validatePlannerPassFixture();
+      console.log('PASS TypeScriptNativePlannerPass');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-loop') {
+    return import('./native_loop_check.ts').then(async ({ validateLoopFixture }) => {
+      await validateLoopFixture();
+      console.log('PASS TypeScriptNativeLoop');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-scheduler') {
+    return import('./native_scheduler_check.ts').then(({ validateSchedulerFixture }) => {
+      validateSchedulerFixture();
+      console.log('PASS TypeScriptNativeScheduler');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-target') {
+    return import('./native_target_check.ts').then(({ validateTargetFixture }) => {
+      validateTargetFixture();
+      console.log('PASS TypeScriptNativeTarget');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-target-gate') {
+    return import('./native_target_gate_check.ts').then(async ({ validateTargetGateFixture }) => {
+      await validateTargetGateFixture();
+      console.log('PASS TypeScriptNativeTargetGate');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-target-git') {
+    return import('./native_target_git_check.ts').then(async ({ validateTargetGitFixture }) => {
+      await validateTargetGitFixture();
+      console.log('PASS TypeScriptNativeTargetGit');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-target-manifest') {
+    return import('./native_target_manifest_check.ts').then(({ validateTargetManifestFixture }) => {
+      validateTargetManifestFixture();
+      console.log('PASS TypeScriptNativeTargetManifest');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-target-queue') {
+    return import('./native_target_queue_check.ts').then(async ({ validateTargetQueueFixture }) => {
+      await validateTargetQueueFixture();
+      console.log('PASS TypeScriptNativeTargetQueue');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-workspace-builder') {
+    return import('./native_workspace_builder_check.ts').then(async ({ validateWorkspaceBuilderFixture }) => {
+      await validateWorkspaceBuilderFixture();
+      console.log('PASS TypeScriptWorkspaceBuilderIsolation');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-rollback') {
+    return import('./native_rollback_check.ts').then(async ({ validateRollbackFixture }) => {
+      await validateRollbackFixture();
+      console.log('PASS TypeScriptRollbackAndReplay');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-watchdog') {
+    return import('./native_watchdog_check.ts').then(async ({ validateWatchdogFixture }) => {
+      await validateWatchdogFixture();
+      console.log('PASS TypeScriptWatchdogGrandchildCleanup');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-repair') {
+    return import('./native_repair_check.ts').then(async ({ validateRepairFixture }) => {
+      await validateRepairFixture();
+      console.log('PASS TypeScriptRepairStallAndOscillation');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-exchange') {
+    return import('./native_exchange_check.ts').then(async ({ validateExchangeFixture }) => {
+      await validateExchangeFixture();
+      console.log('PASS TypeScriptSafeSyncAndIssueIntake');
+      return 0;
+    });
+  }
+  if (args.length === 4 && args[0] === 'run') {
+    return run(args);
+  }
+  if ((args.length === 5 || args.length === 6 && args[5] === '--watch') && args[0] === 'run-target') {
+    return runTarget(args);
+  }
+  const [command, first, second, third, fourth] = args;
+  if (args.length === 5 && (command === 'pull' || command === 'push')) {
+    return import('./native_remote_sync.ts').then(async ({ syncTarget }) => {
+      const result = await syncTarget(command, first, second, third, fourth);
+      console.log(`${result.moved ? command : 'already in sync'} ${result.commit}`);
+      return 0;
+    });
+  }
+  if (args.length >= 5 && command === 'intake') {
+    return import('./native_issue_intake.ts').then(async ({ intakeIssue }) => {
+      console.log(JSON.stringify(await intakeIssue(first, second, third, args.slice(4)), null, 2));
+      return 0;
+    });
+  }
+  if (args.length === 2 && args[0] === 'status') {
+    return status(args[1]);
   }
   console.error(usage);
   return 2;

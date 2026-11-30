@@ -1,0 +1,19 @@
+{
+  "openAiCallsPerDay": 0,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-5.3-codex", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "claude-sonnet-5.5", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-5.3-codex", "effort": "low" },
+  "goals": [
+    {
+      "id": "guide-review-swift",
+      "ambitionId": "guide-refresh",
+      "title": "Require a reasoned independent review verdict in Swift",
+      "body": "In NativeQueue.swift, change the new reviewer prompt and the parser used to authorize landing. Require a single JSON object with exactly two members in either order: accept (a JSON boolean, never a number) and reason (a nonblank string). Use the existing strictJSONObject and CFBoolean type check to preserve rejection of duplicate keys, escaped duplicates and trailing text. Keep the raw review receipt and the distinction between a valid negative decision with its reason and malformed input with a generic error. An old reply shape or any missing, extra, invalid or blank field must fail before health and ref advancement. Preserve the reviewer input envelope and historical replay. The operator-owned integration fixture will exercise this protocol against the rebuilt native runner. Leave fixture sources and other behavior unchanged.",
+      "editableFiles": ["implementations/swift/src/Maxxing/NativeQueue.swift"],
+      "contextFiles": [],
+      "checks": [
+        { "args": ["--version"], "expectedOutput": "maxxing-swift 0.1.0" }
+      ]
+    }
+  ]
+}

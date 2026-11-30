@@ -1,19 +1,29 @@
 # Ruby implementation
 
-Run the selfcheck from the repository root with the macOS system Ruby and Command Line Tools. It uses a disposable Git repository.
+Run the selfcheck from the repository root with the macOS system Ruby, Command Line Tools, `sandbox-exec`, and `hdiutil`.
 
 ```sh
 /usr/bin/ruby --disable=gems -c implementations/ruby/src/Maxxing/main.rb
 /usr/bin/ruby --disable=gems implementations/ruby/src/Maxxing/main.rb selfcheck
 ```
 
-Look for `selfcheck passed`. For a live queue, supply a dedicated local bare repository with committed Ruby source, its separate state directory, and a Ruby queue manifest. Have the provider CLIs for the selected routes authenticated on PATH.
+Look for `selfcheck passed`. It uses disposable Git repositories and local fixture providers, so it needs no AI account. The real queue lands a change, rejects malformed and negative reviews, and recovers after an abrupt shutdown or removal of local state.
+
+For a live queue, supply a dedicated local bare repository with committed Ruby source, its separate state directory, and a Ruby queue manifest. Have the provider CLIs for the selected routes authenticated on PATH.
 
 ```sh
 /usr/bin/ruby --disable=gems implementations/ruby/src/Maxxing/main.rb run-queue BARE_TARGET STATE_DIRECTORY QUEUE_JSON
 ```
 
 Replace the three placeholders with your paths. The [first queue walkthrough](../../docs/first-queue.md) shows how to create a target, read the commit trailers, and find the evidence. The [engine map](../../docs/engine-map.md) links to the Ruby implementation, and the [Ruby agent guide](AGENTS.md) covers source layout and fixture boundaries.
+
+## Check the local target
+
+Point `status` at your bare target. It prints `main <commit-id>` using local Git and needs no provider credentials or state directory.
+
+```sh
+/usr/bin/ruby --disable=gems implementations/ruby/src/Maxxing/main.rb status BARE_TARGET
+```
 
 ## Bootstrapping history
 

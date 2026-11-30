@@ -1,0 +1,448 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"reflect"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const pinCheckConfig = "[core]\n\tbare = true\n\trepositoryformatversion = 0\n"
+const pinCheckCanonical = "core.bare\ntrue\x00core.repositoryformatversion\n0\x00"
+
+type pinCheckStep struct {
+	event      string
+	args       []string
+	in, out    []byte
+	change     func() error
+	failure    error
+	resultEdit func(*CommandResult)
+}
+
+type pinCheckFS struct {
+	backing                *stFS
+	config                 string
+	ref, root, description string
+	steps                  []pinCheckStep
+	bad                    error
+	stats                  int
+}
+
+func newPinCheck(tip, config string) *pinCheckFS {
+	f := &pinCheckFS{backing: stStore(), config: config, ref: "pin-main"}
+	f.backing.put("pin-config", false, config)
+	f.backing.put(f.ref, false, tip+"\n")
+	f.backing.put("pin-description", false, "snapshot change\n")
+	return f
+}
+
+func (f *pinCheckFS) storage(path string) string {
+	switch path {
+	case stPath(""):
+		return stPath(f.root)
+	case stPath("config"):
+		return stPath("pin-config")
+	case stPath("refs/heads/main"):
+		return stPath(f.ref)
+	case stPath("description"):
+		return stPath("pin-description")
+	default:
+		return path
+	}
+}
+
+func (f *pinCheckFS) Lstat(path string) (gitStorageStat, error) {
+	f.stats++
+	return f.backing.Lstat(f.storage(path))
+}
+
+func (*pinCheckFS) PhysicalPath(path string) (string, error) { return path, nil }
+
+func (f *pinCheckFS) Open(path string, flags int) (gitStorageFile, error) {
+	if path == stPath("config") {
+		if _, err := f.next("config file"); err != nil {
+			return nil, err
+		}
+	}
+	return f.backing.Open(f.storage(path), flags)
+}
+
+func (f *pinCheckFS) ReadDir(path string, visit func(string) error) error {
+	var names []string
+	switch path {
+	case stPath(""):
+		if _, err := f.next("scan"); err != nil {
+			return err
+		}
+		names = []string{"HEAD", "config", "objects", "refs"}
+		if f.description != "" {
+			names = append(names, "description")
+		}
+	case stPath("refs"):
+		names = []string{"heads"}
+	case stPath("refs/heads"):
+		names = []string{"main"}
+	case stPath("objects"):
+	default:
+		return fmt.Errorf("unexpected storage directory %q", path)
+	}
+	for _, name := range names {
+		if err := visit(name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (f *pinCheckFS) next(event string) (pinCheckStep, error) {
+	if len(f.steps) == 0 || f.steps[0].event != event {
+		want := "end of script"
+		if len(f.steps) != 0 {
+			want = f.steps[0].event
+		}
+		f.bad = fmt.Errorf("expected %s, got %s", want, event)
+		return pinCheckStep{}, f.bad
+	}
+	step := f.steps[0]
+	f.steps = f.steps[1:]
+	return step, nil
+}
+
+func (f *pinCheckFS) invoke(o CommandOptions) (CommandResult, error) {
+	step, err := f.next("command")
+	if err != nil {
+		return CommandResult{}, err
+	}
+	argv := []string{"/Library/Developer/CommandLineTools/usr/bin/git", "--no-replace-objects"}
+	cwd, cap := "/", 16384
+	if step.args[0] != "config" {
+		cwd, cap = stPath(""), 8388608
+		argv = append(argv, strings.Fields("--git-dir="+cwd+" -c core.hooksPath=/dev/null -c commit.gpgSign=false -c core.attributesFile=/dev/null -c core.quotePath=true -c core.ignorecase=false -c core.precomposeUnicode=false")...)
+	}
+	env := strings.Fields(`HOME=/dev/null XDG_CONFIG_HOME=/dev/null PATH=/Library/Developer/CommandLineTools/usr/bin LC_ALL=C
+		GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1
+		GIT_ATTR_NOSYSTEM=1 GIT_ALLOW_PROTOCOL= GIT_OPTIONAL_LOCKS=0 GIT_AUTHOR_NAME=Maxxing GIT_AUTHOR_EMAIL=maxxing@example.invalid
+		GIT_COMMITTER_NAME=Maxxing GIT_COMMITTER_EMAIL=maxxing@example.invalid`)
+	fields := gitPinOptionFields(&o)
+	envOK := reflect.DeepEqual(fields[2].Interface(), env)
+	if fields[2].Kind() == reflect.Map {
+		want := make(map[string]string)
+		for _, item := range env {
+			key, value, _ := strings.Cut(item, "=")
+			want[key] = value
+		}
+		envOK = reflect.DeepEqual(fields[2].Interface(), want)
+	}
+	ms := uint64(10000)
+	if fields[4].Type() == reflect.TypeOf(time.Duration(0)) {
+		ms = uint64(10 * time.Second)
+	}
+	if !reflect.DeepEqual(fields[0].Interface(), append(argv, step.args...)) || fields[1].String() != cwd ||
+		!envOK || !reflect.DeepEqual(fields[3].Bytes(), step.in) || gitPinNumber(fields[4]) != ms || gitPinNumber(fields[5]) != uint64(cap) {
+		f.bad = fmt.Errorf("wrong Git options for %v (argv=%v cwd=%q stdin=%d bytes timeout=%d cap=%d environment matches=%t)",
+			step.args, fields[0].Interface(), fields[1].String(), fields[3].Len(), gitPinNumber(fields[4]), gitPinNumber(fields[5]), envOK)
+		return CommandResult{}, f.bad
+	}
+	if step.change != nil {
+		if err := step.change(); err != nil {
+			f.bad = err
+			return CommandResult{}, err
+		}
+	}
+	result := classifyCommand("", 0)
+	gitPinResultFields(&result)[3].SetBytes(step.out)
+	if step.resultEdit != nil {
+		step.resultEdit(&result)
+	}
+	return result, step.failure
+}
+
+func (f *pinCheckFS) command(in, out []byte, args ...string) *pinCheckStep {
+	f.steps = append(f.steps, pinCheckStep{event: "command", args: args, in: in, out: out})
+	return &f.steps[len(f.steps)-1]
+}
+
+func (f *pinCheckFS) configCall(out []byte) *pinCheckStep {
+	f.steps = append(f.steps, pinCheckStep{event: "scan"}, pinCheckStep{event: "config file"})
+	return f.command([]byte(f.config), out, "config", "--file", "-", "--no-includes", "--null", "--list")
+}
+
+func (f *pinCheckFS) gate() {
+	f.configCall([]byte(pinCheckCanonical))
+	f.steps = append(f.steps, pinCheckStep{event: "scan"})
+}
+
+func (f *pinCheckFS) change() error { f.description = "present"; return nil }
+
+func (f *pinCheckFS) pin(path string) (*pinnedGit, error) {
+	stat, err := f.backing.Lstat(stPath(""))
+	if err != nil {
+		return nil, err
+	}
+	owner := uint32(gitPinNumber(gitPinField(reflect.ValueOf(stat), "uid", "owner")))
+	return pinGitWith(path, f, owner, f.invoke)
+}
+
+func (f *pinCheckFS) finish(label string, err error, want string) error {
+	switch {
+	case f.bad != nil:
+		return fmt.Errorf("%s: %w", label, f.bad)
+	case len(f.steps) != 0:
+		return fmt.Errorf("%s: expected %s next, got %v", label, f.steps[0].event, err)
+	case want == "" && err != nil:
+		return fmt.Errorf("%s: %w", label, err)
+	case want != "" && (err == nil || !strings.Contains(err.Error(), want)):
+		return fmt.Errorf("%s: expected %q, got %v", label, want, err)
+	}
+	return nil
+}
+
+type pinCheckObject struct {
+	kind, id      string
+	body, message []byte
+}
+
+func pinCheckObjectOf(kind string, body []byte) pinCheckObject {
+	return pinCheckObject{kind: kind, id: digest(kind, body), body: body}
+}
+
+func pinCheckCommit(tree string, size int, parents ...string) pinCheckObject {
+	header := "tree " + tree + "\n"
+	for _, parent := range parents {
+		header += "parent " + parent + "\n"
+	}
+	header += "author A <a@example.invalid> 1 +0000\ncommitter A <a@example.invalid> 1 +0000\n\n"
+	const message = "subject\n\nAcked-by:  Jane\n \tDoe\n---"
+	body := []byte(header + message)
+	if size > len(body) {
+		body = bytes.Repeat([]byte{'x'}, size)
+		copy(body, header+message)
+	}
+	object := pinCheckObjectOf("commit", body)
+	object.message = body[len(header):]
+	return object
+}
+
+func (f *pinCheckFS) object(o pinCheckObject) *pinCheckStep {
+	return f.command(nil, o.body, "cat-file", o.kind, o.id)
+}
+
+func (f *pinCheckFS) planPin(objects ...pinCheckObject) {
+	f.gate()
+	for _, o := range objects {
+		f.object(o)
+	}
+	f.gate()
+}
+
+func pinCheckFailures() error {
+	tree := pinCheckObjectOf("tree", nil)
+	tip := pinCheckCommit(tree.id, 0)
+	f := newPinCheck(tip.id, pinCheckConfig)
+	for _, path := range []string{"relative", "/", stPath("") + "/", stPath("") + "/../bare", stPath("") + "\x00"} {
+		_, err := f.pin(path)
+		if check := f.finish("path "+path, err, "absolute repository path"); check != nil {
+			return check
+		}
+	}
+	if f.stats != 0 {
+		return errors.New("invalid paths accessed repository storage")
+	}
+	sentinel := errors.New("scripted runner failure")
+	for _, tc := range []struct {
+		name, want string
+		script     func(*pinCheckFS)
+	}{
+		{"runner error", sentinel.Error(), func(f *pinCheckFS) { f.configCall(nil).failure = sentinel }},
+		{"exit code", "git config failed", func(f *pinCheckFS) {
+			f.configCall(nil).resultEdit = func(r *CommandResult) { *r = classifyCommand("", syscall.WaitStatus(7<<8)) }
+		}},
+		{"termination", "git config failed", func(f *pinCheckFS) {
+			f.configCall(nil).resultEdit = func(r *CommandResult) { gitPinResultFields(r)[0].SetString("timeout") }
+		}},
+		{"signal on otherwise successful exit", "git config failed", func(f *pinCheckFS) {
+			f.configCall(nil).resultEdit = func(r *CommandResult) {
+				signal := classifyCommand("", syscall.WaitStatus(syscall.SIGTERM))
+				gitPinResultFields(r)[2].Set(gitPinResultFields(&signal)[2])
+			}
+		}},
+		{"stderr", "git config failed", func(f *pinCheckFS) {
+			f.configCall(nil).resultEdit = func(r *CommandResult) { gitPinResultFields(r)[4].SetBytes([]byte("warning")) }
+		}},
+		{"config output cap", "git config failed", func(f *pinCheckFS) { f.configCall(make([]byte, 16384)) }},
+		{"object output cap", "git cat-file failed", func(f *pinCheckFS) { f.gate(); f.object(tip).out = make([]byte, 8388608) }},
+		{"invalid config", "config", func(f *pinCheckFS) { f.configCall([]byte(pinCheckCanonical + "core.worktree\n/x\x00")) }},
+		{"within gate", "configuration inspection", func(f *pinCheckFS) { f.gate(); f.steps[2].change = f.change }},
+		{"pin closing checkpoint", "verified read", func(f *pinCheckFS) { f.planPin(tip, tree); f.steps[5].change = f.change }},
+		{"commit authentication", "hash mismatch", func(f *pinCheckFS) { f.gate(); f.object(tip).out = []byte("bad") }},
+		{"commit parsing", "commit", func(f *pinCheckFS) {
+			bad := pinCheckObjectOf("commit", []byte("not a commit"))
+			f.backing.put(f.ref, false, bad.id+"\n")
+			f.gate()
+			f.object(bad)
+		}},
+		{"tree authentication", "hash mismatch", func(f *pinCheckFS) { f.gate(); f.object(tip); f.object(tree).out = []byte("bad") }},
+	} {
+		f := newPinCheck(tip.id, pinCheckConfig)
+		tc.script(f)
+		p, err := f.pin(stPath(""))
+		if check := f.finish(tc.name, err, tc.want); check != nil {
+			return check
+		}
+		if p != nil || tc.name == "runner error" && !errors.Is(err, sentinel) {
+			return fmt.Errorf("%s: failed pin returned a pin or lost the runner error", tc.name)
+		}
+	}
+	for _, size := range []int{16384, 16385} {
+		f := newPinCheck(tip.id, pinCheckConfig+strings.Repeat("#", size-len(pinCheckConfig)))
+		want := ""
+		if size == 16384 {
+			f.planPin(tip, tree)
+		} else {
+			f.steps = append(f.steps, pinCheckStep{event: "scan"})
+			want = "oversized"
+		}
+		_, err := f.pin(stPath(""))
+		if check := f.finish(fmt.Sprintf("config input size %d", size), err, want); check != nil {
+			return check
+		}
+	}
+	return nil
+}
+
+func pinCheckFiles() error {
+	a := pinCheckObjectOf("blob", []byte{'a', 0, 255, '\n'})
+	b := pinCheckObjectOf("blob", []byte("executable\n"))
+	sub := pinCheckObjectOf("tree", gitFixtureRecord("100755", "z", b.id))
+	root := pinCheckObjectOf("tree", bytes.Join([][]byte{
+		gitFixtureRecord("100644", "a.c", a.id), gitFixtureRecord("40000", "a", sub.id), gitFixtureRecord("100644", "z", a.id),
+	}, nil))
+	tip := pinCheckCommit(root.id, 0)
+	f := newPinCheck(tip.id, pinCheckConfig)
+	f.gate()
+	for _, o := range []pinCheckObject{tip, root, sub, a} {
+		f.object(o)
+	}
+	f.object(b).out = a.body
+	_, err := f.pin(stPath(""))
+	if err := f.finish("pin authenticates leaves", err, "hash mismatch"); err != nil {
+		return err
+	}
+	f.planPin(tip, root, sub, a, b)
+	p, err := f.pin(stPath(""))
+	if err := f.finish("pin tree with shared leaf", err, ""); err != nil {
+		return err
+	}
+	if p == nil || p.commit != tip.id {
+		return errors.New("pin did not retain the inspected tip")
+	}
+	f.root = "objects"
+	_, err = p.regularPaths()
+	if err := f.finish("root identity", err, "identity changed"); err != nil {
+		return err
+	}
+	f.root = ""
+	f.ref, f.description = "pin-new-tip", "present"
+	f.backing.put(f.ref, false, strings.Repeat("a", 40)+"\n")
+	f.gate()
+	paths, err := p.regularPaths()
+	if err := f.finish("regular paths", err, ""); err != nil {
+		return err
+	}
+	if strings.Join(paths, ",") != "a.c,a/z,z" {
+		return fmt.Errorf("regular path order: got %q", paths)
+	}
+	paths[0] = "changed"
+	for _, path := range []string{"missing", "A.C", "a", "a/../a.c", "z/"} {
+		f.gate()
+		data, err := p.readBlob(path)
+		if check := f.finish("read "+path, err, "not a pinned regular file"); check != nil {
+			return check
+		}
+		if data != nil {
+			return fmt.Errorf("rejected path %q returned bytes", path)
+		}
+	}
+	for _, tc := range []struct{ label, want string }{
+		{"unauthenticated", "hash mismatch"}, {"snapshot changed", "verified read"}, {"fresh baseline", ""},
+	} {
+		f.gate()
+		step := f.object(a)
+		switch tc.label {
+		case "unauthenticated":
+			step.out = b.body
+		case "snapshot changed":
+			step.change = func() error { f.description = ""; return nil }
+			f.gate()
+		default:
+			step.change = func() error {
+				_, one := p.regularPaths()
+				_, two := p.readBlob("a.c")
+				_, three := p.completed(pinCheckExpected())
+				for _, err := range []error{one, two, three} {
+					if err == nil || !strings.Contains(err.Error(), "concurrent") {
+						return fmt.Errorf("overlap was not rejected: %v", err)
+					}
+				}
+				return nil
+			}
+			f.gate()
+		}
+		data, err := p.readBlob("a.c")
+		if check := f.finish(tc.label, err, tc.want); check != nil {
+			return check
+		}
+		if tc.want == "" && !bytes.Equal(data, a.body) || tc.want != "" && data != nil {
+			return fmt.Errorf("%s: unexpected blob bytes %x", tc.label, data)
+		}
+	}
+	f.gate()
+	paths, err = p.regularPaths()
+	if err == nil && strings.Join(paths, ",") != "a.c,a/z,z" {
+		err = fmt.Errorf("path list changed to %q", paths)
+	}
+	return f.finish("guard release after successful read", err, "")
+}
+
+func pinCheckBudget(delta int) error {
+	data := bytes.Repeat([]byte{'b'}, 8388607)
+	placeholder := gitFixtureRecord("100644", "a", digest("blob", nil))
+	dirBytes := 5 * len(placeholder)
+	rootBytes := len(gitFixtureRecord("40000", "d", digest("tree", nil)))
+	objects := make([]pinCheckObject, 5)
+	var body []byte
+	for i, size := range []int{8388607, 8388606, 8388605, 8387584, 1030 - dirBytes - rootBytes + delta} {
+		objects[i] = pinCheckObjectOf("blob", data[:size])
+		body = append(body, gitFixtureRecord("100644", string(rune('a'+i)), objects[i].id)...)
+	}
+	dir := pinCheckObjectOf("tree", body)
+	root := pinCheckObjectOf("tree", gitFixtureRecord("40000", "d", dir.id))
+	tip := pinCheckCommit(root.id, 0)
+	f := newPinCheck(tip.id, pinCheckConfig)
+	f.gate()
+	for _, o := range append([]pinCheckObject{tip, root, dir}, objects...) {
+		f.object(o)
+	}
+	want := "object-byte budget"
+	if delta == 0 {
+		f.gate()
+		want = ""
+	}
+	_, err := f.pin(stPath(""))
+	return f.finish(fmt.Sprintf("shared tree/blob budget +%d", delta), err, want)
+}
+
+func goGitPinFixture() error {
+	for _, check := range []func() error{
+		pinCheckFailures, pinCheckFiles, func() error { return pinCheckBudget(0) },
+		func() error { return pinCheckBudget(1) }, pinCheckHistory, pinCheckHistoryLimits,
+	} {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return nil
+}

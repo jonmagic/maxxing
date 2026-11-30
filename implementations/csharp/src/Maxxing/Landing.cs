@@ -24,7 +24,8 @@ internal static class Landing
         Func<string, Task<CommandResult>> gate,
         Func<ReviewInput, Task<string>> review,
         Func<string, Task<CommandResult>> health,
-        bool requireOriginalBase = false)
+        bool requireOriginalBase = false,
+        Action? afterRefAdvance = null)
     {
         var baseCommit = await repo.TipAsync(target);
         var previous = await FindAsync(repo, baseCommit, goal);
@@ -60,11 +61,16 @@ internal static class Landing
             {
                 var verdict = await review(new ReviewInput(goal, diff, gateResult));
                 await File.WriteAllTextAsync(Path.Combine(attempt, "review.json"), verdict);
-                using var document = JsonDocument.Parse(verdict);
+                using var document = JsonDocument.Parse(verdict, new JsonDocumentOptions
+                {
+                    AllowDuplicateProperties = false,
+                });
                 var root = document.RootElement;
                 if (root.ValueKind != JsonValueKind.Object ||
-                    !root.EnumerateObject().Select(property => property.Name).SequenceEqual(["approved"]) ||
-                    root.GetProperty("approved").ValueKind != JsonValueKind.True)
+                    root.GetPropertyCount() != 2 ||
+                    !root.TryGetProperty("accept", out var decision) || decision.ValueKind != JsonValueKind.True ||
+                    !root.TryGetProperty("reason", out var reason) || reason.ValueKind != JsonValueKind.String ||
+                    string.IsNullOrWhiteSpace(reason.GetString()))
                 {
                     return "review-rejected";
                 }
@@ -117,6 +123,10 @@ internal static class Landing
             }
 
             var update = await repo.AdvanceAsync(target, candidate, liveTip);
+            if (update.ExitCode == 0)
+            {
+                afterRefAdvance?.Invoke();
+            }
             await SaveAsync(attempt, "advance", update);
             return update.ExitCode == 0 ? "landed" : "advance-failed";
         }

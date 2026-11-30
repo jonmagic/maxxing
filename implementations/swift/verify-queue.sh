@@ -1,6 +1,8 @@
 #!/bin/sh
 # Exercise real Swift queue landings with disposable Git and fixture inference.
 set -eu
+umask 077
+unset OPENAI_API_KEY CODEX_API_KEY COPILOT_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN CODEX_HOME COPILOT_HOME
 
 if [ "$#" -ne 1 ]; then
     echo "Usage: sh implementations/swift/verify-queue.sh /absolute/path/to/maxxing-swift" >&2
@@ -8,7 +10,7 @@ if [ "$#" -ne 1 ]; then
 fi
 runner=$1
 implementation=$(CDPATH= cd "$(dirname "$0")" && pwd -P)
-fixture=$(mktemp -d)
+fixture=$(mktemp -d /private/tmp/maxxing-swift-queue.XXXXXX)
 fixture_volume=
 trap 'status=$?; if [ -n "$fixture_volume" ]; then
     /usr/bin/hdiutil detach "$fixture_volume" -quiet || status=1
@@ -16,12 +18,20 @@ fi; if [ "$status" -eq 0 ]; then rm -rf "$fixture"; else
     find "$fixture" -name gate.json -exec cat {} \; >&2
     echo "Swift queue fixture retained at $fixture" >&2
 fi' EXIT
+mkdir "$fixture/home" "$fixture/tmp"
+export HOME="$fixture/home" TMPDIR="$fixture/tmp" PATH=/usr/bin:/bin LC_ALL=C
+tools=/Library/Developer/CommandLineTools
+git() {
+    /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin LC_ALL=C GIT_CONFIG_NOSYSTEM=1 \
+        GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_GLOBAL=/dev/null GIT_ALLOW_PROTOCOL=file \
+        "$tools/usr/bin/git" -c core.hooksPath=/dev/null -c maintenance.auto=false "$@"
+}
 printf '%s\n' \
     'import Foundation' \
     'enum MaxxingDispatch {}' \
     'let swiftHelpArguments: Set<String> = {' \
     '    precondition(ProcessInfo.processInfo.environment["MAXXING_TEST_RESERVED"] == nil)' \
-    '    return ["run-queue", "--version", "--help", "selfcheck"]' \
+    '    return ["run-queue", "--version", "--help", "selfcheck", "status"]' \
     '}()' \
     'let swiftVersion: String = {' \
     '    precondition(ProcessInfo.processInfo.environment["MAXXING_TEST_RESERVED"] == nil)' \
@@ -34,8 +44,10 @@ printf '%s\n' \
     'enum EngineBridge { static func runStandaloneSelfcheck(includeGit: Bool, probeSandbox: Bool) { fatalError("shadow fixture reached") } }' \
     'public func runStandaloneSelfcheck(includeGit: Bool, probeSandbox: Bool) { Swift.print("\(includeGit) \(probeSandbox)") }' \
     'func writeError(_ message: String) { FileHandle.standardError.write(Data((message + "\n").utf8)) }' \
-    'enum NativeQueue { static func run(repository: URL, state: URL, manifest: URL) throws { Swift.print("fixture queue reached") } }' > "$fixture/cli-stubs.swift"
-tools=/Library/Developer/CommandLineTools
+    'enum NativeQueue {' \
+    '    static func run(repository: URL, state: URL, manifest: URL) throws { Swift.print("fixture queue reached") }' \
+    '    static func status(repository: URL) throws -> String { "fixture tip" }' \
+    '}' > "$fixture/cli-stubs.swift"
 project=implementations/swift/src/Maxxing
 mkdir "$fixture/runtime"
 "$tools/usr/bin/swiftc" -sdk "$tools/SDKs/MacOSX.sdk" -emit-module -emit-object -parse-as-library -whole-module-optimization \
@@ -53,6 +65,16 @@ for name in run-queue selfcheck --selfcheck-fixtures --selfcheck-in-process --he
     fi
     grep -Fq 'Usage: maxxing-swift' "$fixture/invalid-cli.log"
 done
+for arguments in missing extra; do
+    set -- status
+    if [ "$arguments" = extra ]; then set -- status repo extra; fi
+    if MAXXING_TEST_RESERVED=1 "$fixture/cli-contract" "$@" > "$fixture/invalid-cli.log" 2>&1; then
+        echo 'The protected Swift CLI accepted malformed status arguments.' >&2
+        exit 1
+    else
+        test "$?" -eq 2
+    fi
+done
 test "$("$fixture/cli-contract" nonreserved)" = 'fixture action reached'
 printf '%s\n' 'PASS SwiftNativeQueueMalformedReservedRoutes'
 test "$("$fixture/cli-contract" --version)" = 'fixture version'
@@ -60,8 +82,9 @@ test "$(MAXXING_TEST_RESERVED=1 "$fixture/cli-contract" selfcheck)" = 'true true
 test "$(MAXXING_TEST_RESERVED=1 "$fixture/cli-contract" --selfcheck-fixtures)" = 'true false'
 test "$(MAXXING_TEST_RESERVED=1 "$fixture/cli-contract" --selfcheck-in-process)" = 'false false'
 test "$(MAXXING_TEST_RESERVED=1 "$fixture/cli-contract" run-queue repo state queue)" = 'fixture queue reached'
+test "$(MAXXING_TEST_RESERVED=1 "$fixture/cli-contract" status repo)" = 'main fixture tip'
 test "$(MAXXING_TEST_RESERVED=1 "$fixture/cli-contract" --help)" = \
-    'Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}'
+    'Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>|status <bare-repo>}'
 printf '%s\n' 'PASS SwiftNativeQueueStandardArguments'
 
 mkdir -p "$fixture/seed/implementations/swift/src/Maxxing" "$fixture/bin"
@@ -128,6 +151,42 @@ sed 's/"openAiCallsPerDay": 0/"openAiCallsPerDay": 1/' "$fixture/goal.json" > "$
 
 export PATH="$fixture/bin:$PATH"
 before=$(git -C "$fixture/target.git" rev-parse refs/heads/main)
+mkdir "$fixture/disabled"
+for provider in codex copilot; do
+    printf '%s\n' '#!/bin/sh' 'touch "$(dirname "$0")/provider-called"' 'exit 97' > "$fixture/disabled/$provider"
+    chmod 700 "$fixture/disabled/$provider"
+done
+offline() {
+    /usr/bin/env -i PATH="$fixture/disabled:/usr/bin:/bin" HOME="$HOME" TMPDIR="$TMPDIR" LC_ALL=C "$runner" "$@"
+}
+offline --selfcheck-in-process > "$fixture/inner-health.txt"
+check_fixture_receipt() {
+    /usr/bin/ruby --disable=gems -rjson -e '
+      manifest, health, *paths = ARGV
+      checks = JSON.parse(File.binread(manifest)).fetch("goals").fetch(0).fetch("checks")
+      help = checks.find { |check| check.fetch("args") == ["--help"] }.fetch("expectedOutput")
+      expected = [nil, nil, nil, nil, "PASS SwiftGitFixture", "PASS SwiftGateIsolation", File.binread(health).chomp, help]
+      expected.concat(checks.map { |check| check.fetch("expectedOutput") })
+      abort "Missing gate receipt" if paths.empty?
+      paths.each do |path|
+        report = JSON.parse(File.binread(path))
+        pass = report.zip(expected).all? do |row, value|
+          row.fetch("exitCode") == 0 && row.fetch("contractMismatch") == false && !row["terminationReason"] &&
+            (value.nil? || [value, value + "\n", value + "\r\n"].include?(row.fetch("output")))
+        end
+        abort "Incomplete gate receipt: #{path}" unless pass && report.length == expected.length
+      end
+    ' "$fixture/goal.json" "$fixture/inner-health.txt" "$@"
+}
+test "$(offline status "$fixture/target.git")" = "main $before"
+if offline status "$fixture/does-not-exist.git" > "$fixture/status-out" 2> "$fixture/status-error"; then
+    echo 'Status accepted an unavailable target.' >&2
+    exit 1
+else
+    test "$?" -eq 1
+fi
+test ! -s "$fixture/status-out"
+grep -Fxq 'Status unavailable: invalid or unavailable bare repository' "$fixture/status-error"
 mkdir "$fixture/untrusted-path"
 printf '%s\n' '#!/bin/sh' 'touch "$(dirname "$0")/git-called"' 'exit 1' > "$fixture/untrusted-path/git"
 chmod +x "$fixture/untrusted-path/git"
@@ -147,20 +206,29 @@ test "$(cat "$fixture/bin/calls")" = "$(printf 'fixture-openai\nfixture-builder\
 grep -Fq 'Invalid JSON' "$fixture"/state/evidence/*/openai-error.json ||
     grep -Fq 'Expected a JSON object' "$fixture"/state/evidence/*/openai-error.json
 
-"$runner" run-queue "$fixture/target.git" "$fixture/state" "$fixture/landing.json"
+offline run-queue "$fixture/target.git" "$fixture/state" "$fixture/landing.json"
 test "$(git -C "$fixture/target.git" rev-parse refs/heads/main)" = "$landed"
+test "$(offline status "$fixture/target.git")" = "main $landed"
+test ! -e "$fixture/disabled/provider-called"
 test "$(cat "$fixture/bin/calls")" = "$(printf 'fixture-openai\nfixture-builder\nfixture-review')"
 printf '%s\n' 'PASS SwiftNativeQueueLandingAndReplay'
 printf '%s\n' 'PASS SwiftNativeQueueExactStaging'
 printf '%s\n' 'PASS SwiftNativeQueueMalformedOpenAiFallback'
-grep -Fq 'PASS SwiftGateIsolation' "$fixture"/state/evidence/*/gate.json
-grep -Fq 'PASS SwiftGateIsolation' "$fixture"/state/evidence/*/health.json
+check_fixture_receipt "$fixture"/state/evidence/*/gate.json "$fixture"/state/evidence/*/health.json
 printf '%s\n' 'PASS SwiftGateIsolation'
 printf '%s\n' 'PASS SwiftNativeQueueSandboxIsolation'
 printf '%s\n' 'PASS SwiftNativeQueueExecutableSourceMode'
 printf '%s\n' 'PASS SwiftNativeQueueExactSnapshot'
 printf '%s\n' 'PASS SwiftNativeQueueProtectedCliRoutes'
 printf '%s\n' 'PASS SwiftNativeQueuePinnedGitExecutable'
+mv "$fixture/state" "$fixture/saved-state"
+test ! -e "$fixture/state"
+offline run-queue "$fixture/target.git" "$fixture/state" "$fixture/landing.json"
+test "$(offline status "$fixture/target.git")" = "main $landed"
+grep -Fxq '"already-landed"' "$fixture"/state/evidence/*/outcome.json
+test -z "$(find "$fixture/state/evidence" -name 'review.json' -o -name 'gate.json' -o -name 'health.json')"
+test ! -e "$fixture/disabled/provider-called"
+printf '%s\n' 'PASS SwiftQueueOfflineStatus' 'PASS SwiftQueueReplayAfterStateLoss'
 
 mkdir "$fixture/shared-temp"
 chmod 0777 "$fixture/shared-temp"
@@ -602,3 +670,66 @@ grep -Fq "does not match the running verifier's pinned fixture: implementations/
     "$fixture"/replay-substitute-state/evidence/*/outcome.json
 test "$(cat "$fixture/bin/calls")" = "$called"
 printf '%s\n' 'PASS SwiftNativeQueuePinnedReplayVerifier'
+
+git init -q --bare --initial-branch=main --template='' "$fixture/missing-reason.git"
+git -C "$fixture/missing-reason.git" fetch -q --no-tags --no-write-fetch-head \
+    "$fixture/target.git" "$before:refs/heads/main"
+touch "$fixture/bin/omit-review-reason"
+if "$runner" run-queue "$fixture/missing-reason.git" "$fixture/missing-reason-state" "$fixture/goal.json"; then
+    echo "The Swift queue accepted a review without a reason." >&2
+    exit 1
+fi
+test "$(git -C "$fixture/missing-reason.git" rev-parse refs/heads/main)" = "$before"
+grep -Fxq '{"accept":true}' "$fixture/missing-reason-state"/evidence/*/review.json
+grep -Fq 'Invalid reviewer verdict.' "$fixture/missing-reason-state"/evidence/*/outcome.json
+check_fixture_receipt "$fixture/missing-reason-state"/evidence/*/gate.json
+test -z "$(find "$fixture/missing-reason-state" -name health.json -print)"
+printf '%s\n' 'PASS SwiftNativeQueueRequiresReviewReason'
+rm "$fixture/bin/omit-review-reason"
+
+git init -q --bare --initial-branch=main --template='' "$fixture/declined.git"
+git -C "$fixture/declined.git" fetch -q --no-tags --no-write-fetch-head \
+    "$fixture/target.git" "$before:refs/heads/main"
+touch "$fixture/bin/decline-review"
+if "$runner" run-queue "$fixture/declined.git" "$fixture/declined-state" "$fixture/goal.json"; then
+    echo 'The Swift queue accepted a negative review.' >&2
+    exit 1
+fi
+test "$(offline status "$fixture/declined.git")" = "main $before"
+grep -Fxq '{"accept":false,"reason":"Fixture declined."}' "$fixture"/declined-state/evidence/*/review.json
+grep -Fq 'Review rejected: Fixture declined.' "$fixture"/declined-state/evidence/*/outcome.json
+check_fixture_receipt "$fixture"/declined-state/evidence/*/gate.json
+test -z "$(find "$fixture/declined-state" -name health.json -print)"
+rm "$fixture/bin/decline-review"
+printf '%s\n' 'PASS SwiftQueueNegativeReview'
+
+# The debug build runs the ordinary queue. Stop after the real CAS but before
+# Swift writes the outcome receipt, then replay with the ordinary build.
+git init -q --bare --initial-branch=main --template='' "$fixture/interrupted.git"
+git -C "$fixture/interrupted.git" fetch -q --no-tags --no-write-fetch-head \
+    "$fixture/target.git" "$before:refs/heads/main"
+/bin/bash "$implementation/build.sh" "$fixture_source" "$fixture/debug-runner" --debug
+line=$(awk '/^[[:space:]]+return "landed"$/ { print NR }' "$fixture_source/NativeQueue.swift")
+case "$line" in ''|*[!0-9]*) echo 'Could not locate the post-ref checkpoint.' >&2; exit 1;; esac
+/usr/bin/env -i PATH="$fixture/bin:/usr/bin:/bin" HOME="$HOME" TMPDIR="$TMPDIR" LC_ALL=C \
+    "$tools/usr/bin/lldb" --no-lldbinit --batch \
+    -o 'settings set target.disable-aslr false' \
+    -o "breakpoint set --file NativeQueue.swift --line $line" \
+    -o run -o 'process kill' -- "$fixture/debug-runner" run-queue \
+    "$fixture/interrupted.git" "$fixture/interrupted-state" "$fixture/goal.json" > "$fixture/interruption.log" 2>&1
+grep -Fq 'stop reason = breakpoint 1.1' "$fixture/interruption.log"
+grep -Fq 'exited with status = 9 (0x00000009) killed' "$fixture/interruption.log"
+interrupted=$(git -C "$fixture/interrupted.git" rev-parse refs/heads/main)
+test "$(git -C "$fixture/interrupted.git" rev-parse "$interrupted^1")" = "$before"
+attempt=$(git -C "$fixture/interrupted.git" show -s --format='%(trailers:key=Attempt-Id,valueonly,separator=%x2c)' "$interrupted")
+test "${#attempt}" -eq 32
+case "$attempt" in *[!0-9a-f]*) exit 1;; esac
+proof="$fixture/interrupted-state/evidence/$attempt"
+check_fixture_receipt "$proof/gate.json" "$proof/health.json"
+test ! -e "$proof/outcome.json"
+offline run-queue "$fixture/interrupted.git" "$fixture/interrupted-state" "$fixture/goal.json"
+test "$(offline status "$fixture/interrupted.git")" = "main $interrupted"
+grep -Fxq '"already-landed"' "$fixture"/interrupted-state/evidence/*/outcome.json
+test ! -e "$proof/outcome.json"
+test ! -e "$fixture/disabled/provider-called"
+printf '%s\n' 'PASS SwiftQueueAbruptRefAdvanceReplay'

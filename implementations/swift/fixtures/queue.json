@@ -58,7 +58,7 @@
           "args": [
             "--help"
           ],
-          "expectedOutput": "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>}"
+          "expectedOutput": "Usage: maxxing-swift {selfcheck|--help|--version|run-queue <bare-repo> <state-directory> <queue.json>|status <bare-repo>}"
         },
         {
           "args": [

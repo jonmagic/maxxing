@@ -4,7 +4,8 @@ module NativeTypeScriptGate
   NODE = '/opt/homebrew/bin/node'.freeze
   CELLAR = '/opt/homebrew/Cellar/node/'.freeze
   SOURCE_LIMIT = NativeGate::OUTPUT_LIMIT
-  SELFCHECK_OUTPUT = "PASS TypeScriptGitFixture\nselfcheck passed".freeze
+  TRUSTED_HEALTH_OUTPUT = 'PASS TypeScriptGitFixture'.freeze
+  SELFCHECK_OUTPUT = "#{TRUSTED_HEALTH_OUTPUT}\nselfcheck passed".freeze
   VERIFIER = <<~JS.freeze
     import { readFileSync } from 'node:fs';
     import { stripTypeScriptTypes } from 'node:module';
@@ -58,7 +59,7 @@ module NativeTypeScriptGate
      parameters.fetch('NODE'), '--no-addons', *node_args]
   end
 
-  def self.run(snapshot:, sources:, checks:, store:, state:)
+  def self.run(snapshot:, sources:, checks:, store:, state:, split_health: false)
     root, store, state = [snapshot, store, state].map do |path|
       unless path.is_a?(String) && path.start_with?('/') && !path.include?("\0")
         raise ArgumentError, 'gate paths must be absolute and NUL-free'
@@ -98,7 +99,12 @@ module NativeTypeScriptGate
     end
     node = resolve_node
     syntax = indexed.map { |source| [:syntax, [source], ''.b] }
-    NativeGate.sequence(syntax, [:selfcheck, [main, 'selfcheck'], SELFCHECK_OUTPUT], explicit) do |kind, arguments, expected|
+    health = if split_health
+               [:selfcheck, [main, '--fixture-trusted-health'], TRUSTED_HEALTH_OUTPUT]
+             else
+               [:selfcheck, [main, 'selfcheck'], SELFCHECK_OUTPUT]
+             end
+    NativeGate.sequence(syntax, health, explicit) do |kind, arguments, expected|
       stdin = ''.b
       if kind == :syntax
         source = arguments.fetch(0)

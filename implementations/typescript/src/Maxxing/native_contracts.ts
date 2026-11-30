@@ -4,7 +4,9 @@ import { TextDecoder } from 'node:util';
 import { isEditableSourcePath, isSourcePath, sourceProfiles } from './native_profile.ts';
 import type { SourceLanguage } from './native_profile.ts';
 
-export type Route<P extends 'openai' | 'copilot' = 'openai' | 'copilot'> = Readonly<{
+type Provider = 'openai' | 'copilot' | 'claude';
+
+export type Route<P extends Provider = Provider> = Readonly<{
   provider: P;
   model: string;
   effort: string;
@@ -28,6 +30,7 @@ export type Queue = Readonly<{
   retryFailedCandidate: boolean;
   openAiBuilder: Route<'openai'>;
   copilotBuilder: Route<'copilot'>;
+  claudeBuilder?: Route<'claude'>;
   copilotReviewer: Route<'copilot'>;
   goals: readonly Goal[];
 }>;
@@ -170,7 +173,7 @@ function paths(language: SourceLanguage, input: unknown, min: number, seen: Set<
   }));
 }
 
-function route<P extends 'openai' | 'copilot'>(input: unknown, provider: P): Route<P> {
+function route<P extends Provider>(input: unknown, provider: P): Route<P> {
   const fields = object(input, ['provider', 'model', 'effort']);
   if (fields.provider !== provider) invalid(`expected ${provider} provider`);
   return Object.freeze({ provider, model: text(fields.model, 128, 'model'), effort: text(fields.effort, 64, 'effort') });
@@ -196,10 +199,10 @@ function readGoal(input: unknown): Goal {
   });
 }
 
-export function parseQueue(raw: Buffer): Queue {
+export function parseQueue(raw: Buffer, allowEmpty = false): Queue {
   const fields = object(parseJson(decode(raw, maxDocumentBytes, 'queue')), [
     'openAiCallsPerDay', 'openAiBuilder', 'copilotBuilder', 'copilotReviewer', 'goals',
-  ], ['retryFailedCandidate']);
+  ], ['retryFailedCandidate', 'claudeBuilder']);
   const { openAiCallsPerDay } = fields;
   if (typeof openAiCallsPerDay !== 'number' || !Number.isInteger(openAiCallsPerDay) || openAiCallsPerDay < 0 || openAiCallsPerDay > 10) {
     invalid('openAiCallsPerDay must be an integer from 0 to 10');
@@ -208,11 +211,12 @@ export function parseQueue(raw: Buffer): Queue {
   if (typeof retryFailedCandidate !== 'boolean') invalid('retryFailedCandidate must be boolean');
   const openAiBuilder = route(fields.openAiBuilder, 'openai');
   const copilotBuilder = route(fields.copilotBuilder, 'copilot');
+  const claudeBuilder = Object.hasOwn(fields, 'claudeBuilder') ? route(fields.claudeBuilder, 'claude') : undefined;
   const copilotReviewer = route(fields.copilotReviewer, 'copilot');
   if (copilotBuilder.model.trim().toLowerCase() === copilotReviewer.model.trim().toLowerCase()) invalid('Copilot models must be distinct');
   const ids = new Set<string>();
   const spellings = new Map<string, string>();
-  const goals = Object.freeze(array(fields.goals, 1, 128, 'goal').map(input => {
+  const goals = Object.freeze(array(fields.goals, allowEmpty ? 0 : 1, 128, 'goal').map(input => {
     const goal = readGoal(input);
     const id = goal.id.toLowerCase();
     if (ids.has(id)) invalid(`duplicate goal ${goal.id}`);
@@ -225,7 +229,10 @@ export function parseQueue(raw: Buffer): Queue {
     }
     return goal;
   }));
-  return Object.freeze({ openAiCallsPerDay, retryFailedCandidate, openAiBuilder, copilotBuilder, copilotReviewer, goals });
+  return Object.freeze({
+    openAiCallsPerDay, retryFailedCandidate, openAiBuilder, copilotBuilder,
+    ...(claudeBuilder ? { claudeBuilder } : {}), copilotReviewer, goals,
+  });
 }
 
 export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<string, Buffer>): ReadonlyMap<string, Buffer> {
@@ -350,6 +357,21 @@ export function validateContractsFixture(): void {
   };
   const raw = JSON.stringify(manifest);
   const queue = parseQueue(Buffer.from(raw, 'utf8'));
+  assert.equal(Object.hasOwn(queue, 'claudeBuilder'), false);
+  const claudeBuilder = { provider: 'claude', model: 'claude-fixture', effort: 'low' };
+  const withClaude = (builder: unknown) => parseQueue(Buffer.from(JSON.stringify({ ...manifest, claudeBuilder: builder })));
+  assert.deepEqual(withClaude(claudeBuilder), { ...queue, claudeBuilder });
+  for (const [field, value, error] of [
+    ['provider', 'copilot', /expected claude provider/],
+    ['provider', 'openai', /expected claude provider/],
+    ['model', ' ', /expected model text/],
+    ['model', 'm'.repeat(129), /model contains invalid text or exceeds its byte limit/],
+    ['effort', 1, /expected effort text/],
+    ['effort', 'e'.repeat(65), /effort contains invalid text or exceeds its byte limit/],
+  ] as const) {
+    assert.throws(() => withClaude({ ...claudeBuilder, [field]: value }), error);
+  }
+  assert.throws(() => withClaude(null), /expected an object/);
   const goal = queue.goals[0];
   assert.equal(queue.retryFailedCandidate, false);
   assert.equal(goal.body, 'Replace café');

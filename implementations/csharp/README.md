@@ -9,7 +9,15 @@ dotnet build implementations/csharp/src/Maxxing
 dotnet run --project implementations/csharp/src/Maxxing -- selfcheck
 ```
 
-`selfcheck` uses disposable Git repositories and fixture providers. It exercises rebase, provenance recovery, failed gates and health checks, negative and malformed reviewer verdicts, a concurrent ref update, and inference budget and fallback behavior. It uses no model credentials.
+`selfcheck` uses disposable Git repositories and fixture providers. The queue fixture loads a manifest, applies a proposed edit, and runs real Git and content checks. Look for `PASS QueueLand`, `PASS QueueIncompleteReview`, `PASS QueueInterruptedAfterAdvance`, and `PASS QueueWipedState`. Those cases cover a single landing, rejection before health, and replay without new inference after a simulated interruption or a complete state wipe. The selfcheck also covers failed gates, failed health checks, concurrent ref updates, and inference routing. It uses no model credentials.
+
+On macOS, you can also kill a disposable queue immediately after Git advances its ref and verify the restart.
+
+```sh
+sh implementations/csharp/verify-recovery.sh
+```
+
+Look for `PASS CSharpQueueAbruptRefAdvanceReplay`. The fixture providers use no credentials. The command reports whether an abandoned worktree was present after replay and removes its temporary test repositories on success.
 
 ## Live queues
 
@@ -28,3 +36,13 @@ Maxxing sends the listed source and tracked ancestor `AGENTS.md` guides to a fre
 Run the same queue again to pick up unlanded goals. The process stops at the first failed goal and recognizes completed contracts from Git trailers. Preserve the state directory for its queue lock, rolling allowance, routing log, and attempt evidence. The OpenAI call allowance reserves one call before each Codex build, including failed calls, in a rolling 24-hour window. If the allowance is exhausted or the provider fails, Copilot builds. Reviews always use a model distinct from both builders. The allowance bounds Maxxing's CLI calls, and does not represent the provider's token balance. Claude is deferred.
 
 Live execution currently handles small, explicit C# goals in a finite queue against a dedicated bare repository. The model receives only the specified context and proposes file edits. The engine owns command execution. Planner-driven goal intake, cross-machine scheduling, automatic restart, and the complete adversarial proof matrix remain future work.
+
+## Check the local target
+
+Use `status` with a bare repository from a queue run. It prints `main` followed by the full commit ID. It works without provider credentials and leaves the repository unchanged. This command requires Git 2.45 or later. [Git release notes](https://raw.githubusercontent.com/git/git/v2.45.0/Documentation/RelNotes/2.45.0.txt)
+
+```sh
+dotnet run --project implementations/csharp/src/Maxxing -- status "$target"
+```
+
+Set `target` to the path of your bare repository, or use the shell variable from the [first queue walkthrough](../../docs/first-queue.md).

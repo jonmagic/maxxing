@@ -1,0 +1,104 @@
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export const keys = ['Goal-Id', 'Ambition-Id', 'Contract-Hash'] as const;
+export type Key = typeof keys[number];
+export type Trailers = Readonly<Record<Key, string>>;
+export type HistoryCommit = { tree: string; parents: readonly string[]; trailers: Buffer };
+
+function requireThat(value: unknown, message: string): asserts value {
+  if (!value) throw new Error(`Native Git: ${message}`);
+}
+
+export function trailerValue(key: Key | 'Attempt-Id', value: string): boolean {
+  return key === 'Contract-Hash' ? value.length === 64 && /^[a-f0-9]{64}$/.test(value) :
+    value.length <= 256 && /^[A-Za-z0-9]/.test(value) && !/[^A-Za-z0-9._-]/.test(value);
+}
+
+function trailerFields(block: Buffer): Map<string, [string, string][]> {
+  const found = new Map<string, [string, string][]>();
+  if (!block.length) return found;
+  requireThat(block[block.length - 1] === 10 && !block.includes(0), 'invalid canonical trailer framing');
+  for (const line of utf8.decode(block).slice(0, -1).split('\n')) {
+    const colon = line.indexOf(':');
+    requireThat(colon > 0 && line[colon + 1] === ' ', 'invalid canonical trailer line');
+    const name = line.slice(0, colon);
+    const key = name.toLowerCase();
+    const entries = found.get(key) ?? [];
+    entries.push([name, line.slice(colon + 2)]);
+    found.set(key, entries);
+  }
+  return found;
+}
+
+function unique(fields: ReturnType<typeof trailerFields>, key: string): string | undefined {
+  const entries = fields.get(key.toLowerCase());
+  return entries?.length === 1 && entries[0][0] === key ? entries[0][1] : undefined;
+}
+
+export function trailerMatch(block: Buffer, expected: Trailers): boolean {
+  const fields = trailerFields(block);
+  return keys.every(key => {
+    const value = unique(fields, key);
+    return value !== undefined && trailerValue(key, value) && value === expected[key];
+  });
+}
+
+export function landingGoal(block: Buffer): string | undefined {
+  const fields = trailerFields(block);
+  for (const key of [...keys, 'Attempt-Id'] as const) {
+    const value = unique(fields, key);
+    if (value === undefined || !trailerValue(key, value)) return undefined;
+  }
+  if (!fields.has('rollback-of')) return unique(fields, 'Goal-Id');
+}
+
+export async function activeContract(head: string, expected: Trailers, read: (id: string) => Promise<HistoryCommit>): Promise<boolean> {
+  const pending = [head];
+  const seen = new Set(pending);
+  const undone = new Set<string>();
+  const matches = new Set<string>();
+  let linear = true;
+  for (const id of pending) {
+    const { parents, tree, trailers } = await read(id);
+    const fields = trailerFields(trailers);
+    if (fields.has('rollback-of')) {
+      const culprit = unique(fields, 'Rollback-Of');
+      requireThat(culprit && parents.length === 1 && parents[0] === culprit, 'invalid Rollback-Of ancestry');
+      const landing = await read(culprit);
+      requireThat(landingGoal(landing.trailers) && landing.parents.length === 1 && landing.tree !== tree &&
+        (await read(landing.parents[0])).tree === tree, 'Rollback-Of did not restore the landing parent');
+      undone.add(culprit);
+    } else if (trailerMatch(trailers, expected) && !undone.has(id)) {
+      if (linear) return true;
+      matches.add(id);
+    }
+    if (parents.length > 1) linear = false;
+    for (const parent of parents) {
+      if (seen.has(parent)) continue;
+      requireThat(seen.size < 4096, 'history commit limit');
+      seen.add(parent);
+      pending.push(parent);
+    }
+  }
+  return [...matches].some(id => !undone.has(id));
+}
+
+type TreeEntry = { mode: string; id: string };
+export function rollbackBlobs(before: ReadonlyMap<string, TreeEntry>, after: ReadonlyMap<string, TreeEntry>,
+  authorize: (path: string) => void): Set<string> {
+  const blobs = new Set<string>();
+  let changes = 0;
+  for (const path of new Set([...before.keys(), ...after.keys()])) {
+    const old = before.get(path);
+    const next = after.get(path);
+    const leaf = (entry?: TreeEntry) => entry && entry.mode !== '40000';
+    if (!leaf(old) && !leaf(next) || old?.id === next?.id && old?.mode === next?.mode) continue;
+    authorize(path);
+    requireThat([old, next].every(entry => !entry || entry.mode === '100644' || entry.mode === '100755'),
+      'rollback would change a nonregular entry');
+    if (next) blobs.add(next.id);
+    requireThat(++changes <= 256, 'rollback edit limit');
+  }
+  requireThat(changes, 'rollback would not restore any authorized files');
+  return blobs;
+}

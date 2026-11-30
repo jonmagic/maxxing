@@ -1,0 +1,43 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-5.3-codex", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "claude-sonnet-5.5", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-5.3-codex", "effort": "low" },
+  "goals": [
+    {
+      "id": "go-native-state-ledger",
+      "ambitionId": "multilingual-self-host",
+      "title": "Persist Go reservations under the verified queue lock",
+      "body": "Start from the verified Go state-lock landing. Add state_ledger.go using the existing queueState, canonical lock and pinned directory helpers. Serialize calls on the live state object. Parse the shared newline-delimited UTC ledger strictly, with at most seven fractional digits, a one MiB bound and a rolling 24-hour window. A zero limit never claims capacity. Round a new reservation up to the recorded precision. Keep the prepared file open and fsync it before publishing. Confirm the previous ledger, the temporary entry and the original lock just before replacing the ledger, then sync the directory and confirm the published identity before reporting a reservation. In-memory --fixture-go-state-ledger covers syntax, cutoff, rounding, bounds and zero budget and prints only PASS GoStateLedgerFixture. Preserve existing routes. Attempt receipts and provider invocation remain separate.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/state_ledger.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": ["implementations/go/src/Maxxing/state_lock.go"],
+      "checks": [
+        { "args": ["--fixture-go-state-ledger"], "expectedOutput": "PASS GoStateLedgerFixture" },
+        { "args": ["--fixture-go-state-lock"], "expectedOutput": "PASS GoStateLockFixture" }
+      ],
+      "language": "go"
+    },
+    {
+      "id": "go-native-state-receipts",
+      "ambitionId": "multilingual-self-host",
+      "title": "Pin Go attempt directories and durably write exact receipts",
+      "body": "Start from the verified Go lock and ledger landings. Create private evidence directories using 32 lowercase random hex identifiers. Keep the opened evidence and attempt directory handles until the attempt closes, with teardown under the same queue lock. Before creating or writing receipts and again after syncing, check that the same lock, directories and receipt are present at their exact canonical names. Reuse confirmStateDirectory to open the pinned root's dot directory and call checkPrivateHandle. That helper checks current path identity and then compares the held descriptor's macOS F_GETPATH result byte for byte with the expected path. On case-insensitive APFS the host fixtures verify that renaming evidence or an attempt leads to no receipt entry, and that renaming the open receipt to Receipt.json fails confirmation even when rooted Lstat finds the same file. Accept only safe bounded receipt basenames and at most one MiB of unchanged bytes. Use exclusive regular files and fsync the file and directory. Add a pure --fixture-go-state-receipts check for path, name and size validation with exact stdout PASS GoStateReceiptsFixture. Preserve all previous routes and verification. Provider invocation and queue dispatch remain separate.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/state_lock.go",
+        "implementations/go/src/Maxxing/state_receipts.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": ["implementations/go/src/Maxxing/state_ledger.go"],
+      "checks": [
+        { "args": ["--fixture-go-state-receipts"], "expectedOutput": "PASS GoStateReceiptsFixture" },
+        { "args": ["--fixture-go-state-ledger"], "expectedOutput": "PASS GoStateLedgerFixture" },
+        { "args": ["--fixture-go-state-lock"], "expectedOutput": "PASS GoStateLockFixture" }
+      ],
+      "language": "go"
+    }
+  ]
+}

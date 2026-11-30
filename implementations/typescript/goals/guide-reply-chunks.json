@@ -1,0 +1,46 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-5.3-codex",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "claude-sonnet-5.5",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-5.3-codex",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "typescript-copilot-reply-chunks",
+      "ambitionId": "guide-refresh",
+      "title": "Accept the numbered answer chunks the Copilot CLI emits",
+      "language": "typescript",
+      "body": "Change only implementations/typescript/src/Maxxing/native_inference.ts. Keep the existing TypeScript signatures and port only the chunk and placeholder behavior of Go's inferenceCopilotMessage(data inferenceObject, model string) (string, bool) to copilotAnswer. For each assistant.message in an otherwise valid Copilot JSON Lines reply, allow chunkIndex and chunkCount in the event's data object. Both members may be absent. If either is present, require both to be JSON numbers whose exact values are integers from 0 through 9007199254740991 inclusive, and require chunkIndex to be strictly less than chunkCount. Reject the reply if any of these checks fail. For a placeholder, meaning an assistant.message with content equal to the empty string and no phase member, allow the same serverTools forms as for the final answer: absent, an empty array, or an object whose sole member is provider and whose provider value is a string that is nonempty after ECMAScript trim. The placeholder does not supply answer text. Leave all other Copilot acceptance and rejection rules and all Codex rules unchanged. Changes to provider invocation, filesystem behavior, and other event types are out of scope and left to later goals. Unspecified details follow the reference adapter and are not part of this contract.\n\nExtend validateInferenceFixture() without changing its existing cases. Exercise copilotAnswer on in-memory JSON Lines. Assert that an otherwise valid log with a phaseless empty placeholder numbered 0 of 2 carrying serverTools with only a nonblank provider, followed by a final answer numbered 1 of 2, returns exactly the final answer's content. Assert rejection for separate otherwise valid logs with only chunkIndex, only chunkCount, a negative chunk value, a fractional chunk value that rounds to an integer as a JavaScript number, a string chunk value, a chunk value above 9007199254740991, equal index and count, and index greater than count. Also assert rejection when the placeholder's serverTools contains an additional member, has a blank or non-string provider, or is neither an empty array nor a provider-only object. The fixture must not fork, read or write files, or use the network; real process and filesystem calls go through injectable seams and are not exercised by these cases. On success, --fixture-native-inference prints exactly the single line PASS TypeScriptNativeInference. Keep all other commands and fixtures unchanged, including --version, which prints exactly the single line maxxing-typescript 0.1.0.",
+      "editableFiles": [
+        "implementations/typescript/src/Maxxing/native_inference.ts"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-inference"
+          ],
+          "expectedOutput": "PASS TypeScriptNativeInference"
+        },
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-typescript 0.1.0"
+        }
+      ]
+    }
+  ]
+}

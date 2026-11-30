@@ -3,16 +3,58 @@ import { constants } from 'node:fs';
 import { mkdir, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runCommand } from './native_command.ts';
+import { runCommand, type CommandOptions, type CommandResult } from './native_command.ts';
 
-type Route = { provider: 'openai' | 'copilot'; model: string; effort: string };
+type Route = { provider: 'openai' | 'copilot' | 'claude'; model: string; effort: string };
+
+export class NativeInferenceError extends Error {}
 type RecordValue = Record<string, unknown>;
 const outputCap = 1024 * 1024;
+const timeoutSeconds = 600;
+const timeoutMs = timeoutSeconds * 1000;
 const promptCaps = { openai: 48000, copilot: 72000 };
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const credentialNames = { openai: ['OPENAI_API_KEY', 'CODEX_API_KEY'], copilot: ['COPILOT_GITHUB_TOKEN'] } as const;
+const credentialNames = {
+  openai: ['OPENAI_API_KEY', 'CODEX_API_KEY'],
+  copilot: ['COPILOT_GITHUB_TOKEN'],
+  claude: ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'],
+} as const;
 
-function providerEnvironment(provider: Route['provider'], parent: Readonly<Record<string, string | undefined>>,
+export function claudeInvocation(model: string, prompt: string, workspace: string, sourceEnv: Readonly<NodeJS.ProcessEnv>): {
+  argv: string[]; cwd: string; input: string; env: NodeJS.ProcessEnv; timeoutMs: number; maxOutputBytes: number;
+} {
+  const env: NodeJS.ProcessEnv = {};
+  for (const name of ['PATH', 'HOME', 'TMPDIR', 'USER', 'LOGNAME', 'LANG', 'LC_ALL', ...credentialNames.claude]) {
+    const value = sourceEnv[name];
+    if (value !== undefined) env[name] = value;
+  }
+  return {
+    argv: ['claude', '-p', '--output-format', 'json', '--model', model, '--tools', '',
+      '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands'],
+    cwd: workspace, input: prompt, env, timeoutMs, maxOutputBytes: outputCap,
+  };
+}
+
+export function claudePromptFits(prompt: string): boolean {
+  return Buffer.byteLength(prompt, 'utf8') <= 72000;
+}
+
+export function parseClaudeReply(stdout: string): string | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(stdout);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return null;
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+  const reply = record(value);
+  if (!['type', 'subtype', 'is_error', 'result'].every(key => Object.hasOwn(reply, key))) return null;
+  const { type, subtype, is_error, result } = reply;
+  return type === 'result' && subtype === 'success' && is_error === false && typeof result === 'string' ? result : null;
+}
+
+function providerEnvironment(provider: Exclude<Route['provider'], 'claude'>, parent: Readonly<Record<string, string | undefined>>,
   home: string, cache: string, temp: string): Record<string, string> {
   const env: Record<string, string> = {
     PATH: parent.PATH ?? '/usr/bin:/bin', HOME: parent.HOME ?? home, TMPDIR: temp,
@@ -105,11 +147,24 @@ function metadata(value: unknown, model: string, usageCheckpoint = false): void 
   }
 }
 
-function events(bytes: Buffer): RecordValue[] {
+function eventLines(bytes: Buffer): string[] {
   requireReply(bytes.length > 0 && bytes.length <= outputCap);
   const lines = decoder.decode(bytes).split('\n');
   if (lines.at(-1) === '') lines.pop();
-  return lines.map(line => record(JSON.parse(line) as unknown));
+  return lines;
+}
+
+function events(bytes: Buffer): RecordValue[] {
+  return eventLines(bytes).map(line => record(JSON.parse(line) as unknown));
+}
+
+function exactChunkInteger(source: string): boolean {
+  const [mantissa, exponent = '0'] = source.split(/[eE]/);
+  const [whole, fraction = ''] = mantissa.split('.');
+  const digits = whole.replace(/^-/, '') + fraction;
+  let end = digits.length;
+  while (end > 0 && digits[end - 1] === '0') end--;
+  return end === 0 || Number(exponent) >= fraction.length - (digits.length - end);
 }
 
 const passive = new Set(['session.info', 'instruction.update', 'user.message',
@@ -117,10 +172,18 @@ const passive = new Set(['session.info', 'instruction.update', 'user.message',
   'assistant.turn_end', 'session.usage_checkpoint', 'assistant.idle']);
 
 function copilotAnswer(bytes: Buffer, model: string): string {
+  const inexactChunks = new WeakSet<object>();
+  // Check the original decimal before rounding can hide a fractional part.
+  const log = eventLines(bytes).map(line => record(JSON.parse(line,
+    function (this: object, key: string, value: unknown, context?: { source?: string }) {
+      if ((key === 'chunkIndex' || key === 'chunkCount') && typeof value === 'number' &&
+          (context?.source === undefined || !exactChunkInteger(context.source))) inexactChunks.add(this);
+      return value;
+    }) as unknown));
   let answer: string | undefined;
   let started = false;
   let terminal = false;
-  for (const event of events(bytes)) {
+  for (const event of log) {
     requireReply(!terminal);
     if (event.type === 'result') {
       keys(event, 'type timestamp sessionId exitCode usage');
@@ -165,25 +228,31 @@ function copilotAnswer(bytes: Buffer, model: string): string {
         }
         break;
       case 'assistant.message': {
-        keys(data, 'model content phase toolRequests serverTools messageId turnId apiCallId rte isByok originatingMessageId providerId interactionId reasoningOpaque reasoningText reasoningBlocks');
+        keys(data, 'model content phase toolRequests serverTools messageId turnId apiCallId rte isByok originatingMessageId providerId interactionId reasoningOpaque reasoningText reasoningBlocks chunkIndex chunkCount');
         optionalStrings(data, 'messageId turnId apiCallId originatingMessageId providerId interactionId reasoningOpaque reasoningText');
         for (const flag of ['rte', 'isByok']) {
           requireReply(!Object.hasOwn(data, flag) || typeof data[flag] === 'boolean');
         }
         requireReply(data.model === model && typeof data.content === 'string' && empty(data.toolRequests));
+        if (Object.hasOwn(data, 'chunkIndex') || Object.hasOwn(data, 'chunkCount')) {
+          const { chunkIndex, chunkCount } = data;
+          requireReply(!inexactChunks.has(data) && typeof chunkIndex === 'number' && typeof chunkCount === 'number' &&
+            Number.isSafeInteger(chunkIndex) && Number.isSafeInteger(chunkCount) && chunkIndex >= 0 && chunkIndex < chunkCount);
+        }
         if (Object.hasOwn(data, 'reasoningBlocks')) {
           requireReply(data.reasoningBlocks !== null && typeof data.reasoningBlocks === 'object');
           metadata(data.reasoningBlocks, model);
         }
         const finalPhase = data.phase === 'final' || data.phase === 'final_answer';
+        const placeholder = !Object.hasOwn(data, 'phase') && data.content === '';
         if (Object.hasOwn(data, 'serverTools') && !empty(data.serverTools)) {
-          requireReply(finalPhase);
+          requireReply(finalPhase || placeholder);
           const tools = record(data.serverTools);
           keys(tools, 'provider');
-          requireReply(nonblank(tools.provider));
+          requireReply(Object.hasOwn(tools, 'provider') && nonblank(tools.provider));
         }
         requireReply(answer === undefined);
-        if (!Object.hasOwn(data, 'phase') && data.content === '') break;
+        if (placeholder) break;
         requireReply((finalPhase || !Object.hasOwn(data, 'phase')) && nonblank(data.content));
         answer = data.content;
         break;
@@ -257,59 +326,110 @@ async function readAnswer(path: string): Promise<Buffer> {
   }
 }
 
-export async function runInference(route: Route, prompt: string): Promise<string> {
-  const { provider, model, effort } = route;
-  if ((provider !== 'openai' && provider !== 'copilot') ||
-      typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/.test(model) ||
-      typeof effort !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(effort) ||
-      typeof prompt !== 'string') throw new TypeError('Invalid inference input');
-  if (Buffer.byteLength(prompt, 'utf8') > promptCaps[provider]) throw new Error('Inference prompt exceeds provider byte limit');
-  const stdin = Buffer.from(prompt, 'utf8');
-  let workspace: string | undefined;
-  try {
-    workspace = await mkdtemp(join(await realpath(tmpdir()), 'maxxing-inference-'));
-    const home = join(workspace, 'home');
-    const cache = join(workspace, 'cache');
-    const temp = join(workspace, 'tmp');
-    for (const directory of [home, cache, temp]) await mkdir(directory, { mode: 0o700 });
-    const env = providerEnvironment(provider, process.env, home, cache, temp);
-    const last = join(workspace, 'answer');
-    let argv: string[];
-    if (provider === 'openai') {
-      argv = ['codex', 'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
-        '--skip-git-repo-check', '--sandbox', 'read-only', '--disable', 'shell_tool',
-        '--disable', 'hooks', '--disable', 'plugins', '--disable', 'multi_agent_v2',
-        '--enable', 'skip_host_skill_discovery', '-c', 'approval_policy=never', '-c', 'web_search=disabled',
-        '-c', `model_reasoning_effort=${effort}`, '--model', model, '--color', 'never', '--json',
-        '--output-last-message', last, '-'];
-    } else {
-      argv = ['copilot', '--model', model, '--reasoning-effort', effort, '--silent', '--output-format', 'json',
-        '--stream', 'off', '--no-color', '--no-auto-update', '--no-custom-instructions', '--no-bash-env',
-        '--no-ask-user', '--disable-builtin-mcps', '--sync-session=off', '--available-tools=maxxing_no_tools',
-        '--deny-tool=shell', '--deny-tool=read', '--deny-tool=write', '--deny-tool=url', '--deny-tool=memory',
-        '--disallow-temp-dir', '--max-ai-credits', '30'];
-    }
-    const result = await runCommand(argv, { cwd: workspace, env, stdin, timeoutMs: 120000, maxOutputBytes: outputCap });
-    requireReply(result.termination === 'exit' && result.code === 0 && result.signal === null);
-    const answer = provider === 'openai'
-      ? codexAnswer(result.stdout, await readAnswer(last), model)
-      : copilotAnswer(result.stdout, model);
-    for (const name of credentialNames[provider]) requireReply(!env[name] || !answer.includes(env[name]));
-    return answer;
-  } catch {
-    throw new Error('Native inference failed');
-  } finally {
-    if (workspace !== undefined) {
-      try {
-        await rm(workspace, { recursive: true });
-      } catch {
-        throw new Error('Native inference workspace cleanup failed');
-      }
-    }
-  }
+type CommandArgs = Parameters<typeof runCommand>;
+type InferenceSeams = {
+  sourceEnv: () => Readonly<NodeJS.ProcessEnv>;
+  createWorkspace: () => Promise<string>;
+  makeDirectory: (path: string) => Promise<void>;
+  removeWorkspace: (path: string) => Promise<void>;
+  readAnswer: (path: string) => Promise<Buffer>;
+  command: typeof runCommand;
+};
+
+function commandOptions(cwd: string, env: CommandOptions['env'], input: string): CommandOptions {
+  return { cwd, env, stdin: Buffer.from(input, 'utf8'), timeoutMs, maxOutputBytes: outputCap };
 }
 
-export function validateInferenceFixture(): void {
+function commandFailure({ termination, code, signal }: CommandResult): string | null {
+  if (termination === 'timeout') return `timed out after ${timeoutSeconds} seconds`;
+  if (termination !== 'exit') return 'output over the byte limit';
+  if (signal !== null) return `killed by signal ${signal}`;
+  if (code === null) return 'invalid reply';
+  return code === 0 ? null : `exited with status ${code}`;
+}
+
+function inferenceWith(seams: InferenceSeams) {
+  return async function runInference(route: Route, prompt: string): Promise<string> {
+    const { provider, model, effort } = route;
+    if ((provider !== 'openai' && provider !== 'copilot' && provider !== 'claude') ||
+        typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/.test(model) ||
+        typeof effort !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(effort) ||
+        typeof prompt !== 'string') throw new TypeError('Invalid inference input');
+    if (provider === 'claude' ? !claudePromptFits(prompt) : Buffer.byteLength(prompt, 'utf8') > promptCaps[provider]) {
+      throw new Error('Inference prompt exceeds provider byte limit');
+    }
+    let workspace: string | undefined;
+    let failure: string | null = null;
+    try {
+      workspace = await seams.createWorkspace();
+      const last = join(workspace, 'answer');
+      let argv: string[];
+      let options: CommandOptions;
+      if (provider === 'claude') {
+        const { argv: claudeArgv, cwd, input, env } = claudeInvocation(model, prompt, workspace, seams.sourceEnv());
+        argv = claudeArgv;
+        const definedEnv = Object.fromEntries(Object.entries(env)
+          .filter((entry): entry is [string, string] => entry[1] !== undefined));
+        options = commandOptions(cwd, definedEnv, input);
+      } else {
+        const home = join(workspace, 'home');
+        const cache = join(workspace, 'cache');
+        const temp = join(workspace, 'tmp');
+        for (const directory of [home, cache, temp]) await seams.makeDirectory(directory);
+        const env = providerEnvironment(provider, seams.sourceEnv(), home, cache, temp);
+        options = commandOptions(workspace, env, prompt);
+        if (provider === 'openai') {
+          argv = ['codex', 'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
+            '--skip-git-repo-check', '--sandbox', 'read-only', '--disable', 'shell_tool',
+            '--disable', 'hooks', '--disable', 'plugins', '--disable', 'multi_agent_v2',
+            '--enable', 'skip_host_skill_discovery', '-c', 'approval_policy=never', '-c', 'web_search=disabled',
+            '-c', `model_reasoning_effort=${effort}`, '--model', model, '--color', 'never', '--json',
+            '--output-last-message', last, '-'];
+        } else {
+          argv = ['copilot', '--model', model, '--reasoning-effort', effort, '--silent', '--output-format', 'json',
+            '--stream', 'off', '--no-color', '--no-auto-update', '--no-custom-instructions', '--no-bash-env',
+            '--no-ask-user', '--disable-builtin-mcps', '--sync-session=off', '--available-tools=maxxing_no_tools',
+            '--deny-tool=shell', '--deny-tool=read', '--deny-tool=write', '--deny-tool=url', '--deny-tool=memory',
+            '--disallow-temp-dir', '--max-ai-credits', '30'];
+        }
+      }
+      const result = await seams.command(argv, options);
+      failure = commandFailure(result);
+      requireReply(failure === null);
+      const answer = provider === 'claude' ? parseClaudeReply(decoder.decode(result.stdout))
+        : provider === 'openai' ? codexAnswer(result.stdout, await seams.readAnswer(last), model)
+        : copilotAnswer(result.stdout, model);
+      requireReply(answer !== null);
+      for (const name of credentialNames[provider]) {
+        const credential = options.env?.[name];
+        if (credential && answer.includes(credential)) failure = 'reply contained a credential';
+        requireReply(failure === null);
+      }
+      return answer;
+    } catch {
+      throw new NativeInferenceError(`Native inference failed: ${provider} ${failure ?? 'invalid reply'}`);
+    } finally {
+      if (workspace !== undefined) {
+        try {
+          await seams.removeWorkspace(workspace);
+        } catch {
+          throw new Error('Native inference workspace cleanup failed');
+        }
+      }
+    }
+  };
+}
+
+export const runInference = inferenceWith({
+  sourceEnv: () => process.env,
+  createWorkspace: async () => mkdtemp(join(await realpath(tmpdir()), 'maxxing-inference-')),
+  makeDirectory: path => mkdir(path, { mode: 0o700 }),
+  removeWorkspace: path => rm(path, { recursive: true }),
+  readAnswer,
+  command: runCommand,
+});
+
+export async function validateInferenceFixture(): Promise<void> {
   const neutral = { PATH: '/trusted/bin', HOME: '/trusted/home', USER: 'fixture', LOGNAME: 'fixture',
     LANG: 'en_US.UTF-8', LC_ALL: 'C' };
   const parent = { ...neutral, XDG_CONFIG_HOME: '/ignored', TMPDIR: '/ignored', COPILOT_HOME: '/ignored',
@@ -401,6 +521,42 @@ export function validateInferenceFixture(): void {
     assert.throws(() => copilotAnswer(jsonl(log.with(index, replacement)), model), /Invalid inference reply/);
   }
   assert.throws(() => copilotAnswer(jsonl([...log, reasoning]), model), /Invalid inference reply/);
+
+  const firstChunk = { chunkIndex: 0, chunkCount: 2 };
+  const lastChunk = { chunkIndex: 1, chunkCount: 2 };
+  const providerTools = { serverTools: { provider: ' fixture ' } };
+  const chunkAnswer = (first: RecordValue, last: RecordValue) => {
+    const reply = jsonl(log.with(11, event('assistant.message', { model, content: '', toolRequests: [], ...first }))
+      .with(12, event('assistant.message', { ...liveMessage, ...last })));
+    return copilotAnswer(Buffer.from(reply.toString().replace(/("chunk(?:Index|Count)":)"raw:([-+.0-9eE]+)"/g, '$1$2')), model);
+  };
+  for (const tools of [providerTools, {}, { serverTools: [] }, { serverTools: { provider: '\u0085' } }]) {
+    assert.equal(chunkAnswer({ ...firstChunk, ...tools }, lastChunk), liveMessage.content);
+  }
+  assert.equal(chunkAnswer(providerTools, {}), liveMessage.content);
+  assert.equal(chunkAnswer({ ...providerTools, chunkIndex: 'raw:-0.0', chunkCount: 'raw:9007199254740991.0' },
+    { chunkIndex: 'raw:90071992547409900e-1', chunkCount: Number.MAX_SAFE_INTEGER }), liveMessage.content);
+  for (const invalid of [
+    { chunkIndex: 1 }, { chunkCount: 2 },
+    { chunkIndex: -1, chunkCount: 2 },
+    { chunkIndex: 'raw:1.00000000000000001', chunkCount: 2 },
+    { chunkIndex: 'raw:1e-400', chunkCount: 2 },
+    { chunkIndex: '1', chunkCount: 2 },
+    { chunkIndex: 1, chunkCount: null },
+    { chunkIndex: 1, chunkCount: 9007199254740992 },
+    { chunkIndex: 2, chunkCount: 2 },
+    { chunkIndex: 3, chunkCount: 2 },
+  ]) {
+    assert.throws(() => chunkAnswer({ ...invalid, ...providerTools }, lastChunk), /Invalid inference reply/);
+    assert.throws(() => chunkAnswer({ ...firstChunk, ...providerTools }, invalid), /Invalid inference reply/);
+  }
+  for (const serverTools of [
+    { provider: 'fixture', extra: true }, { provider: ' \ufeff\t' }, { provider: 1 },
+    {}, ['fixture'], 'fixture', null,
+  ]) {
+    assert.throws(() => chunkAnswer({ ...firstChunk, serverTools }, lastChunk), /Invalid inference reply/);
+  }
+
   const codex = [{ type: 'thread.started', thread_id: 'fixture' }, { type: 'turn.started' },
     { type: 'item.completed', item: { type: 'reasoning', id: 'r', text: 'not an answer' } },
     { type: 'item.completed', item: { type: 'agent_message', id: 'a', text: 'answer' } },
@@ -410,4 +566,129 @@ export function validateInferenceFixture(): void {
   assert.throws(() => codexAnswer(jsonl(codex.with(2,
     { type: 'item.completed', item: { type: 'command_execution', id: 'r', text: 'unsafe' } })),
   Buffer.from('answer'), model), /Invalid inference reply/);
+  await validateClaudeFixture();
+  await validateInferenceFailures();
+}
+
+async function validateInferenceFailures(): Promise<void> {
+  const prompt = 'fixture-prompt-sentinel';
+  const stdout = 'fixture-stdout-sentinel';
+  const stderr = 'fixture-stderr-sentinel';
+  const env = 'fixture-environment-sentinel';
+  const credential = 'fixture-credential-sentinel';
+  const reply = (result: string) => Buffer.from(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result }));
+  const success: CommandResult = { termination: 'exit', code: 0, signal: null,
+    stdout: Buffer.from(stdout), stderr: Buffer.from(stderr) };
+  const cases: [Route['provider'], Partial<CommandResult>, string, boolean?][] = [
+    ['copilot', { termination: 'timeout', code: null, signal: 'SIGKILL' }, 'timed out after 600 seconds'],
+    ['openai', { code: 37 }, 'exited with status 37'],
+    ['claude', { code: null, signal: 'SIGTERM' }, 'killed by signal SIGTERM'],
+    ['copilot', { termination: 'output-limit', code: null, signal: 'SIGKILL' }, 'output over the byte limit'],
+    ['copilot', {}, 'invalid reply'],
+    ['claude', { stdout: reply(`${stdout} ${credential}`) }, 'reply contained a credential'],
+    ['claude', { stdout: reply(stdout) }, 'Native inference workspace cleanup failed', true],
+  ];
+  for (const [provider, result, reason, cleanupFails] of cases) {
+    const key = credentialNames[provider][0];
+    const calls: CommandOptions[] = [];
+    const infer = inferenceWith({
+      sourceEnv: () => ({ HOME: env, [key]: credential }),
+      createWorkspace: async () => '/fixture/work',
+      makeDirectory: async () => {},
+      removeWorkspace: async () => { if (cleanupFails) throw new Error(env); },
+      readAnswer: async () => assert.fail('Unexpected answer file'),
+      command: async (_argv, options) => {
+        calls.push(options);
+        return { ...success, ...result };
+      },
+    });
+    const expected = cleanupFails ? reason : `Native inference failed: ${provider} ${reason}`;
+    await assert.rejects(infer({ provider, model: 'fixture-model', effort: 'low' }, prompt), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, expected);
+      for (const sentinel of [prompt, stdout, stderr, env, credential]) assert.ok(!error.message.includes(sentinel));
+      return true;
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].timeoutMs, 600000);
+    assert.deepEqual(calls[0].stdin, Buffer.from(prompt));
+    assert.equal(calls[0].env?.HOME, env);
+    assert.equal(calls[0].env?.[key], credential);
+  }
+}
+
+async function validateClaudeFixture(): Promise<void> {
+  const route: Route = { provider: 'claude', model: 'claude-fixture', effort: 'fixture_effort' };
+  const argv = ['claude', '-p', '--output-format', 'json', '--model', 'claude-fixture', '--tools', '',
+    '--no-session-persistence', '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands'];
+  const env = { PATH: '/fixture/bin', HOME: '/fixture/home', TMPDIR: '/fixture/tmp', USER: 'fixture-user',
+    LOGNAME: 'fixture-login', LANG: 'en_US.UTF-8', LC_ALL: 'C',
+    ANTHROPIC_API_KEY: 'fake-anthropic-key', CLAUDE_CODE_OAUTH_TOKEN: 'fake-claude-oauth' };
+  const parent = Object.freeze({ ...env, OPENAI_API_KEY: 'fake-openai', CODEX_API_KEY: 'fake-codex',
+    COPILOT_GITHUB_TOKEN: 'fake-copilot', GH_TOKEN: 'fake-gh', EXTRA: 'ignored' });
+  const prompt = ' \u00e9 prompt\n';
+  const limits = { timeoutMs: 600000, maxOutputBytes: 1048576 };
+  assert.deepEqual(claudeInvocation(route.model, prompt, '/fixture/direct', parent), {
+    argv, cwd: '/fixture/direct', input: prompt, env, ...limits,
+  });
+  const emptyEnv = claudeInvocation(route.model, prompt, '/fixture/direct', {}).env;
+  const absentPath: typeof emptyEnv.PATH = undefined;
+  assert.equal(emptyEnv.PATH, absentPath);
+  assert.deepEqual(emptyEnv, {});
+
+  const reply = { type: 'result', subtype: 'success', is_error: false, result: ' \u00e9 answer\n', extra: 1 };
+  let stdout = JSON.stringify(reply);
+  let sourceEnv: Readonly<NodeJS.ProcessEnv> = parent;
+  let created = 0;
+  const removed: string[] = [];
+  const calls: CommandArgs[] = [];
+  const infer = inferenceWith({
+    sourceEnv: () => sourceEnv,
+    createWorkspace: async () => `/fixture/work-${++created}`,
+    makeDirectory: async () => assert.fail('Unexpected mkdir for Claude'),
+    removeWorkspace: async path => { removed.push(path); },
+    readAnswer: async () => assert.fail('Unexpected answer file for Claude'),
+    command: async (...args) => {
+      calls.push(args);
+      return { termination: 'exit', code: 0, signal: null, stdout: Buffer.from(stdout, 'utf8'), stderr: Buffer.alloc(0) };
+    },
+  });
+  const atLimit = '\u00e9'.repeat(36000);
+  const overLimit = atLimit + 'x';
+  assert.equal(claudePromptFits(atLimit), true);
+  assert.equal(claudePromptFits(overLimit), false);
+  assert.equal(parseClaudeReply(stdout), reply.result);
+  assert.equal(await infer(route, prompt), reply.result);
+  sourceEnv = { PATH: undefined, HOME: '', EXTRA: 'ignored' };
+  stdout = JSON.stringify({ ...reply, result: '' });
+  assert.equal(parseClaudeReply(stdout), '');
+  assert.equal(await infer(route, atLimit), '');
+  assert.deepEqual(calls, [
+    [argv, { cwd: '/fixture/work-1', env, stdin: Buffer.from(prompt, 'utf8'), ...limits }],
+    [argv, { cwd: '/fixture/work-2', env: { HOME: '' }, stdin: Buffer.from(atLimit, 'utf8'), ...limits }],
+  ]);
+  for (const invalid of [{ model: '--model' }, { model: 'two words' }, { effort: '--high' }, { effort: 'a/b' }]) {
+    await assert.rejects(infer({ ...route, ...invalid }, prompt), { name: 'TypeError', message: 'Invalid inference input' });
+  }
+  await assert.rejects(infer(route, overLimit), /Inference prompt exceeds provider byte limit/);
+  assert.equal(created, 2);
+  assert.equal(calls.length, 2);
+
+  const invalidReplies = ['{', `${JSON.stringify(reply)}\n${JSON.stringify(reply)}`, 'null', '[]', '"result"', 'false', '1',
+    ...[{ result: undefined }, { result: 1 }, { type: undefined }, { type: 'message' },
+      { subtype: undefined }, { subtype: 'error' }, { is_error: true }, { is_error: undefined }, { is_error: 'false' }]
+      .map(fields => JSON.stringify({ ...reply, ...fields }))];
+  for (stdout of invalidReplies) {
+    assert.equal(parseClaudeReply(stdout), null, stdout);
+    await assert.rejects(infer(route, prompt), { message: 'Native inference failed: claude invalid reply' });
+  }
+  sourceEnv = parent;
+  for (const credential of [env.ANTHROPIC_API_KEY, env.CLAUDE_CODE_OAUTH_TOKEN]) {
+    const result = `Answer contains ${credential}.`;
+    stdout = JSON.stringify({ ...reply, result });
+    assert.equal(parseClaudeReply(stdout), result);
+    await assert.rejects(infer(route, prompt), { message: 'Native inference failed: claude reply contained a credential' });
+  }
+  assert.equal(calls.length, 4 + invalidReplies.length);
+  assert.deepEqual(removed, calls.map(([, options]) => options.cwd));
 }

@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maxxing</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: #f6f5f1; --card: #ffffff; --ink: #1c1b18; --muted: #6b6860; --line: #e2dfd6;
+    --landed: #1a7f4b; --parked: #b3261e; --ready: #8a6a00;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #141412; --card: #1e1d1a; --ink: #ecebe6; --muted: #9c988d; --line: #33312c;
+      --landed: #4cc38a; --parked: #ff8a80; --ready: #e0b84c;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.45 system-ui, sans-serif; }
+  main { max-width: 60rem; margin: 0 auto; padding: 1rem; display: grid; gap: 1rem; }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1rem; min-width: 0; }
+  h1, h2 { margin: 0; font-size: 1.05rem; }
+  p { margin: .35rem 0 0; }
+  .facts, .title, .detail, .subject, .empty { color: var(--muted); }
+  .detail, code { font: 12.5px ui-monospace, monospace; }
+  ul { list-style: none; margin: .75rem 0 0; padding: 0; display: grid; gap: .3rem; }
+  li { display: flex; gap: .6rem; align-items: baseline; min-width: 0; }
+  .id { font-weight: 600; white-space: nowrap; }
+  .title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .detail { margin-left: auto; white-space: nowrap; }
+  .badge { font-size: .72rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; padding: .08rem .45rem;
+    border: 1px solid currentColor; border-radius: 999px; white-space: nowrap; }
+  .landed .badge { color: var(--landed); }
+  .failed .badge, .parked .badge { color: var(--parked); } .ready .badge { color: var(--ready); }
+  .waiting .badge { color: var(--muted); }
+  #pulse { position: fixed; top: .5rem; right: .75rem; font-size: .75rem; color: var(--muted); }
+  #pulse.live { color: var(--landed); } #pulse.stale { color: var(--parked); }
+  @media (max-width: 40rem) { .title { display: none; } }
+</style>
+</head>
+<body>
+<span id="pulse">connecting</span>
+<main></main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

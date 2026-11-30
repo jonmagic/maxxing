@@ -10,9 +10,26 @@ Build reference implementations that give engineers a starting point for the con
 
 Each v1 proves self-improvement by running a deterministic selfcheck and landing a real change to its own source through its native entry point. Each live landing needs a bounded contract, an isolated workspace, deterministic gates, an independent reviewer, and a health check before the target ref advances. Git trailers must allow replay to recognize the landing without another model call.
 
-Use the shared OpenAI allowance across handoffs. Prefer OpenAI for builds within that allowance, use GitHub Copilot for overflow and fresh independent review, and leave Claude deferred. Keep review, protected paths, and ref updates under engine control.
+Use the shared OpenAI allowance across handoffs. Prefer OpenAI for builds within that allowance and use GitHub Copilot for overflow and fresh independent review. A goal the Copilot builder cannot finish may escalate to Claude. Keep review, protected paths, and ref updates under engine control.
 
 After verifying its own landing and replay, each implementation bootstraps an executable successor if there is one. Once its v1 proof and any successor handoff are complete, it waits for Jonathan Hoyt to assign a project beyond Maxxing. Stop advancing when verification fails. Resume from the last verified Git tip after diagnosis.
+
+## Lead with one implementation
+
+One implementation at a time leads the guide's next milestone, and the others port only what it has proven. TypeScript now runs its own queue and external targets without a separate driver. It leads the next port queue: workspace file-tool builders, verified rollback and replay, watchdog and repair guards, and explicit Git sync and issue intake.
+
+Port the capabilities in that order. Each port needs a sandboxed tool-driven landing and protected-path rejection, an exact engine rollback and plain human revert after state loss, a hung grandchild and A→B→A fault, and an offline fast-forward/divergence and intake proof before it can take unattended targets.
+
+| Port goal | Starting point |
+| --- | --- |
+| C#: port target lifecycle and fault checks | Extend the [verified landing and recovery path](implementations/csharp/README.md). |
+| Swift: port target lifecycle and fault checks | Build from the [native queue and process cleanup checks](implementations/swift/README.md). |
+| Ruby: port target lifecycle and fault checks | Build from the [native queue and state-loss replay checks](implementations/ruby/README.md). |
+| Go: port target lifecycle and fault checks | Finish the [native queue landing and replay](implementations/go/README.md) first, then port the verified behavior. |
+
+## Apply the findings from the running engine
+
+The [guide refresh](docs/guide-refresh.md) tracks the new implementation goals and the proof each one needs. Runners that have demonstrated native landings and replay can apply the goals to their own source in rotation. Hand a runner an unattended project only after its single-repository proofs pass and @jonmagic approves its review baseline and target.
 
 ## Keep running and keep the project reachable
 

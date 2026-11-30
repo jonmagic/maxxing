@@ -17,6 +17,15 @@ public func runtimeRunQueue(_ repository: Swift.String, _ state: Swift.String, _
     }
 }
 
+public func runtimeRunStatus(_ repository: Swift.String) {
+    do {
+        Swift.print("main \(try NativeQueue.status(repository: Foundation.URL(fileURLWithPath: repository)))")
+    } catch {
+        writeError("Status unavailable: invalid or unavailable bare repository")
+        exit(1)
+    }
+}
+
 public func runtimeRunAction(_ arguments: Swift.Array<Swift.String>) -> Swift.Bool {
     runSwiftAction(arguments)
 }

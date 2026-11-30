@@ -1,0 +1,26 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-5.3-codex", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "claude-sonnet-5.5", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-5.3-codex", "effort": "low" },
+  "goals": [
+    {
+      "id": "go-native-state-lock",
+      "ambitionId": "multilingual-self-host",
+      "title": "Admit private Go queue storage and hold its canonical lock",
+      "body": "Add macOS state-directory admission and locking in state_lock.go. The predecessor verifies live Go on macOS. Keep the existing Linux CLI build and refuse state I/O before touching the path on Linux. The pinned baseline already fails to build on Windows in command.go at syscall.SysProcAttr.Setpgid, syscall.Kill and syscall.Wait4. Windows support is a separate port. Require a dedicated canonical absolute path pinned with os.Root. Before creating queue.lock and again under the lock, reject unrelated entries, symlinks, aliases, unsafe ownership, modes, access grants and linked files. Check an existing openai-reservations file even with zero model budget. Accept the private layout used by existing Maxxing runners, including recognized candidate or staging paths. Query bounded extended ACL data on the same descriptor used to confirm the entry. Hold a nonblocking exclusive flock on the same open queue.lock for the callback. Confirm its canonical identity after the final directory scan and before the callback, then again after either a successful or failing callback. Add --fixture-go-state-lock to main.go with pure cases for expected entry names, modes and ACL records, and exact stdout PASS GoStateLockFixture. The operator separately checks real storage, rejected admission and Ruby lock contention. Keep existing routes. Later contracts handle reservation writes and attempt receipts.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/state_lock.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": [],
+      "checks": [
+        { "args": ["--fixture-go-state-lock"], "expectedOutput": "PASS GoStateLockFixture" },
+        { "args": ["--fixture-go-command"], "expectedOutput": "PASS GoCommandFixture" },
+        { "args": ["--fixture-go-contracts"], "expectedOutput": "PASS GoContractsFixture" }
+      ],
+      "language": "go"
+    }
+  ]
+}

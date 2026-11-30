@@ -8,7 +8,13 @@ case "$2" in
         printf '%s\n' '{"type":"assistant.message","data":{"model":"fixture-builder","toolRequests":[],"content":"{\"edits\":[{\"path\":\"implementations/swift/src/Maxxing/SwiftActions.swift\",\"old\":\"maxxing-swift 0.1.0\",\"new\":\"maxxing-swift 0.1.1\"}]}"}}'
         ;;
     fixture-review)
-        printf '%s\n' '{"type":"assistant.message","data":{"model":"fixture-review","toolRequests":[],"content":"{\"approved\":true}"}}'
+        if [ -f "$(dirname "$0")/omit-review-reason" ]; then
+            printf '%s\n' '{"type":"assistant.message","data":{"model":"fixture-review","toolRequests":[],"content":"{\"accept\":true}"}}'
+        elif [ -f "$(dirname "$0")/decline-review" ]; then
+            printf '%s\n' '{"type":"assistant.message","data":{"model":"fixture-review","toolRequests":[],"content":"{\"accept\":false,\"reason\":\"Fixture declined.\"}"}}'
+        else
+            printf '%s\n' '{"type":"assistant.message","data":{"model":"fixture-review","toolRequests":[],"content":"{\"reason\":\"The candidate passed the fixture checks.\",\"accept\":true}"}}'
+        fi
         ;;
     *) exit 1 ;;
 esac

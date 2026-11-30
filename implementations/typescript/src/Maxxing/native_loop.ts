@@ -1,0 +1,583 @@
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { parseJson, parseQueue, type Goal as GoalContract } from './native_contracts.ts';
+import { executable, pinGit } from './native_git.ts';
+import { NativeInferenceError, runInference } from './native_inference.ts';
+import { readMainLanded } from './native_loop_git.ts';
+import { boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, planTargetProposals, proposalsForHumanReview, targetProposal, type ProposedGoal, type TargetPlannerScope } from './native_planner.ts';
+import { passAllowed, recordPass, settlePass, type PassRecord, type PassView } from './native_planner_pass.ts';
+import { sourceProfiles } from './native_profile.ts';
+import { runQueue } from './native_queue.ts';
+import { RepairStalledError } from './native_repair.ts';
+import { nextAction, reconcile } from './native_scheduler.ts';
+import type { Action, Snapshot } from './native_scheduler.ts';
+
+export { readLandedTrailers } from './native_loop_git.ts';
+
+type Goal = { id: string; dependsOn: readonly string[] };
+type Fields = Record<string, unknown>;
+type Result = { line: string; status: 0 | 1 };
+type PlannerFile = 'planner.json' | 'proposals.json' | 'admitted.json';
+type StateFile = PlannerFile | 'failures.json';
+export type FailureState = Readonly<Record<string, Readonly<{ count: number; reason: string }>>>;
+type StateIO = {
+  readFailures(): string | null;
+  readState(file: PlannerFile): unknown;
+  writeState(file: StateFile, value: PassRecord | readonly unknown[] | FailureState): void;
+};
+type PlannerTree = { paths: readonly string[]; sizes: ReadonlyMap<string, number> };
+type PlannerTreeResult = PlannerTree | readonly string[];
+export type PlannerIO = StateIO & {
+  objective: string;
+  ambitionId?: string;
+  reviewer: Parameters<typeof runInference>[0];
+  manifestGoals: readonly GoalContract[];
+  regressionChecks?: GoalContract['checks'];
+  target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[] };
+  readTip(): string | Promise<string>;
+  readTree(request: ReturnType<typeof plannerTreeRequest>): PlannerTreeResult | Promise<PlannerTreeResult>;
+  readObjective(): string | undefined;
+  infer: typeof runInference;
+  now(): number;
+};
+type LoopIO = {
+  readLanded(landingTip: string | undefined, goalIds: ReadonlySet<string>, admitted: ReadonlyMap<string, Fields>): ReadonlySet<string> | Promise<ReadonlySet<string>>;
+  runGoal(id: string, admitted?: Fields): void | Promise<void>;
+  reportFailure(id: string, error: unknown): void;
+};
+
+function isRecord(value: unknown): value is Fields {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const reasonByteLimit = 1000;
+const failureReason = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+export function parseFailures(raw: string | null): FailureState {
+  if (raw === null) return {};
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch (error) {
+    throw new Error('Invalid failures.json', { cause: error });
+  }
+  if (!isRecord(value)) throw new Error('Invalid failures.json');
+  return Object.fromEntries(Object.entries(value).map(([id, entry]) => {
+    if (!isRecord(entry)) throw new Error('Invalid failures.json');
+    const { count, reason } = entry;
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 ||
+        typeof reason !== 'string' || Buffer.byteLength(reason, 'utf8') > reasonByteLimit) {
+      throw new Error('Invalid failures.json');
+    }
+    return [id, { count, reason }] as const;
+  }));
+}
+
+export function recordFailure(state: FailureState, id: string, reason: string, alreadyFailedThisRun: boolean): FailureState {
+  const previous = Object.hasOwn(state, id) ? state[id] : undefined;
+  const count = previous ? previous.count + (alreadyFailedThisRun ? 0 : 1) : 1;
+  if (!Number.isSafeInteger(count)) throw new Error(`Failure count exceeds safe integer range for ${id}`);
+  let start = reason.length;
+  let bytes = 0;
+  while (start > 0) {
+    let next = start - 1;
+    const last = reason.charCodeAt(next);
+    const before = reason.charCodeAt(next - 1);
+    if (last >= 0xdc00 && last <= 0xdfff && before >= 0xd800 && before <= 0xdbff) next--;
+    bytes += Buffer.byteLength(reason.slice(next, start), 'utf8');
+    if (bytes > reasonByteLimit) break;
+    start = next;
+  }
+  return { ...state, [id]: { count, reason: reason.slice(start) } };
+}
+
+export function parkedFriction(state: FailureState): ReadonlyArray<Readonly<{ id: string; reason: string }>> {
+  return Object.entries(state).filter(([, { count }]) => count >= 2).map(([id, { reason }]) => ({ id, reason }));
+}
+
+function readRegressionChecks(value: unknown): GoalContract['checks'] {
+  const invalid = (): never => { throw new Error('Invalid loop manifest regressionChecks'); };
+  if (!Array.isArray(value)) return invalid();
+  const checks = Array.from(value, (entry: unknown) => {
+    if (!isRecord(entry) || Reflect.ownKeys(entry).length !== 2 ||
+        !Object.hasOwn(entry, 'args') || !Object.hasOwn(entry, 'expectedOutput') ||
+        !Array.isArray(entry.args) || typeof entry.expectedOutput !== 'string') return invalid();
+    const args = Array.from(entry.args, (arg: unknown) => typeof arg === 'string' ? arg : invalid());
+    return { args, expectedOutput: entry.expectedOutput };
+  });
+  // Use the queue parser as the authority for goal-check limits.
+  return parseQueue(Buffer.from(JSON.stringify({
+    openAiCallsPerDay: 2,
+    openAiBuilder: { provider: 'openai', model: 'gpt-5.3-codex', effort: 'medium' },
+    copilotBuilder: { provider: 'copilot', model: 'gpt-5.2-codex', effort: 'medium' },
+    copilotReviewer: { provider: 'copilot', model: 'gpt-5.3-codex', effort: 'medium' },
+    goals: [{
+      id: 'loop-regression-checks', ambitionId: 'guide-refresh', title: 'Regression checks',
+      body: 'Validate regression checks', language: 'typescript',
+      editableFiles: [sourceProfiles.typescript.root + 'native_loop.ts'], contextFiles: [], checks,
+    }],
+  }))).goals[0].checks;
+}
+
+export function splitLoopManifest(input: unknown) {
+  if (!isRecord(input) || !Array.isArray(input.goals)) {
+    throw new Error('Loop manifest requires a goals array');
+  }
+  const { objective: value, regressionChecks: rawChecks, ...queue } = input;
+  const regressionChecks = Object.hasOwn(input, 'regressionChecks') ? readRegressionChecks(rawChecks) : undefined;
+  let objective: string | undefined;
+  if (Object.hasOwn(input, 'objective')) {
+    if (typeof value !== 'string' || value.trim() === '') {
+      throw new Error('Loop manifest objective must be a nonblank string');
+    }
+    objective = value;
+  }
+  const goals: Goal[] = [];
+  const queueGoals = input.goals.map((value: unknown) => {
+    if (!isRecord(value) || typeof value.id !== 'string') {
+      throw new Error('Loop manifest goal requires a string ID');
+    }
+    const { id } = value;
+    const { dependsOn, ...goal } = value;
+    const dependencies: string[] = [];
+    if (Object.hasOwn(value, 'dependsOn')) {
+      if (!Array.isArray(dependsOn)) throw new Error(`Invalid dependsOn for ${id}`);
+      for (const dependency of dependsOn) {
+        if (typeof dependency !== 'string') throw new Error(`Invalid dependsOn for ${id}`);
+        dependencies.push(dependency);
+      }
+    }
+    goals.push({ id, dependsOn: dependencies });
+    return goal;
+  });
+  const ids = new Set(goals.map(goal => goal.id));
+  for (const goal of goals) {
+    for (const dependency of goal.dependsOn) {
+      if (!ids.has(dependency)) throw new Error(`Unknown dependency ${dependency} for ${goal.id}`);
+    }
+  }
+  return {
+    goals, objective, queue: { ...queue, goals: queueGoals },
+    ...(regressionChecks === undefined ? {} : { regressionChecks }),
+  };
+}
+
+export function singleGoalManifest(queue: { goals: readonly Fields[] }, id: string): string {
+  const goal = queue.goals.find(goal => goal.id === id);
+  if (!goal) throw new Error(`Unknown loop goal ${id}`);
+  return JSON.stringify({ ...queue, goals: [goal] });
+}
+
+export function loopSnapshot(
+  goals: readonly Goal[], landed: ReadonlySet<string>, parked: ReadonlySet<string>, objective?: string,
+): Snapshot {
+  const tasks = reconcile(goals.map(goal => ({
+    ...goal,
+    state: goal.dependsOn.length ? 'waiting' : 'ready',
+    rounds: 0,
+    maxRounds: 1,
+  })), landed);
+  for (const task of tasks) {
+    if (task.state !== 'landed' && parked.has(task.id)) task.state = 'parked';
+  }
+  return { tasks, slots: 1, running: 0, tipHealthy: true, paused: false, plannerAllowed: objective !== undefined };
+}
+
+export function finishLoop(action: Exclude<Action, { kind: 'dispatch' }>, snapshot: Snapshot): Result {
+  return {
+    line: action.kind === 'wait' ? `wait ${action.reason} ${action.wakeOn}` : action.kind,
+    status: snapshot.tasks.every(task => task.state === 'landed') ? 0 : 1,
+  };
+}
+
+function readPassRecord(value: unknown): PassRecord | null {
+  if (value === undefined) return null;
+  if (isRecord(value)) {
+    const { ambitionHash, landingTip, finishedAt, emptyPasses } = value;
+    if (typeof ambitionHash === 'string' && typeof landingTip === 'string' &&
+        typeof finishedAt === 'number' && typeof emptyPasses === 'number') {
+      return { ambitionHash, landingTip, finishedAt, emptyPasses };
+    }
+  }
+  throw new Error('Invalid planner.json');
+}
+
+function readList(value: unknown, file: PlannerFile): readonly unknown[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error(`Invalid ${file}`);
+  return value;
+}
+
+export function decodeSavedProposals(raw: string | undefined): readonly unknown[] {
+  return readList(raw === undefined ? undefined : parseJson(raw), 'proposals.json').map(entry =>
+    isRecord(entry) && !Object.hasOwn(entry, 'contextFiles') ? { ...entry, contextFiles: [] } : entry);
+}
+
+export function hasInvalidExpectedOutput(checks: GoalContract['checks']): boolean {
+  return checks.some(({ expectedOutput }) => expectedOutput === '' || Buffer.byteLength(expectedOutput, 'utf8') > 200);
+}
+
+export function mergeRegressionChecks(
+  checks: GoalContract['checks'], regressionChecks: GoalContract['checks'],
+): GoalContract['checks'] {
+  const merged = [...checks];
+  for (const check of regressionChecks) {
+    if (!merged.some(({ args, expectedOutput }) => expectedOutput === check.expectedOutput &&
+        args.length === check.args.length && args.every((arg, i) => arg === check.args[i]))) merged.push(check);
+  }
+  return merged;
+}
+
+function decideProposalAdmission(
+  proposal: ProposedGoal, { paths, sizes }: PlannerTree, ambitionId: string, regressionChecks: GoalContract['checks'],
+  target?: PlannerIO['target'],
+): { contract: Omit<GoalContract, 'language'> & { language?: 'typescript' }; budgetReason: null } |
+   { contract: null; budgetReason: string } {
+  const { id, title, acceptance, nonGoals, whyNow, editableFiles, contextFiles = [], checks } = proposal;
+  const combinedPaths = [...editableFiles, ...contextFiles];
+  for (const path of combinedPaths) {
+    if (!sizes.has(path) && paths.includes(path)) throw new Error(`Missing landing-tip byte count for ${path}`);
+  }
+  const budgetReason = editableBudgetReason(combinedPaths, sizes);
+  if (budgetReason !== null) return { contract: null, budgetReason };
+  const body = `Acceptance: ${acceptance}\n\nNon-goals:\n${nonGoals.map(item => `- ${item}`).join('\n')}\n\nWhy now: ${whyNow}`;
+  return {
+    contract: {
+      id, ambitionId, title, body, editableFiles, contextFiles,
+      ...(target ? { checks: target.checks.map(args => ({ args, expectedOutput: '' })) } :
+        { language: 'typescript', checks: mergeRegressionChecks(checks, regressionChecks) }),
+    },
+    budgetReason: null,
+  };
+}
+
+const hashObjective = (objective: string) => createHash('sha256').update(objective).digest('hex');
+const plannerCooldownMs = 10 * 60 * 1000;
+
+export async function watchRepository(run: () => Promise<number>): Promise<number> {
+  const stop = new AbortController();
+  const finish = () => stop.abort();
+  process.once('SIGINT', finish);
+  process.once('SIGTERM', finish);
+  try {
+    let status = 0;
+    while (!stop.signal.aborted) {
+      try {
+        status = await run();
+      } catch (error) {
+        if (!(error instanceof NativeInferenceError)) throw error;
+        console.error(error.message);
+        status = 1;
+      }
+      if (stop.signal.aborted) break;
+      try {
+        await sleep(plannerCooldownMs, undefined, { signal: stop.signal });
+      } catch (error) {
+        if (!stop.signal.aborted) throw error;
+      }
+    }
+    return status;
+  } finally {
+    process.off('SIGINT', finish);
+    process.off('SIGTERM', finish);
+  }
+}
+
+export function plannerTreeRequest(landingTip: string): Readonly<{ tree: string; prefix: string }> {
+  return { tree: landingTip, prefix: sourceProfiles.typescript.root };
+}
+
+async function runPlan(
+  planner: PlannerIO, before: PassView, last: PassRecord | null, known: ReadonlySet<string>,
+  landed: ReadonlySet<string>, friction: ReturnType<typeof parkedFriction>, pending: readonly unknown[],
+  readTree: () => Promise<PlannerTree>,
+): Promise<{ line: string; proposals?: readonly unknown[] }> {
+  const decision = passAllowed(last, before, planner.now(), { cooldownMs: plannerCooldownMs, emptyPassLimit: 3 });
+  if (!decision.allowed) return { line: `plan skipped: ${decision.reason}` };
+  const { paths, sizes } = await readTree();
+  const { target } = planner;
+  const scopedPaths = target ? paths.filter(target.scope).sort() : paths;
+  const data = target ? { sourcePaths: scopedPaths } : plannerPromptData(paths, planner.manifestGoals);
+  const regressionChecks = planner.regressionChecks ?? [];
+  const raw = await planner.infer(planner.reviewer, planPrompt({
+    objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction,
+    ...data,
+    ...(target ? { targetChecks: target.checks } : regressionChecks.length
+      ? { exampleChecks: [...plannerPromptData(paths, planner.manifestGoals).exampleChecks, ...regressionChecks] } : {}),
+  }, sizes));
+  const after = {
+    landingTip: await planner.readTip(),
+    ambitionHash: hashObjective(planner.readObjective() ?? ''),
+  };
+  let outcome = settlePass(before, after, raw, known, target
+    ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope) : undefined);
+  if (!target && outcome.kind === 'invalid') {
+    const reviewable = proposalsForHumanReview(raw, known) ?? proposalsForHumanReview(raw, known, paths);
+    if (reviewable && reviewable.goals.length !== 0) outcome = { kind: 'proposed', goals: reviewable.goals };
+  }
+  const record = recordPass(last, before, outcome, planner.now());
+  if (outcome.kind === 'proposed') {
+    const proposals = [...pending, ...outcome.goals];
+    // Retain proposals before recording a completed pass that can trigger cooldown.
+    planner.writeState('proposals.json', proposals);
+    planner.writeState('planner.json', record);
+    return { line: `planned ${outcome.goals.length} proposals`, proposals };
+  }
+  planner.writeState('planner.json', record);
+  if (outcome.kind === 'empty') return { line: `planned none: ${outcome.reason}` };
+  throw new Error(outcome.kind === 'stale' ? 'Planner pass became stale' : 'Invalid planner reply');
+}
+
+export async function runLoop(
+  goals: readonly Goal[], io: LoopIO, planner?: PlannerIO, state: StateIO | undefined = planner,
+): Promise<Result> {
+  let failures = parseFailures(state?.readFailures() ?? null);
+  const parked = new Set(parkedFriction(failures).map(({ id }) => id));
+  const failedThisRun = new Set<string>();
+  function failGoal(id: string, error: unknown) {
+    if (!(error instanceof NativeInferenceError)) {
+      failures = recordFailure(failures, id, failureReason(error), failedThisRun.has(id));
+      if (error instanceof RepairStalledError && failures[id].count < 2) {
+        failures = recordFailure(failures, id, error.message, false);
+      }
+      state?.writeState('failures.json', failures);
+    }
+    failedThisRun.add(id);
+    parked.add(id);
+    io.reportFailure(id, error);
+  }
+  const stored = [...readList(state?.readState('admitted.json'), 'admitted.json')];
+  const restored = splitLoopManifest({ goals: [...goals, ...stored] });
+  const scheduled = restored.goals;
+  const known = new Set(scheduled.map(goal => goal.id));
+  if (known.size !== scheduled.length) throw new Error('Duplicate loop goal ID');
+  const admitted = new Map<string, Fields>();
+  for (let i = goals.length; i < scheduled.length; i++) {
+    admitted.set(scheduled[i].id, restored.queue.goals[i]);
+  }
+  async function admitProposals(
+    planner: PlannerIO, proposals: readonly unknown[], current: boolean, readTree: () => Promise<PlannerTree>,
+  ) {
+    const pending: Fields[] = [];
+    const reserved = new Set(proposals.flatMap(entry =>
+      isRecord(entry) && entry.reason === 'needs-human' && typeof entry.id === 'string' ? [entry.id] : []));
+    const count = stored.length;
+    let changed = false;
+    for (const entry of proposals) {
+      if (!isRecord(entry)) throw new Error('Invalid proposals.json');
+      if (entry.reason === 'needs-human') {
+        pending.push(entry);
+        continue;
+      }
+      changed = true;
+      const entryId = entry.id;
+      // The admitted state can already include this proposal even if cleanup was interrupted.
+      if (typeof entryId === 'string' && admitted.has(entryId)) continue;
+      let bounded: ProposedGoal | undefined;
+      if (current && !(typeof entryId === 'string' && reserved.has(entryId))) {
+        bounded = planner.target
+          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope)
+          : Object.hasOwn(entry, 'contextFiles') ? boundedProposal(entry, known, (await readTree()).paths) : boundedProposal(entry, known);
+      }
+      const proposal = bounded && !hasInvalidExpectedOutput(bounded.checks) ? bounded : undefined;
+      const decision = proposal && decideProposalAdmission(
+        proposal, await readTree(), planner.ambitionId ?? 'guide-refresh', planner.regressionChecks ?? [], planner.target,
+      );
+      const contract = decision?.contract;
+      if (!proposal || !contract) {
+        const budgetReason = decision?.budgetReason ?? null;
+        pending.push(budgetReason === null ? { ...entry, reason: 'needs-human' }
+          : { ...entry, reason: 'needs-human', detail: budgetReason });
+        if (typeof entryId === 'string') reserved.add(entryId);
+        continue;
+      }
+      const { id, dependsOn } = proposal;
+      stored.push({ ...contract, dependsOn });
+      admitted.set(id, contract);
+      scheduled.push({ id, dependsOn });
+      known.add(id);
+    }
+    const added = stored.length > count;
+    if (added) planner.writeState('admitted.json', stored);
+    if (changed) planner.writeState('proposals.json', pending);
+    return { pending, added, reserved };
+  }
+
+  let dispatched: string | undefined;
+  for (;;) {
+    const landingTip = planner === undefined ? undefined : await planner.readTip();
+    const landed = await io.readLanded(landingTip, known, admitted);
+    if (dispatched !== undefined && !landed.has(dispatched)) {
+      failGoal(dispatched, new Error('goal did not land on main'));
+    }
+    dispatched = undefined;
+    const snapshot = loopSnapshot(scheduled, landed, parked, planner?.objective);
+    const action = nextAction(snapshot);
+    if (action.kind === 'plan') {
+      if (planner === undefined || landingTip === undefined) throw new Error('Planner is not configured');
+      const saved = readList(planner.readState('proposals.json'), 'proposals.json');
+      const last = readPassRecord(planner.readState('planner.json'));
+      const before = { ambitionHash: hashObjective(planner.objective), landingTip };
+      const currentObjective = planner.readObjective();
+      const current = currentObjective !== undefined && last?.ambitionHash === hashObjective(currentObjective) &&
+        last.landingTip === landingTip;
+      let tree: Promise<PlannerTree> | undefined;
+      const readTree = () => tree ??= Promise.resolve(planner.readTree(planner.target ? { tree: landingTip, prefix: '.' } : plannerTreeRequest(landingTip)))
+        .then(result => {
+          if ('paths' in result) return result;
+          if (result.length === 0) return { paths: result, sizes: new Map<string, number>() };
+          throw new Error('Planner tree requires landing-tip byte counts');
+        });
+      const { pending, added, reserved } = await admitProposals(planner, saved, current, readTree);
+      if (added) continue;
+      const existing = new Set([...known, ...reserved]);
+      const { line, proposals } = await runPlan(planner, before, last, existing, landed, parkedFriction(failures), pending, readTree);
+      if (proposals && (await admitProposals(planner, proposals, true, readTree)).added) continue;
+      return { ...finishLoop(action, snapshot), line };
+    }
+    if (action.kind !== 'dispatch') return finishLoop(action, snapshot);
+    try {
+      await io.runGoal(action.taskId, admitted.get(action.taskId));
+      dispatched = action.taskId;
+    } catch (error) {
+      failGoal(action.taskId, error);
+    }
+  }
+}
+
+export async function readPlannerTree(repository: string, { tree, prefix }: ReturnType<typeof plannerTreeRequest>): Promise<PlannerTree> {
+  const git = spawn(executable, [
+    `--git-dir=${repository}`, 'ls-tree', '--full-tree', '-r', '-z', '--long', tree, '--', prefix,
+  ], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+    env: { LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' },
+  });
+  const exited = once(git, 'close').then(([code, signal]) => {
+    if (code !== 0) throw new Error(`git ls-tree failed (${signal ?? code})`);
+  });
+  const readEntries = async () => {
+    const chunks: Buffer[] = [];
+    let bytesRead = 0;
+    for await (const chunk of git.stdout) {
+      if ((bytesRead += chunk.length) > 4 * 1024 * 1024) {
+        git.kill();
+        throw new Error('Planner tree exceeds its byte limit');
+      }
+      chunks.push(chunk);
+    }
+    const paths: string[] = [];
+    const sizes = new Map<string, number>();
+    for (const entry of Buffer.concat(chunks).toString('utf8').split('\0').slice(0, -1)) {
+      const header = /^([0-7]{6}) (?:blob|commit) [0-9a-f]+ +([0-9]+|-)\t/.exec(entry);
+      if (!header) throw new Error('Invalid git ls-tree entry');
+      const path = entry.slice(header[0].length);
+      if (header[1] !== '100644' && header[1] !== '100755') continue;
+      paths.push(path);
+      const bytes = Number(header[2]);
+      if (!Number.isSafeInteger(bytes)) throw new Error('Invalid git ls-tree byte count');
+      sizes.set(path, bytes);
+    }
+    return { paths, sizes };
+  };
+  const [entries] = await Promise.all([readEntries(), exited]);
+  return entries;
+}
+
+function plannerReviewer(queue: unknown): PlannerIO['reviewer'] {
+  const route = isRecord(queue)
+    ? queue.copilotReviewer ?? (isRecord(queue.routes) ? queue.routes.copilotReviewer : undefined)
+    : undefined;
+  if (isRecord(route)) {
+    const { provider, model, effort } = route;
+    if ((provider === 'copilot' || provider === 'openai') && typeof model === 'string' && typeof effort === 'string') {
+      return { provider, model, effort };
+    }
+  }
+  throw new Error('Queue has no copilotReviewer route');
+}
+
+function readTextFile(path: string): string {
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(path));
+}
+
+function readJsonFile(path: string): unknown {
+  return parseJson(readTextFile(path));
+}
+
+export function repositoryLoopState(state: string, readText = readTextFile): StateIO {
+  const readJson = (path: string) => parseJson(readText(path));
+  function readStateFile<T>(file: StateFile, read: (path: string) => T): T | undefined {
+    try {
+      return read(join(state, file));
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+  return {
+    readFailures: () => readStateFile('failures.json', readText) ?? null,
+    readState: file => file === 'proposals.json'
+      ? decodeSavedProposals(readStateFile(file, readText)) : readStateFile(file, readJson),
+    writeState(file, value) {
+      mkdirSync(state, { recursive: true, mode: 0o700 });
+      const temporary = join(state, `.${file}-${randomUUID()}`);
+      writeFileSync(temporary, JSON.stringify(value) + '\n', { mode: 0o600, flag: 'wx' });
+      try {
+        renameSync(temporary, join(state, file));
+      } finally {
+        rmSync(temporary, { force: true });
+      }
+    },
+  };
+}
+
+export async function runRepositoryLoop(bareRepo: string, state: string, manifest: string, launch: () => object): Promise<number> {
+  const repository = resolve(bareRepo);
+  const { goals, objective, queue, regressionChecks } = splitLoopManifest(readJsonFile(manifest));
+  const parsedQueue = parseQueue(Buffer.from(JSON.stringify(queue)), objective !== undefined);
+  const manifestGoals = new Map(parsedQueue.goals.map(goal => [goal.id, goal]));
+  const files = repositoryLoopState(state);
+  const planner: PlannerIO | undefined = objective === undefined ? undefined : {
+    ...files,
+    objective,
+    ambitionId: parsedQueue.goals[0]?.ambitionId ?? 'guide-refresh',
+    reviewer: plannerReviewer(parsedQueue),
+    manifestGoals: parsedQueue.goals,
+    regressionChecks,
+    readTip: async () => (await pinGit(repository)).commit,
+    readTree: request => readPlannerTree(repository, request),
+    readObjective: () => splitLoopManifest(readJsonFile(manifest)).objective,
+    infer: runInference,
+    now: Date.now,
+  };
+  const directory = mkdtempSync(join(tmpdir(), 'maxxing-loop-'));
+  try {
+    const path = join(directory, 'manifest.json');
+    const result = await runLoop(goals, {
+      readLanded: (landingTip, goalIds, admitted) => readMainLanded(repository, goalIds, id => {
+        const goal = manifestGoals.get(id);
+        if (goal !== undefined) return goal;
+        const contract = admitted.get(id);
+        if (contract === undefined) throw new Error(`Missing goal contract ${id}`);
+        return parseQueue(Buffer.from(singleGoalManifest({ ...queue, goals: [contract] }, id))).goals[0];
+      }, landingTip),
+      async runGoal(id, admitted) {
+        const dispatchQueue = admitted === undefined ? queue : { ...queue, goals: [admitted] };
+        writeFileSync(path, singleGoalManifest(dispatchQueue, id), { mode: 0o600 });
+        await runQueue(bareRepo, state, path, launch());
+      },
+      reportFailure(id, error) {
+        console.error(`Goal ${id} failed: ${failureReason(error)}`);
+      },
+    }, planner, files);
+    console.log(result.line);
+    return result.status;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}

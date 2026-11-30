@@ -58,7 +58,7 @@ function runGit(directory: string, args: string[]): Buffer {
   return result.stdout;
 }
 
-function selfcheck(): void {
+function checkLocalGit(): void {
   const directory = mkdtempSync(join(realpathSync(tmpdir()), 'maxxing-typescript-'));
   try {
     const file = 'fixture.txt';
@@ -79,7 +79,6 @@ function selfcheck(): void {
     rmSync(directory, { recursive: true });
   }
   console.log('PASS TypeScriptGitFixture');
-  console.log('selfcheck passed');
 }
 
 async function main(args: string[]): Promise<number> {
@@ -168,9 +167,35 @@ async function main(args: string[]): Promise<number> {
           console.error(`native Git fixture failed: ${error instanceof Error ? error.message : String(error)}`);
           return 1;
         }
+      case '--fixture-trusted-health':
+        try {
+          checkLocalGit();
+          return 0;
+        } catch (error) {
+          console.error(`Git fixture failed: ${error instanceof Error ? error.message : String(error)}`);
+          return 1;
+        }
       case 'selfcheck':
         try {
-          selfcheck();
+          checkLocalGit();
+          const { validateWorkspaceBuilderFixture } = await import('./native_workspace_builder_check.ts');
+          await validateWorkspaceBuilderFixture();
+          console.log('PASS TypeScriptWorkspaceBuilderIsolation');
+          const { validateRollbackFixture } = await import('./native_rollback_check.ts');
+          await validateRollbackFixture();
+          console.log('PASS TypeScriptRollbackAndReplay');
+          const { validateWatchdogFixture } = await import('./native_watchdog_check.ts');
+          await validateWatchdogFixture();
+          console.log('PASS TypeScriptWatchdogGrandchildCleanup');
+          const { validateRepairFixture } = await import('./native_repair_check.ts');
+          await validateRepairFixture();
+          console.log('PASS TypeScriptRepairStallAndOscillation');
+          const { validateExchangeFixture } = await import('./native_exchange_check.ts');
+          await validateExchangeFixture();
+          console.log('PASS TypeScriptSafeSyncAndIssueIntake');
+          const { verifyQueue } = await import('./queue_fixture.ts');
+          await verifyQueue();
+          console.log('selfcheck passed');
           return 0;
         } catch (error) {
           console.error(`selfcheck failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -191,6 +216,24 @@ async function main(args: string[]): Promise<number> {
     const { runQueue } = await import('./native_queue.ts');
     await runQueue(store, state, manifest, token);
     return 0;
+  }
+  if (command === 'run') {
+    const watch = args.length === 5 && args[4] === '--watch';
+    if ((!watch && args.length !== 4) || store === undefined || state === undefined || manifest === undefined) {
+      console.error('Usage: maxxing-typescript run BARE_REPO STATE MANIFEST [--watch]');
+      return 2;
+    }
+    const path = fileURLToPath(import.meta.url);
+    checkLaunchPath(path, process.argv[1]);
+    // Each goal the loop runs claims its own single-use launch token, issued only after this direct launch was checked.
+    const launch = () => {
+      const token = Object.freeze({});
+      pendingLaunch = { token, entry: { path, bytes: readFileSync(path) } };
+      return token;
+    };
+    const { runRepositoryLoop, watchRepository } = await import('./native_loop.ts');
+    const run = () => runRepositoryLoop(store, state, manifest, launch);
+    return watch ? watchRepository(run) : run();
   }
   const { dispatch } = await import('./cli.ts');
   return dispatch(args);

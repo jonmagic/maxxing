@@ -3,17 +3,17 @@
   "retryFailedCandidate": true,
   "openAiBuilder": {
     "provider": "openai",
-    "model": "gpt-6.2-sol",
+    "model": "gpt-5.3-codex",
     "effort": "low"
   },
   "copilotBuilder": {
     "provider": "copilot",
-    "model": "gpt-6.2-sol",
+    "model": "claude-sonnet-5.5",
     "effort": "low"
   },
   "copilotReviewer": {
     "provider": "copilot",
-    "model": "gpt-6.2-astra",
+    "model": "gpt-5.3-codex",
     "effort": "low"
   },
   "goals": [
@@ -21,7 +21,7 @@
       "id": "ruby-copilot-reasoning-event",
       "ambitionId": "multilingual-self-host",
       "title": "Recognize Copilot reasoning metadata in the native Ruby transport",
-      "body": "Update only native_inference.rb. The actual tool-free gpt-6.2-astra invocation emitted a separate assistant.reasoning JSONL event with data fields reasoningId, content, rte, turnId, apiCallId, model, isByok; it can arrive before or after the assistant.message and before the terminal result. Ignore exactly that non-answer event only when data is an object, content is a string, model exactly matches the configured route, optional IDs are strings, optional rte and isByok are booleans, and no unexpected data keys, model error, or tool data is present. Discard reasoning content; do not report or store it and never let it supply the final answer. Preserve unknown and tool event rejection, the terminal ordering and existing reply-validation semantics. Add parser fixture records for valid reasoning before and after the final answer, malformed and wrong-model reasoning, tool-bearing reasoning, and reasoning-only transcript rejection. Scope the change to this distinct event.",
+      "body": "Update only native_inference.rb. A tool-free Copilot invocation emitted a separate assistant.reasoning JSONL event with data fields reasoningId, content, rte, turnId, apiCallId, model, isByok; it can arrive before or after the assistant.message and before the terminal result. Ignore exactly that non-answer event only when data is an object, content is a string, model exactly matches the configured route, optional IDs are strings, optional rte and isByok are booleans, and no unexpected data keys, model error, or tool data is present. Discard reasoning content; do not report or store it and never let it supply the final answer. Preserve unknown and tool event rejection, the terminal ordering and existing reply-validation semantics. Add parser fixture records for valid reasoning before and after the final answer, malformed and wrong-model reasoning, tool-bearing reasoning, and reasoning-only transcript rejection. Scope the change to this distinct event.",
       "editableFiles": [
         "implementations/ruby/src/Maxxing/native_inference.rb"
       ],

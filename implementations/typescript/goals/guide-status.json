@@ -1,0 +1,22 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-5.3-codex", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "claude-sonnet-5.5", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-5.3-codex", "effort": "low" },
+  "goals": [
+    {
+      "id": "guide-local-status-typescript",
+      "ambitionId": "guide-refresh",
+      "title": "Report the TypeScript target tip offline",
+      "body": "Add status BARE_REPO to cli.ts. Lazily import pinGit from the existing ./native_git.ts adapter, call await pinGit(repository) with the supplied absolute path, and use the returned pin.commit directly. main.ts already awaits dispatch, so status may return Promise<number>. On success write one stdout line main followed by a space and the full commit ID and exit zero. On unavailable or invalid target return 1 with empty stdout and a fixed diagnostic with no raw paths or errors. A wrong argument count keeps usage and exit 2. The command must not initialize state, write to Git, or call a provider. Keep all existing routes and append ' | status BARE_REPO' to the usage line exactly. Edit only cli.ts.",
+      "editableFiles": ["implementations/typescript/src/Maxxing/cli.ts"],
+      "contextFiles": ["implementations/typescript/src/Maxxing/native_git.ts"],
+      "checks": [
+        { "args": ["--help"], "expectedOutput": "Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | status BARE_REPO" },
+        { "args": ["--version"], "expectedOutput": "maxxing-typescript 0.1.0" }
+      ],
+      "language": "typescript"
+    }
+  ]
+}
