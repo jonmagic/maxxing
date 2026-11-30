@@ -26,7 +26,7 @@ The v1 campaign starts with C#. Each version after C# is bootstrapped by its pre
 | [C#](implementations/csharp/README.md) | Live self-builds in the campaign repository |
 | [Swift](implementations/swift/README.md) | Live self-build and replay in the pilot |
 | [Ruby](implementations/ruby/README.md) | Live self-build and replay in the pilot |
-| [TypeScript](implementations/typescript/README.md) | Live self-build and replay in the pilot |
+| [TypeScript](implementations/typescript/README.md) | Runs a scheduler-driven loop on its own source and lands goals in other repositories |
 | [Go](implementations/go/README.md) | CLI bootstrapped by TypeScript. Native queue and self-build in progress. |
 | Java | Planned |
 | Python | Planned |

@@ -29,6 +29,38 @@ node --no-addons implementations/typescript/src/Maxxing/main.ts run-queue BARE_T
 
 Replace the three placeholders with your paths. For the basic queue and evidence workflow, follow the [first queue walkthrough](../../docs/first-queue.md). Use the [engine map](../../docs/engine-map.md) to find the TypeScript adapters and the [TypeScript agent guide](AGENTS.md) for source layout and fixture boundaries.
 
+## Keep a repository moving
+
+`run` works through a queue on its own. Each step reads which goals already landed from the commit trailers, asks a pure scheduler for the next action, and runs one goal through the normal queue: builder, sandboxed checks, a distinct reviewer, a health check and compare-and-swap. A goal that fails is skipped for the rest of the run so unrelated goals keep moving, and a goal can wait on others with `dependsOn`.
+
+```sh
+node --no-addons implementations/typescript/src/Maxxing/main.ts run BARE_TARGET STATE_DIRECTORY QUEUE_JSON
+```
+
+It prints one line when it stops, such as `wait idle new-goal`, and exits 0 only when every goal has landed. Running it again does no new work for goals that already landed. The planner reader and planner pass exist, but `run` does not yet ask the planner for new goals when the queue drains.
+
+## Work on another repository
+
+`run-target` lands goals in a repository other than Maxxing. A settings file outside that repository names the branch, the paths goals may edit or must not touch, the check and health commands, and any preinstalled dependency folders to copy into the sandbox.
+
+```sh
+node --no-addons implementations/typescript/src/Maxxing/main.ts run-target BARE_TARGET STATE_DIRECTORY QUEUE_JSON SETTINGS_JSON
+```
+
+```json
+{
+  "branch": "main",
+  "editable": ["site/src/**", "README.md"],
+  "protected": ["site/package.json", ".github/workflows/**"],
+  "checks": [["bun", "run", "--cwd", "site", "build"]],
+  "health": [["bun", "run", "--cwd", "site", "build"]],
+  "dependencies": [{ "path": "site/node_modules", "from": "/absolute/path/to/site/node_modules" }],
+  "landing": "local"
+}
+```
+
+Each check runs in a sandbox with the network denied and writes limited to the snapshot. Dependencies are copied with APFS copy-on-write, so build tools can write inside them without touching the originals. Goals in a target queue have no `language` member. Only `local` landing is supported; `pr` is refused. On November 30, 2026 this landed changes in [thisistheway.to](https://github.com/jonmagic/thisistheway.to/pull/2) and [agentconfig.org](https://github.com/agentconfig/agentconfig.org/pull/44).
+
 ## Check the local target
 
 Pass the absolute path of your dedicated bare target to see its full `main` commit ID. This works without provider credentials or a state directory. If you need a target, copy the committed `main` branch into a disposable bare repository.
