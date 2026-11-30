@@ -8,7 +8,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { parseJson, parseQueue, type Goal as GoalContract } from './native_contracts.ts';
 import { executable, pinGit } from './native_git.ts';
 import { runInference } from './native_inference.ts';
-import { boundedProposal, plannerPromptData, planPrompt, proposalsForHumanReview, type ProposedGoal } from './native_planner.ts';
+import { boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, proposalsForHumanReview, type ProposedGoal } from './native_planner.ts';
 import { passAllowed, recordPass, settlePass, type PassRecord, type PassView } from './native_planner_pass.ts';
 import { sourceProfiles } from './native_profile.ts';
 import { runQueue } from './native_queue.ts';
@@ -26,13 +26,15 @@ type StateIO = {
   readState(file: PlannerFile): unknown;
   writeState(file: StateFile, value: PassRecord | readonly unknown[] | FailureState): void;
 };
+type PlannerTree = { paths: readonly string[]; sizes: ReadonlyMap<string, number> };
+type PlannerTreeResult = PlannerTree | readonly string[];
 type PlannerIO = StateIO & {
   objective: string;
   ambitionId?: string;
   reviewer: Parameters<typeof runInference>[0];
   manifestGoals: readonly GoalContract[];
   readTip(): string | Promise<string>;
-  readTree(request: ReturnType<typeof plannerTreeRequest>): readonly string[] | Promise<readonly string[]>;
+  readTree(request: ReturnType<typeof plannerTreeRequest>): PlannerTreeResult | Promise<PlannerTreeResult>;
   readObjective(): string | undefined;
   infer: typeof runInference;
   now(): number;
@@ -196,14 +198,15 @@ export function plannerTreeRequest(landingTip: string): Readonly<{ tree: string;
 async function runPlan(
   planner: PlannerIO, before: PassView, last: PassRecord | null, known: ReadonlySet<string>,
   landed: ReadonlySet<string>, friction: ReturnType<typeof parkedFriction>, pending: readonly unknown[],
+  readTree: () => Promise<PlannerTree>,
 ): Promise<{ line: string; proposals?: readonly unknown[] }> {
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: 10 * 60 * 1000, emptyPassLimit: 3 });
   if (!decision.allowed) return { line: `plan skipped: ${decision.reason}` };
-  const landingPaths = await planner.readTree(plannerTreeRequest(before.landingTip));
+  const { paths, sizes } = await readTree();
   const raw = await planner.infer(planner.reviewer, planPrompt({
     objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction,
-    ...plannerPromptData(landingPaths, planner.manifestGoals),
-  }));
+    ...plannerPromptData(paths, planner.manifestGoals),
+  }, sizes));
   const after = {
     landingTip: await planner.readTip(),
     ambitionHash: hashObjective(planner.readObjective() ?? ''),
@@ -248,7 +251,9 @@ export async function runLoop(
   for (let i = goals.length; i < scheduled.length; i++) {
     admitted.set(scheduled[i].id, restored.queue.goals[i]);
   }
-  function admitProposals(planner: PlannerIO, proposals: readonly unknown[], current: boolean) {
+  async function admitProposals(
+    planner: PlannerIO, proposals: readonly unknown[], current: boolean, readTree: () => Promise<PlannerTree>,
+  ) {
     const pending: Fields[] = [];
     const reserved = new Set(proposals.flatMap(entry =>
       isRecord(entry) && entry.reason === 'needs-human' && typeof entry.id === 'string' ? [entry.id] : []));
@@ -264,10 +269,20 @@ export async function runLoop(
       const entryId = entry.id;
       // The admitted state can already include this proposal even if cleanup was interrupted.
       if (typeof entryId === 'string' && admitted.has(entryId)) continue;
-      const proposal = current && !(typeof entryId === 'string' && reserved.has(entryId))
+      const bounded = current && !(typeof entryId === 'string' && reserved.has(entryId))
         ? boundedProposal(entry, known) : undefined;
-      if (!proposal || hasInvalidExpectedOutput(proposal.checks)) {
-        pending.push({ ...entry, reason: 'needs-human' });
+      const proposal = bounded && !hasInvalidExpectedOutput(bounded.checks) ? bounded : undefined;
+      let budgetReason: string | null = null;
+      if (proposal) {
+        const { paths, sizes } = await readTree();
+        for (const path of proposal.editableFiles) {
+          if (!sizes.has(path) && paths.includes(path)) throw new Error(`Missing landing-tip byte count for ${path}`);
+        }
+        budgetReason = editableBudgetReason(proposal.editableFiles, sizes);
+      }
+      if (!proposal || budgetReason !== null) {
+        pending.push(budgetReason === null ? { ...entry, reason: 'needs-human' }
+          : { ...entry, reason: 'needs-human', detail: budgetReason });
         if (typeof entryId === 'string') reserved.add(entryId);
         continue;
       }
@@ -302,11 +317,18 @@ export async function runLoop(
       const currentObjective = planner.readObjective();
       const current = currentObjective !== undefined && last?.ambitionHash === hashObjective(currentObjective) &&
         last.landingTip === landingTip;
-      const { pending, added, reserved } = admitProposals(planner, saved, current);
+      let tree: Promise<PlannerTree> | undefined;
+      const readTree = () => tree ??= Promise.resolve(planner.readTree(plannerTreeRequest(landingTip)))
+        .then(result => {
+          if ('paths' in result) return result;
+          if (result.length === 0) return { paths: result, sizes: new Map<string, number>() };
+          throw new Error('Planner tree requires landing-tip byte counts');
+        });
+      const { pending, added, reserved } = await admitProposals(planner, saved, current, readTree);
       if (added) continue;
       const existing = new Set([...known, ...reserved]);
-      const { line, proposals } = await runPlan(planner, before, last, existing, landed, parkedFriction(failures), pending);
-      if (proposals && admitProposals(planner, proposals, true).added) continue;
+      const { line, proposals } = await runPlan(planner, before, last, existing, landed, parkedFriction(failures), pending, readTree);
+      if (proposals && (await admitProposals(planner, proposals, true, readTree)).added) continue;
       return { ...finishLoop(action, snapshot), line };
     }
     if (action.kind !== 'dispatch') return finishLoop(action, snapshot);
@@ -354,9 +376,9 @@ async function readMainLanded(
   return landed;
 }
 
-async function readPlannerTree(repository: string, { tree, prefix }: ReturnType<typeof plannerTreeRequest>) {
+async function readPlannerTree(repository: string, { tree, prefix }: ReturnType<typeof plannerTreeRequest>): Promise<PlannerTree> {
   const git = spawn(executable, [
-    `--git-dir=${repository}`, 'ls-tree', '--full-tree', '-r', '-z', '--name-only', tree, '--', prefix,
+    `--git-dir=${repository}`, 'ls-tree', '--full-tree', '-r', '-z', '--long', tree, '--', prefix,
   ], {
     stdio: ['ignore', 'pipe', 'inherit'],
     env: { LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' },
@@ -364,13 +386,25 @@ async function readPlannerTree(repository: string, { tree, prefix }: ReturnType<
   const exited = once(git, 'close').then(([code, signal]) => {
     if (code !== 0) throw new Error(`git ls-tree failed (${signal ?? code})`);
   });
-  const readPaths = async () => {
+  const readEntries = async () => {
     const chunks: Buffer[] = [];
     for await (const chunk of git.stdout) chunks.push(chunk);
-    return Buffer.concat(chunks).toString('utf8').split('\0').slice(0, -1);
+    const paths: string[] = [];
+    const sizes = new Map<string, number>();
+    for (const entry of Buffer.concat(chunks).toString('utf8').split('\0').slice(0, -1)) {
+      const header = /^[0-7]{6} (?:blob|commit) [0-9a-f]+ +([0-9]+|-)\t/.exec(entry);
+      if (!header) throw new Error('Invalid git ls-tree entry');
+      const path = entry.slice(header[0].length);
+      paths.push(path);
+      if (header[1] === '-') continue;
+      const bytes = Number(header[1]);
+      if (!Number.isSafeInteger(bytes)) throw new Error('Invalid git ls-tree byte count');
+      sizes.set(path, bytes);
+    }
+    return { paths, sizes };
   };
-  const [paths] = await Promise.all([readPaths(), exited]);
-  return paths;
+  const [entries] = await Promise.all([readEntries(), exited]);
+  return entries;
 }
 
 function plannerReviewer(queue: unknown): PlannerIO['reviewer'] {

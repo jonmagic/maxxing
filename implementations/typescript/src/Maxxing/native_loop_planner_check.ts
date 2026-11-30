@@ -59,7 +59,11 @@ export async function validateLoopPlannerFixture(): Promise<void> {
   });
   const movedTip = 'b'.repeat(40);
   const pinnedPaths = [root + 'from-pinned-tip.ts'];
-  const trees = new Map([[view.landingTip, pinnedPaths], [movedTip, [root + 'from-moved-tip.ts']]]);
+  const movedPath = root + 'from-moved-tip.ts';
+  const trees = new Map([
+    [view.landingTip, { paths: pinnedPaths, sizes: new Map([[pinnedPaths[0], 123]]) }],
+    [movedTip, { paths: [movedPath], sizes: new Map([[movedPath, 456]]) }],
+  ]);
   const events: unknown[] = [];
   let tip = view.landingTip;
   await assert.rejects(runLoop(grounding.goals, {
@@ -81,7 +85,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     async infer(_route, prompt) {
       events.push('infer');
       const { sourcePaths, exampleChecks } = JSON.parse(prompt);
-      assert.deepEqual(sourcePaths, pinnedPaths);
+      assert.deepEqual(sourcePaths, [{ path: pinnedPaths[0], bytes: 123 }]);
       assert.deepEqual(exampleChecks, first.checks);
       return empty;
     },
@@ -92,6 +96,10 @@ export async function validateLoopPlannerFixture(): Promise<void> {
   }), /Planner pass became stale/);
   assert.deepEqual(events, [view.landingTip, { tree: view.landingTip, prefix: root }, 'infer', movedTip]);
 
+  const budgetFiles = [root + 'a-budget.ts', root + 'z-budget.ts'];
+  const readOnly = root + 'b-read-only.ts';
+  const filler = Array.from({ length: 400 }, (_, i) => root + `m-${i}-${'x'.repeat(160)}.ts`);
+  const budgetProposal = { ...first, editableFiles: budgetFiles };
   const last = (emptyPasses: number): PassRecord => ({ ...view, finishedAt: 1000, emptyPasses });
   const wake = 601000;
   const cases: {
@@ -104,6 +112,9 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     restored?: ProposedGoal[];
     admitted?: ProposedGoal[];
     pending?: ProposedGoal[];
+    tree?: { paths: readonly string[]; sizes: ReadonlyMap<string, number> };
+    pathsOnly?: readonly string[];
+    budgetReason?: string | null;
     ambitionId?: string;
     planningObjective?: string;
     afterTip?: string;
@@ -130,6 +141,22 @@ export async function validateLoopPlannerFixture(): Promise<void> {
           : { pending: [item], line: 'planned 1 proposals' }),
       };
     }),
+    ...([
+      [40001, 'editable files total more than 40000 bytes at the landing tip'],
+      [40000, null],
+    ] as const).map(([total, budgetReason]) => ({
+      name: `editable files total ${total} bytes`, raw: JSON.stringify({ goals: [budgetProposal] }),
+      budgetReason, emptyPasses: 0,
+      tree: {
+        paths: [...budgetFiles, readOnly, ...filler],
+        sizes: new Map<string, number>([
+          [budgetFiles[0], 20000], [budgetFiles[1], total - 20000], [readOnly, 1],
+          ...filler.map(path => [path, 1] as const),
+        ]),
+      },
+      ...(budgetReason === null ? { admitted: [budgetProposal], line: 'plan skipped: cooldown' }
+        : { pending: [budgetProposal], line: 'planned 1 proposals' }),
+    })),
     {
       name: 'bounded proposal admits but out-of-scope path needs a human',
       raw: JSON.stringify({ goals: [first, outsidePath] }),
@@ -168,6 +195,23 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     {
       name: 'empty pass runs at the cooldown boundary', last: last(2), raw: empty,
       prior: [prior], emptyPasses: 3, line: 'planned none:  Nothing timely ',
+    },
+    {
+      name: 'an empty path-only tree grounds an empty source list', pathsOnly: [],
+      raw: empty, emptyPasses: 1, line: 'planned none:  Nothing timely ',
+    },
+    {
+      name: 'path-only tree cannot ground the prompt', pathsOnly: pinnedPaths,
+      error: /Planner tree requires landing-tip byte counts/,
+    },
+    {
+      name: 'path-only tree cannot admit a saved over-budget proposal', pathsOnly: budgetFiles,
+      prior: [budgetProposal], last: last(0), error: /Planner tree requires landing-tip byte counts/,
+    },
+    {
+      name: 'a saved proposal cannot omit the size of a listed editable path',
+      tree: { paths: budgetFiles, sizes: new Map([[budgetFiles[0], 20000]]) },
+      prior: [budgetProposal], last: last(0), error: /Missing landing-tip byte count for .*z-budget\.ts/,
     },
     ...[
       ['different objective', {
@@ -271,7 +315,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       reviewer,
       manifestGoals: [],
       readTip: () => calls > 0 ? test.afterTip ?? view.landingTip : view.landingTip,
-      readTree: () => [],
+      readTree: () => test.tree ?? test.pathsOnly ?? { paths: [], sizes: new Map() },
       readObjective() {
         objectiveReads++;
         return calls > 0 ? test.afterObjective ?? currentObjective : currentObjective;
@@ -279,10 +323,27 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       async infer(route, prompt) {
         calls++;
         assert.deepEqual(route, reviewer, test.name);
-        assert.equal(prompt, planPrompt({
-          objective, existingIds: [...existingIds, ...restored.map(item => item.id), ...(retained ?? []).map(item => item.id)],
-          recentLandings: ['done', ...restored.map(item => item.id), 'free'], friction: [],
-        }), test.name);
+        if (test.tree) {
+          const { sourcePaths }: { sourcePaths: { path: string; bytes: number }[] } = JSON.parse(prompt);
+          assert.deepEqual(sourcePaths.slice(0, 2), [
+            { path: budgetFiles[0], bytes: 20000 }, { path: readOnly, bytes: 1 },
+          ], test.name);
+          assert.ok(!sourcePaths.some(({ path }) => path === budgetFiles[1]), test.name);
+          if (test.budgetReason === null) {
+            const { sizes } = test.tree;
+            const editableBytes = budgetProposal.editableFiles.reduce(
+              (total, path) => total + (sizes.get(path) ?? assert.fail(`Missing fixture size for ${path}`)), 0,
+            );
+            assert.equal(editableBytes, 40000, test.name);
+            assert.ok(!budgetProposal.editableFiles.includes(readOnly), test.name);
+            assert.equal(editableBytes + (sizes.get(readOnly) ?? assert.fail('Missing read-only size')), 40001, test.name);
+          }
+        } else {
+          assert.equal(prompt, planPrompt({
+            objective, existingIds: [...existingIds, ...restored.map(item => item.id), ...(retained ?? []).map(item => item.id)],
+            recentLandings: ['done', ...restored.map(item => item.id), 'free'], friction: [],
+          }), test.name);
+        }
         assert.notEqual(test.raw, undefined, test.name);
         now += 10;
         return test.raw ?? assert.fail('Unexpected inference');
@@ -383,8 +444,10 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     ], test.name);
     assert.deepEqual(state.get('planner.json'), passed
       ? { ...view, finishedAt: start + 10, emptyPasses: test.emptyPasses } : test.last, test.name);
+    const pending = (test.pending ?? []).map(needsHuman);
     assert.deepEqual(state.get('proposals.json'), proposed
-      ? [...(retained ?? []), ...(test.pending ?? []).map(needsHuman)] : retained, test.name);
+      ? [...(retained ?? []), ...pending.map(item => test.budgetReason
+        ? { ...item, detail: test.budgetReason } : item)] : retained, test.name);
     assert.deepEqual(state.get('admitted.json'), test.admitted || test.restored ? [...restored, ...contracts] : undefined, test.name);
     if (test.admitted) {
       let replayed = false;

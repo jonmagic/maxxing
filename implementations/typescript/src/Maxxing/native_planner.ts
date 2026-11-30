@@ -62,26 +62,43 @@ export function plannerPromptData(
   return { sourcePaths, exampleChecks };
 }
 
-export function planPrompt(input: PlanInput): string {
+export function plannerSourcePaths(
+  paths: readonly string[], sizes: ReadonlyMap<string, number>,
+): readonly { path: string; bytes: number }[] {
+  return paths.map(path => {
+    const bytes = sizes.get(path);
+    if (bytes === undefined) throw new Error(`Missing landing-tip byte count for ${path}`);
+    return { path, bytes };
+  });
+}
+
+export function editableBudgetReason(editablePaths: readonly string[], sizes: ReadonlyMap<string, number>): string | null {
+  const bytes = editablePaths.reduce((total, path) => total + (sizes.get(path) ?? 0), 0);
+  return bytes > 40000 ? 'editable files total more than 40000 bytes at the landing tip' : null;
+}
+
+export function planPrompt(input: PlanInput, sizes: ReadonlyMap<string, number> = new Map()): string {
   const { objective, existingIds, recentLandings, friction, sourcePaths = [], exampleChecks = [] } = input;
   const data = {
     instruction: instruction + ' Avoid re-proposing work that failed for a reason the new proposal does not address.' +
       ' Choose editableFiles only from sourcePaths and model checks on exampleChecks.' +
-      ' expectedOutput must equal the command’s entire standard output byte for byte; the gate allows one trailing newline. Use a command whose entire output is short and fully known, such as an existing fixture check that prints a single PASS line or a new fixture flag that the goal itself adds to its editable files.',
+      ' expectedOutput must equal the command’s entire standard output byte for byte; the gate allows one trailing newline. Use a command whose entire output is short and fully known, such as an existing fixture check that prints a single PASS line or a new fixture flag that the goal itself adds to its editable files.' +
+      ' The editable files of one goal must total at most 40000 bytes at the landing tip, leaving room in the 72000-byte builder prompt for the contract, instructions and reply format. Prefer splitting work across goals over editing large files together.',
     objective, existingIds, recentLandings, friction,
   };
   const empty = JSON.stringify({ ...data, sourcePaths: [], exampleChecks });
   let remaining = promptCap - Buffer.byteLength(empty, 'utf8');
   if (remaining < 0) throw new Error('Planner prompt exceeds its byte limit');
 
+  const sources = plannerSourcePaths(sourcePaths, sizes);
   let count = 0;
-  for (const path of sourcePaths) {
-    const bytes = Buffer.byteLength(JSON.stringify(path), 'utf8') + (count === 0 ? 0 : 1);
+  for (const source of sources) {
+    const bytes = Buffer.byteLength(JSON.stringify(source), 'utf8') + (count === 0 ? 0 : 1);
     if (bytes > remaining) break;
     remaining -= bytes;
     count++;
   }
-  return count === 0 ? empty : JSON.stringify({ ...data, sourcePaths: sourcePaths.slice(0, count), exampleChecks });
+  return count === 0 ? empty : JSON.stringify({ ...data, sourcePaths: sources.slice(0, count), exampleChecks });
 }
 
 function invalid(): never {
@@ -204,6 +221,9 @@ export function validatePlannerFixture(): void {
   assert.ok(requested.includes(
     'expectedOutput must equal the command’s entire standard output byte for byte; the gate allows one trailing newline. Use a command whose entire output is short and fully known, such as an existing fixture check that prints a single PASS line or a new fixture flag that the goal itself adds to its editable files.',
   ));
+  assert.ok(requested.endsWith(
+    ' The editable files of one goal must total at most 40000 bytes at the landing tip, leaving room in the 72000-byte builder prompt for the contract, instructions and reply format. Prefer splitting work across goals over editing large files together.',
+  ));
   const remaining = 72000 - Buffer.byteLength(prompt, 'utf8');
   const [head, secondFriction] = input.friction;
   const tail = secondFriction.reason + '\u00e9'.repeat(Math.floor(remaining / 2)) + 'x'.repeat(remaining % 2);
@@ -245,17 +265,25 @@ export function validatePlannerFixture(): void {
     { ...manifest.goals[0], id: 'later-checks', checks: [differentOutput, duplicate, longerArgs, reversed] },
   ]);
   assert.deepEqual(grounding, { sourcePaths, exampleChecks });
-  const full = JSON.parse(planPrompt({ ...input, ...grounding }));
-  assert.deepEqual(full, { ...decoded, sourcePaths, exampleChecks });
+  const sizes = new Map([[root + 'z.ts', 17], [root + 'A.ts', 0], [root + 'b-longer-than-z.ts', 40001]]);
+  const sizedPaths = sourcePaths.map((path, i) => ({ path, bytes: [0, 40001, 17, 17][i] }));
+  const full = JSON.parse(planPrompt({ ...input, ...grounding }, sizes));
+  assert.deepEqual(full, { ...decoded, sourcePaths: sizedPaths, exampleChecks });
+  for (const source of full.sourcePaths) assert.deepEqual(Object.keys(source), ['path', 'bytes']);
+  const incompleteSizes = new Map(sizes);
+  incompleteSizes.delete(sourcePaths[1]);
+  assert.throws(() => planPrompt({ ...input, ...grounding }, incompleteSizes), {
+    message: `Missing landing-tip byte count for ${sourcePaths[1]}`,
+  });
 
-  for (const [count, spare] of [[0, 0], [1, 0], [1, Buffer.byteLength(JSON.stringify(sourcePaths[2])) + 1]]) {
-    const retained = { ...full, sourcePaths: sourcePaths.slice(0, count) };
+  for (const [count, spare] of [[0, 0], [1, 0], [1, Buffer.byteLength(JSON.stringify(sizedPaths[2])) + 1]]) {
+    const retained = { ...full, sourcePaths: sizedPaths.slice(0, count) };
     const padding = 72000 - spare - Buffer.byteLength(JSON.stringify(retained), 'utf8');
     retained.objective += '\u00e9'.repeat(Math.floor(padding / 2)) + 'x'.repeat(padding % 2);
-    const bounded = planPrompt({ ...input, ...grounding, objective: retained.objective });
+    const bounded = planPrompt({ ...input, ...grounding, objective: retained.objective }, sizes);
     assert.deepEqual(JSON.parse(bounded), retained);
     assert.equal(Buffer.byteLength(bounded, 'utf8'), 72000 - spare);
-    const next = JSON.stringify({ ...retained, sourcePaths: sourcePaths.slice(0, count + 1) });
+    const next = JSON.stringify({ ...retained, sourcePaths: sizedPaths.slice(0, count + 1) });
     assert.ok(Buffer.byteLength(next, 'utf8') > 72000);
     assert.ok(next.length <= 72000);
   }
