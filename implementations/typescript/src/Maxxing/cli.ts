@@ -49,6 +49,13 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       return 0;
     });
   }
+  if (args.length === 1 && args[0] === '--fixture-native-target-git') {
+    return import('./native_target_git_check.ts').then(async ({ validateTargetGitFixture }) => {
+      await validateTargetGitFixture();
+      console.log('PASS TypeScriptNativeTargetGit');
+      return 0;
+    });
+  }
   if (args.length === 2 && args[0] === 'status') {
     return status(args[1]);
   }
