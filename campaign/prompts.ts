@@ -1,9 +1,16 @@
 import { resolve } from 'node:path';
 import { languageSettings, readText, show, splitLines } from './lane.ts';
 import type { Brief, Files, Goal, Lane } from './lane.ts';
+import { masked } from './reply.ts';
 import type { DiagnosticKind } from './runner.ts';
 
 const declaration = /^(?:func|type|const|var|export |public |internal |class |def |module )/;
+
+// Every prompt carries this, the contract draft included: a masked draft once put the marker into a landed contract.
+const transport = `Transport rule: text of the form PWD=value or PASSWORD=value in your reply is replaced with ${masked} before it is ` +
+  'read, which corrupts code and contract text. Never write PWD or PASSWORD directly followed by an equals sign. In code, keep the name ' +
+  'and the equals sign in separate string parts, for example "PWD" + "=" + dir, or set a map entry by its key. In prose, write PWD set ' +
+  `to dir. Where the text you are given already contains ${masked}, this rule removed something there: rewrite that statement in the safe form.`;
 
 export function references(lane: Lane, brief: Brief): string[] {
   const parts: string[] = [];
@@ -28,6 +35,7 @@ export function draftPrompt(lane: Lane, brief: Brief): string {
       '- Require the named fixture command and its exact output line, and list the behaviors the fixture must cover. During checks the program cannot fork, read or write files, or use the network. So state every requirement about real processes or files as a property of a pure helper the fixture can call, such as a function returning an argument list, an environment, or a policy text, and say that the real calls go through injectable seams.\n' +
       '- Require that existing commands and fixtures stay unchanged.\n' +
       '- Do not state any limit on file size, line count or fixture length. Size is checked outside the contract.',
+    transport,
     `Operator intent and interface:\n${brief.intent}`,
     `Editable files: ${brief.editableFiles.join(', ')}\nChecks: ${JSON.stringify(brief.checks)}`,
     ...references(lane, brief),
@@ -46,6 +54,7 @@ export function builderPrompt(
       'A targeted change to the current candidate (OLD must match exactly once):\n@@@ EDIT <path> @@@\n<<<<<<< OLD\n<exact existing text>\n=======\n<replacement text>\n>>>>>>> NEW\n@@@ END @@@\n' +
       "Only the contract's editableFiles may appear. The independent reviewer cannot read a large change: keep the changed files under " +
       '40000 bytes in total, fixture included. Write compact code and a compact table-driven fixture.',
+    transport,
     `Contract:\n${JSON.stringify(goal, null, 2)}`,
   ];
   for (const path of settings.guides) {

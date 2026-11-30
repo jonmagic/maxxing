@@ -4,6 +4,11 @@ const file = /^@@@ FILE (\S+) @@@\n(.*?)^@@@ END @@@\n/gms;
 const edit = /^@@@ EDIT (\S+) @@@\n<<<<<<< OLD\n(.*?)^=======\n(.*?)^>>>>>>> NEW\n@@@ END @@@\n/gms;
 const bodyBlock = /^@@@ BODY @@@\n(.*?)^@@@ END @@@\n/ms;
 
+// The Copilot CLI replaces text shaped like PWD=value or PASSWORD=value in a reply with this marker.
+export const masked = '******';
+export const maskedReply = `The transport replaced part of your reply with ${masked}, so the reply was discarded. Follow the ` +
+  `transport rule, and rewrite any statement of the current candidate that contains ${masked}.`;
+
 type ReplyResult = { candidate: Files; body: string | null; problem: string | null };
 
 // Apply a builder reply to a copy of the candidate. An edit may target a file
@@ -31,5 +36,10 @@ export function applyReply(goal: Goal, reply: string, candidate: Files, baseFile
   }
   const body = bodyBlock.exec(reply);
   if (!blocks && !body) return refuse('The reply contained no FILE, EDIT or BODY block in the required format.');
-  return { candidate: updated, body: body ? body[1].trim() : null, problem: null };
+  const text = body ? body[1].trim() : null;
+  // Masked text must never reach the gate or a contract. Text the base commit already holds is not the builder's.
+  const spoiled = (text?.includes(masked) && !goal.body.includes(masked)) ||
+    [...updated].some(([path, content]) => content?.includes(masked) && !baseFiles.get(path)?.includes(masked));
+  if (spoiled) return refuse(maskedReply);
+  return { candidate: updated, body: text, problem: null };
 }

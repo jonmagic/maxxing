@@ -8,7 +8,7 @@ import { CampaignExit, git, nodePath, openLane, readJson, readText, show } from 
 import type { Brief, Files, Goal, Lane } from './lane.ts';
 import { builderPrompt, draftPrompt } from './prompts.ts';
 import { askCopilot } from './provider.ts';
-import { applyReply } from './reply.ts';
+import { applyReply, masked, maskedReply } from './reply.ts';
 import { attempt, checkProviders, diagnose, ensureProviders, ensureTarget, integrate, precheck } from './runner.ts';
 import type { DiagnosticKind } from './runner.ts';
 
@@ -44,8 +44,8 @@ function drive(brief: Brief, lane: Lane): boolean {
     body = readText(bodyPath);
   } else if (body === undefined) {
     const draft = askCopilot(lane, draftPrompt(lane, brief), 'contract draft');
-    if (!draft) {
-      lane.log(`goal ${brief.id}: could not draft a contract body`);
+    if (!draft || draft.includes(masked)) {
+      lane.log(`goal ${brief.id}: could not draft a contract body${draft ? ': the provider masked part of it' : ''}`);
       return false;
     }
     body = draft.trim();
@@ -195,6 +195,8 @@ function selfcheck(): number {
       'FILE block for a path outside editableFiles: other.ts'],
     ['body block', '@@@ BODY @@@\n  changed  \n@@@ END @@@', candidate, 'changed', null],
     ['no blocks', 'plain text', candidate, null, 'The reply contained no FILE, EDIT or BODY block in the required format.'],
+    ['masked file', `@@@ FILE a.ts @@@\n"${masked}"\n@@@ END @@@`, candidate, null, maskedReply],
+    ['masked body', `@@@ BODY @@@\nset ${masked} first\n@@@ END @@@`, candidate, null, maskedReply],
   ];
   let name = 'applyReply';
   try {

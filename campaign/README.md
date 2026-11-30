@@ -59,6 +59,7 @@ After a review rejection the builder may return a corrected contract body, for a
 
 - The stand-in reads the TypeScript runner's builder prompt. Other runners need their own.
 - The runner reports every provider failure as "Native inference failed". The driver checks that the stand-in starts before each submission, retries the same candidate twice when the runner's provider call fails, and then stops without charging the goal a round.
+- The Copilot CLI replaces text shaped like `PWD=value` or `PASSWORD=value` in a reply with `******`. Every prompt tells the model to write such strings another way. The driver discards a contract draft or a builder reply that would put the marker into a contract or a candidate.
 - `maxCandidateBytes` exists because the TypeScript runner sends its reviewer at most 72000 bytes of contract, diff and check output. A candidate over either size limit goes back to the builder with the numbers.
 - Keep size limits out of contract bodies. The reviewer enforces any limit a contract states.
 - The reviewer rejects any sentence of a contract that the code does not satisfy exactly, one defect a round. Write bodies that state behavior only, and scope each rule.
