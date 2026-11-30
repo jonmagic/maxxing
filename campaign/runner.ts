@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  CampaignExit, exitStatus, git, isRecord, languageSettings, maxBuffer, readJson, readText, show, splitLines,
+  CampaignExit, exitStatus, git, isRecord, languageSettings, maxBuffer, nodePath, readJson, readText, show, splitLines,
 } from './lane.ts';
 import type { Files, Goal, Lane } from './lane.ts';
 
@@ -63,7 +63,7 @@ export function ensureProviders(lane: Lane): void {
   const shim = fileURLToPath(new URL('./shim.ts', import.meta.url));
   writeScript(join(bin, 'copilot'),
     '#!/bin/sh\nMAXXING_SHIM_DIR="$(cd "$(dirname "$0")" && pwd)"\nexport MAXXING_SHIM_DIR\n' +
-    `exec ${shellQuote(process.execPath)} --disable-warning=ExperimentalWarning ${shellQuote(shim)} "$@"\n`);
+    `exec ${shellQuote(nodePath())} --disable-warning=ExperimentalWarning ${shellQuote(shim)} "$@"\n`);
   writeFileSync(join(bin, 'settings.json'), `${JSON.stringify({
     copilot: lane.cfg.copilot,
     builder: lane.cfg.builder.model,
@@ -71,6 +71,16 @@ export function ensureProviders(lane: Lane): void {
   }, null, 2)}\n`);
   const script = `#!/bin/sh\ntouch ${shellQuote(join(disabled, 'provider-called'))}\nexit 1\n`;
   for (const name of ['copilot', 'codex']) writeScript(join(disabled, name), script);
+}
+
+// The runner reports every provider failure in the same words, so prove the stand-in
+// starts before a failure is blamed on a candidate.
+export function checkProviders(lane: Lane): void {
+  const result = spawnSync(join(lane.dir, 'bin', 'copilot'), ['--ping'], { encoding: 'utf8', timeout: 15_000 });
+  if (result.status !== 0 || result.stdout.trim() !== 'ok') {
+    const detail = (result.stderr || String(result.error ?? '')).trim().slice(-300);
+    throw new CampaignExit(`the copilot stand-in cannot start: ${detail}`);
+  }
 }
 
 function runRunner(lane: Lane, target: string, queuePath: string, pathPrefix: string): [number, string] {

@@ -4,12 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, wri
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CampaignExit, git, openLane, readJson, readText, show } from './lane.ts';
+import { CampaignExit, git, nodePath, openLane, readJson, readText, show } from './lane.ts';
 import type { Brief, Files, Goal, Lane } from './lane.ts';
 import { builderPrompt, draftPrompt } from './prompts.ts';
 import { askCopilot } from './provider.ts';
 import { applyReply } from './reply.ts';
-import { attempt, diagnose, ensureProviders, ensureTarget, integrate, precheck } from './runner.ts';
+import { attempt, checkProviders, diagnose, ensureProviders, ensureTarget, integrate, precheck } from './runner.ts';
 import type { DiagnosticKind } from './runner.ts';
 
 function landedGoals(lane: Lane): Set<string> {
@@ -140,7 +140,21 @@ function drive(brief: Brief, lane: Lane): boolean {
       continue;
     }
 
-    const result = attempt(lane, goal, target, head, candidate, round);
+    checkProviders(lane);
+    let result = attempt(lane, goal, target, head, candidate, round);
+    // A failed provider call says nothing about the candidate, so it is not the builder's to repair.
+    const providerFailed = () => result[0] === null && result[2].includes('Native inference');
+    for (let retry = 0; providerFailed() && retry < 2; retry++) {
+      lane.log(`  round ${round}: the runner's provider call failed; retrying the same candidate`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30_000);
+      checkProviders(lane);
+      result = attempt(lane, goal, target, head, candidate, round);
+    }
+    if (providerFailed()) {
+      record.rounds -= 1;
+      lane.save();
+      throw new CampaignExit(`the runner's provider call failed three times for ${goal.id}; the round was not charged`);
+    }
     if (result[0] !== null) {
       const tip = result[0];
       lane.log(`  round ${round}: LANDED ${tip.slice(0, 7)}`);
@@ -233,7 +247,7 @@ function detach(directory: string): number {
   const lane = realpathSync(directory);
   const output = join(lane, 'driver.out');
   const log = openSync(output, 'a');
-  const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), lane], {
+  const child = spawn(nodePath(), [...process.execArgv, fileURLToPath(import.meta.url), lane], {
     detached: true, stdio: ['ignore', log, log],
   });
   child.unref();

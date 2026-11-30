@@ -22,6 +22,10 @@ function promptFiles(value: unknown): Map<string, unknown> {
 }
 
 function main(args: string[]): number {
+  if (args[0] === '--ping') {
+    console.log('ok');
+    return 0;
+  }
   const directory = process.env.MAXXING_SHIM_DIR;
   if (!directory) throw new CampaignExit('MAXXING_SHIM_DIR is not set');
   const settings = readJson(resolve(directory, 'settings.json')) as Settings;

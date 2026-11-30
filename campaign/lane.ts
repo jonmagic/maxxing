@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import type { SpawnSyncReturns } from 'node:child_process';
 import { appendFileSync, existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 
 export type Goal = {
   id: string;
@@ -74,6 +74,12 @@ export const maxBuffer = 64 * 1024 * 1024;
 
 // Thrown for an expected stop, such as an exhausted call budget or a failed replay.
 export class CampaignExit extends Error {}
+
+// The path this process was started with. A package manager can remove the resolved,
+// versioned path during an upgrade while the path the operator typed keeps working.
+export function nodePath(): string {
+  return isAbsolute(process.argv0) ? process.argv0 : process.execPath;
+}
 
 export function readText(path: string): string {
   return readFileSync(path, 'utf8');
