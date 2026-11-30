@@ -122,6 +122,20 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       return 0;
     });
   }
+  if (args.length === 1 && args[0] === '--fixture-native-watchdog') {
+    return import('./native_watchdog_check.ts').then(async ({ validateWatchdogFixture }) => {
+      await validateWatchdogFixture();
+      console.log('PASS TypeScriptWatchdogGrandchildCleanup');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-repair') {
+    return import('./native_repair_check.ts').then(async ({ validateRepairFixture }) => {
+      await validateRepairFixture();
+      console.log('PASS TypeScriptRepairStallAndOscillation');
+      return 0;
+    });
+  }
   if (args.length === 4 && args[0] === 'run') {
     return run(args);
   }

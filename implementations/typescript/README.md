@@ -45,6 +45,8 @@ When the manifest has an `objective` and the queue drains, `run` asks the planne
 
 A goal that fails in two runs is parked in `failures.json` until an operator removes its entry. Provider failures don't count toward that limit. A planning pass waits ten minutes after the last one, and the planner stops asking after three empty passes against the same objective and tip. Add `--watch` after the arguments to keep re-reading the manifest and resuming work every ten minutes. Run one loop per target and keep it in a terminal or run the same command under your process manager. SIGINT or SIGTERM lets the current pass finish and then stops the watch.
 
+The worker and check runner owns a separate process group for each command. A timeout kills the group, not only its leader. The repair guard also stops a goal when a builder proposes a previously rejected tree or a different tree hits the same deterministic check or review failure. It keeps bounded signatures in private `repairs.json` and links to the original diff and failure evidence in `stall.json`. Signatures apply only to the same pinned base and contract (and target settings, for `run-target`). Stop the loop before clearing a goal's failure and repair state to retry the same revision.
+
 ## Work on another repository
 
 `run-target` lands goals in a repository other than Maxxing. A settings file outside that repository names the branch, the paths goals may edit or must not touch, the check and health commands, and any preinstalled dependency folders to copy into the sandbox.

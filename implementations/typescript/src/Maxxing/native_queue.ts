@@ -12,8 +12,9 @@ import { isSourceGuidePath, isSourcePath, sourceProfiles } from './native_profil
 import type { SourceLanguage } from './native_profile.ts';
 import { pinGit } from './native_git.ts';
 import { runInference } from './native_inference.ts';
+import { guardRepair } from './native_repair.ts';
 import { reviewPrompt, reviewVerdict } from './native_review.ts';
-import { withQueueState } from './native_state.ts';
+import { withQueueState, type RepairState } from './native_state.ts';
 
 const entry = `${sourceProfiles.typescript.root}${sourceProfiles.typescript.entry}`;
 const executingEntry = fileURLToPath(new URL('./main.ts', import.meta.url));
@@ -21,7 +22,7 @@ const cap = 128 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 type Gate = Awaited<ReturnType<typeof runGate>>;
 type Attempt = { id: string; write(name: string, data: Buffer): unknown };
-type State = { reserve(limit: number): boolean | Promise<boolean>; newAttempt(): Attempt | Promise<Attempt> };
+type State = { reserve(limit: number): boolean | Promise<boolean>; newAttempt(): Attempt | Promise<Attempt>; repair?: RepairState };
 
 function requireThat(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -242,6 +243,7 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
   const trustedEntry = await git.readBlob(entry);
   const verifyEntry = () => requireThat(trustedEntry.equals(launchedEntry) && trustedEntry.equals(readFileSync(executingEntry)), 'Executing entry does not match pinned main.ts');
   const trailers = { 'Goal-Id': identifier(goal.id), 'Contract-Hash': goalHash(goal), 'Ambition-Id': identifier(goal.ambitionId) };
+  const repair = guardRepair(state.repair, git.commit, trailers['Contract-Hash']);
   const revalidateReplay = async () => {
     const current = await pinGit(store, language);
     requireThat(current.commit === git.commit && (await current.readBlob(entry)).equals(trustedEntry) && await current.completed(trailers), 'Replay pin changed');
@@ -254,7 +256,7 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
     }
     return sources;
   };
-  type Candidate = { attempt: Attempt; tree: string; sources: ReadonlyMap<string, Buffer>; goalJson: string; gateJson?: string };
+  type Candidate = { attempt: Attempt; tree: string; sources: ReadonlyMap<string, Buffer>; goalJson: string; gateJson?: string; diff?: Buffer };
   await executeGoal(queue.retryFailedCandidate, {
     async pinAndCheckReplay() {
       verifyEntry();
@@ -299,14 +301,19 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
       return { attempt, tree, sources, goalJson: context.goalJson };
     },
     async gate(candidate) {
+      await repair?.check(candidate.tree, candidate.attempt);
+      candidate.diff = await git.diff(candidate.tree);
+      await candidate.attempt.write('candidate.diff', candidate.diff);
       const results = await snapshotGate(store, stateDirectory, candidate.sources, goal, trustedEntry);
       candidate.gateJson = evidence(results);
       await candidate.attempt.write('gate.json', Buffer.from(candidate.gateJson));
-      return gateRejection(results);
+      const rejection = gateRejection(results);
+      if (rejection !== undefined) await repair?.reject(candidate.tree, candidate.attempt, rejection);
+      return rejection;
     },
     async review(candidate) {
-      const diff = await git.diff(candidate.tree);
-      await candidate.attempt.write('candidate.diff', diff);
+      const { diff } = candidate;
+      requireThat(diff !== undefined, 'Missing candidate diff');
       requireThat(candidate.gateJson !== undefined, 'Missing gate evidence');
       const gateJson = bounded(candidate.gateJson, 'Verbatim gate evidence');
       requireThat(diff.length + Buffer.byteLength(gateJson) <= cap, 'Diff and verbatim gate evidence exceed review context');
@@ -321,6 +328,7 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
         return { approved: true };
       }
       requireThat(verdict.approved === false && Object.keys(verdict).length === 2 && 'reason' in verdict && typeof verdict.reason === 'string' && verdict.reason.trim() && Buffer.byteLength(verdict.reason) <= 4096 && Buffer.from(verdict.reason).toString('utf8') === verdict.reason, 'Invalid independent rejection reason');
+      await repair?.reject(candidate.tree, candidate.attempt, JSON.stringify({ review: verdict.reason }));
       return { approved: false, reason: verdict.reason };
     },
     async health(candidate) {

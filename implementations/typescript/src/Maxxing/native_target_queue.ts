@@ -8,8 +8,9 @@ import { runCommand } from './native_command.ts';
 import { parseJson, planEdits } from './native_contracts.ts';
 import { pinTargetGit } from './native_git.ts';
 import { runInference } from './native_inference.ts';
+import { guardRepair } from './native_repair.ts';
 import { reviewVerdict } from './native_review.ts';
-import { withQueueState } from './native_state.ts';
+import { withQueueState, type RepairState } from './native_state.ts';
 import { parseTargetSettings, pathAllowed } from './native_target.ts';
 import type { TargetSettings } from './native_target.ts';
 import { runTargetGate } from './native_target_gate.ts';
@@ -26,7 +27,7 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 type Phase = 'checks' | 'health';
 type Edits = Parameters<typeof stageTarget>[2];
 type Attempt = { id: string; write(name: string, data: Buffer): unknown };
-type State = { reserve(limit: number): boolean | Promise<boolean>; newAttempt(): Attempt | Promise<Attempt> };
+type State = { reserve(limit: number): boolean | Promise<boolean>; newAttempt(): Attempt | Promise<Attempt>; repair?: RepairState };
 type Queue = Pick<TargetQueue, 'goals' | 'retryFailedCandidate' | 'openAiCallsPerDay' | 'openAiBuilder' | 'copilotBuilder' | 'copilotReviewer'>;
 type Trailers = { 'Goal-Id': string; 'Contract-Hash': string; 'Ambition-Id': string };
 type Pin = {
@@ -394,6 +395,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
       const goalJson = JSON.stringify(goal);
       const trailers = targetTrailers(goal);
       if (await git.completed(trailers)) continue;
+      const repair = guardRepair(state.repair, git.commit, trailers['Contract-Hash'], settings);
 
       const paths = new Set(await git.regularPaths());
       const editable = new Set(goal.editableFiles);
@@ -436,19 +438,25 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         // stageTarget pins independently. Never gate or land a tree built from a different base.
         const pinnedTree = await steps.scratch(store, stateDir, root => git.stage(edits, join(root, 'index')));
         requireThat(tree === pinnedTree, 'Staged target tree differs from pinned base');
+        await repair?.check(tree, attempt);
+        const recordedDiff = repair && await git.diff(tree);
+        if (recordedDiff) await attempt.write('candidate.diff', recordedDiff);
 
         const checks = await verify('checks', tree, attempt);
         const failed = checks.find(result => !commandPassed(result));
         if (failed) {
-          requireThat(queue.retryFailedCandidate && round === 0, 'Target checks rejected the candidate');
           diagnostic = { check: {
             args: failed.command, termination: failed.termination, exitCode: failed.code,
             ...reviewOutput('stdout', failed.stdout), ...reviewOutput('stderr', failed.stderr),
           } };
+          if (failed.termination === 'exit' && Number.isInteger(failed.code)) {
+            await repair?.reject(tree, attempt, JSON.stringify(diagnostic));
+          }
+          requireThat(queue.retryFailedCandidate && round === 0, 'Target checks rejected the candidate');
           continue;
         }
-        const diff = await git.diff(tree);
-        await attempt.write('candidate.diff', diff);
+        const diff = recordedDiff ?? await git.diff(tree);
+        if (!recordedDiff) await attempt.write('candidate.diff', diff);
         const request = steps.reviewPrompt(goalJson, git.commit, tree, diff, evidence('checks', checks, true));
         requireThat(Buffer.byteLength(request) <= reviewCap, 'Review evidence exceeds the reviewer limit');
         const raw = await steps.infer(queue.copilotReviewer, request);
@@ -456,6 +464,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         const verdict = steps.verdict(raw);
         if (!verdict.approved) {
           requireThat(verdict.reason !== undefined, 'Invalid independent verdict');
+          await repair?.reject(tree, attempt, JSON.stringify({ review: verdict.reason }));
           requireThat(queue.retryFailedCandidate && round === 0, `Review rejected: ${JSON.stringify(verdict.reason)}`);
           diagnostic = { review: verdict.reason };
           continue;

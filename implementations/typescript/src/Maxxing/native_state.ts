@@ -8,7 +8,9 @@ import { join, resolve } from 'node:path';
 export type QueueState = {
   reserve(limit: number): boolean;
   newAttempt(): { id: string; write(name: string, bytes: Buffer): void };
+  repair: RepairState;
 };
+export type RepairState = { read(): Buffer | undefined; write(bytes: Buffer): void };
 
 const bound = 1024 * 1024;
 const flags = constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -171,38 +173,55 @@ export async function withQueueState<T>(directory: string, action: (state: Queue
         check(lockPath, lockFd);
         check(evidence, evidenceFd, true);
       }
+      function persist(path: string, bytes: Buffer, identity: BigIntStats | undefined) {
+        const temp = join(root, `.state-${randomBytes(16).toString('hex')}`);
+        const fd = openChecked(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
+        let renamed = false;
+        try {
+          writeFileSync(fd, bytes);
+          fsyncSync(fd);
+          verify();
+          check(temp, fd);
+          const current = lstatSync(path, { ...statOptions, throwIfNoEntry: false });
+          if (identity ? !current || !same(identity, current) || current.nlink !== 1n : current) {
+            throw new Error('Queue state changed before commit');
+          }
+          renameSync(temp, path);
+          renamed = true;
+          check(path, fd);
+          fsyncSync(rootFd);
+          verify();
+        } finally {
+          try {
+            if (!renamed && same(lstatSync(temp, statOptions), fstatSync(fd, statOptions))) unlinkSync(temp);
+          } finally { closeSync(fd); }
+        }
+      }
       try {
         fsyncSync(rootFd);
+        const repair = join(root, 'repairs.json');
         const result = await action({
+          repair: {
+            read() {
+              verify();
+              const { bytes, identity } = readLedger(repair);
+              verify();
+              return identity ? bytes : undefined;
+            },
+            write(bytes) {
+              verify();
+              if (!Buffer.isBuffer(bytes) || bytes.length > bound) throw new Error('Invalid repair ledger bytes');
+              persist(repair, bytes, readLedger(repair).identity);
+            },
+          },
           reserve(limit) {
             verify();
             const ledger = join(root, 'openai-reservations');
             const { bytes, identity } = readLedger(ledger);
             const next = reservation(bytes, limit, Date.now());
             if (!next) return false;
-            const temp = join(root, `.reservations-${randomBytes(16).toString('hex')}`);
-            const fd = openChecked(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL);
-            let renamed = false;
-            try {
-              writeFileSync(fd, next);
-              fsyncSync(fd);
-              verify();
-              check(temp, fd);
-              const current = lstatSync(ledger, { ...statOptions, throwIfNoEntry: false });
-              if (identity ? !current || !same(identity, current) || current.nlink !== 1n : current) {
-                throw new Error('Reservation ledger changed before commit');
-              }
-              renameSync(temp, ledger);
-              renamed = true;
-              check(ledger, fd);
-              fsyncSync(rootFd);
-              verify();
-              return true;
-            } finally {
-              try {
-                if (!renamed && same(lstatSync(temp, statOptions), fstatSync(fd, statOptions))) unlinkSync(temp);
-              } finally { closeSync(fd); }
-            }
+            persist(ledger, next, identity);
+            return true;
           },
           newAttempt() {
             verify();

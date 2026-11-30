@@ -184,6 +184,12 @@ async function main(args: string[]): Promise<number> {
           const { validateRollbackFixture } = await import('./native_rollback_check.ts');
           await validateRollbackFixture();
           console.log('PASS TypeScriptRollbackAndReplay');
+          const { validateWatchdogFixture } = await import('./native_watchdog_check.ts');
+          await validateWatchdogFixture();
+          console.log('PASS TypeScriptWatchdogGrandchildCleanup');
+          const { validateRepairFixture } = await import('./native_repair_check.ts');
+          await validateRepairFixture();
+          console.log('PASS TypeScriptRepairStallAndOscillation');
           const { verifyQueue } = await import('./queue_fixture.ts');
           await verifyQueue();
           console.log('selfcheck passed');

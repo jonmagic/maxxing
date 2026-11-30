@@ -13,6 +13,7 @@ import { boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, p
 import { passAllowed, recordPass, settlePass, type PassRecord, type PassView } from './native_planner_pass.ts';
 import { sourceProfiles } from './native_profile.ts';
 import { runQueue } from './native_queue.ts';
+import { RepairStalledError } from './native_repair.ts';
 import { nextAction, reconcile } from './native_scheduler.ts';
 import type { Action, Snapshot } from './native_scheduler.ts';
 
@@ -341,6 +342,9 @@ export async function runLoop(
   function failGoal(id: string, error: unknown) {
     if (!(error instanceof NativeInferenceError)) {
       failures = recordFailure(failures, id, failureReason(error), failedThisRun.has(id));
+      if (error instanceof RepairStalledError && failures[id].count < 2) {
+        failures = recordFailure(failures, id, error.message, false);
+      }
       state?.writeState('failures.json', failures);
     }
     failedThisRun.add(id);
