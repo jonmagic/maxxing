@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { parseQueue } from './native_contracts.ts';
 import {
-  hasInvalidExpectedOutput, loopSnapshot, mergeRegressionChecks, readLandedTrailers, runLoop, singleGoalManifest,
-  splitLoopManifest,
+  decodeSavedProposals, hasInvalidExpectedOutput, loopSnapshot, mergeRegressionChecks, readLandedTrailers, runLoop,
+  singleGoalManifest, splitLoopManifest,
 } from './native_loop.ts';
 import { planPrompt, type ProposedGoal } from './native_planner.ts';
 import type { PassRecord } from './native_planner_pass.ts';
@@ -164,6 +164,18 @@ export async function validateLoopPlannerFixture(): Promise<void> {
   const readOnly = root + 'b-read-only.ts';
   const filler = Array.from({ length: 400 }, (_, i) => root + `m-${i}-${'x'.repeat(160)}.ts`);
   const budgetProposal = { ...first, editableFiles: budgetFiles };
+  const contextFiles = [root + 'native_planner.ts', readOnly];
+  const contextProposal = { ...budgetProposal, contextFiles };
+  const recoveredContext = { ...second, contextFiles };
+  const recoveryPaths = [...first.editableFiles, ...contextFiles];
+  const overBudget = 'editable files total more than 40000 bytes at the landing tip';
+  const emptyContextProposal = { ...budgetProposal, id: 'empty-context', contextFiles: [] };
+  const saved = JSON.stringify([budgetProposal, contextProposal, emptyContextProposal]);
+  const decoded = decodeSavedProposals(saved);
+  // Compare JSON data without requiring ordinary object prototypes from the parser.
+  assert.deepEqual(JSON.parse(JSON.stringify(decoded)), [
+    { ...budgetProposal, contextFiles: [] }, contextProposal, emptyContextProposal,
+  ]);
   const last = (emptyPasses: number): PassRecord => ({ ...view, finishedAt: 1000, emptyPasses });
   const wake = 601000;
   const cases: {
@@ -206,20 +218,23 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       };
     }),
     ...([
-      [40001, 'editable files total more than 40000 bytes at the landing tip'],
-      [40000, null],
-    ] as const).map(([total, budgetReason]) => ({
-      name: `editable files total ${total} bytes`, raw: JSON.stringify({ goals: [budgetProposal] }),
-      budgetReason, emptyPasses: 0,
+      [budgetProposal, 40001, overBudget],
+      [budgetProposal, 40000, null],
+      [contextProposal, 39999, overBudget],
+      [contextProposal, 39998, null],
+    ] as const).map(([item, editableBytes, budgetReason]) => ({
+      name: `${editableBytes} editable bytes and ${item.contextFiles?.length ?? 0} context bytes`,
+      raw: JSON.stringify({ goals: [item] }), budgetReason, emptyPasses: 0,
       tree: {
-        paths: [...budgetFiles, readOnly, ...filler],
+        paths: [...budgetFiles, ...contextFiles, ...filler],
         sizes: new Map<string, number>([
-          [budgetFiles[0], 20000], [budgetFiles[1], total - 20000], [readOnly, 1],
+          [budgetFiles[0], 20000], [budgetFiles[1], editableBytes - 20000],
+          ...contextFiles.map(path => [path, 1] as const),
           ...filler.map(path => [path, 1] as const),
         ]),
       },
-      ...(budgetReason === null ? { admitted: [budgetProposal], line: 'plan skipped: cooldown' }
-        : { pending: [budgetProposal], line: 'planned 1 proposals' }),
+      ...(budgetReason === null ? { admitted: [item], line: 'plan skipped: cooldown' }
+        : { pending: [item], line: 'planned 1 proposals' }),
     })),
     {
       name: 'bounded proposal admits but out-of-scope path needs a human',
@@ -247,8 +262,9 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       emptyPasses: 1, line: 'planned none:  Nothing timely ',
     },
     {
-      name: 'a recorded pass interrupted before admission recovers and dispatches during cooldown',
-      prior: [first, second], recovery: 'admit', admitted: [first, second],
+      name: 'saved legacy and context proposals recover and dispatch in order during cooldown',
+      prior: [first, recoveredContext], recovery: 'admit', admitted: [first, recoveredContext],
+      tree: { paths: recoveryPaths, sizes: new Map(recoveryPaths.map(path => [path, 1] as const)) },
       last: last(0), now: wake - 1, line: 'plan skipped: cooldown',
     },
     {
@@ -362,7 +378,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     const contractFor = (item: ProposedGoal) => ({
       id: item.id, ambitionId: test.ambitionId ?? 'guide-refresh', title: item.title,
       body: 'Acceptance: Examples work\n\nNon-goals:\n- No API changes\n\nWhy now: Guide is out of date',
-      language: 'typescript', editableFiles: item.editableFiles, contextFiles: [], checks: item.checks,
+      language: 'typescript', editableFiles: item.editableFiles, contextFiles: item.contextFiles ?? [], checks: item.checks,
       dependsOn: item.dependsOn,
     });
     const restored = (test.restored ?? []).map(contractFor);
@@ -371,7 +387,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     const retained = recovered || test.recovery === 'clear' ? []
       : test.recovery === 'needs-human' ? test.prior?.map(needsHuman) : test.prior;
     if (test.last) state.set('planner.json', test.last);
-    if (test.prior) state.set('proposals.json', test.prior);
+    if (test.prior) state.set('proposals.json', recovered ? JSON.stringify(test.prior) : test.prior);
     if (test.restored) state.set('admitted.json', restored);
     const planner: NonNullable<Parameters<typeof runLoop>[2]> = {
       objective: parsedObjective,
@@ -379,7 +395,10 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       reviewer,
       manifestGoals: [],
       readTip: () => calls > 0 ? test.afterTip ?? view.landingTip : view.landingTip,
-      readTree: () => test.tree ?? test.pathsOnly ?? { paths: [], sizes: new Map() },
+      readTree(request) {
+        assert.deepEqual(request, { tree: view.landingTip, prefix: root }, test.name);
+        return test.tree ?? test.pathsOnly ?? { paths: [], sizes: new Map() };
+      },
       readObjective() {
         objectiveReads++;
         return calls > 0 ? test.afterObjective ?? currentObjective : currentObjective;
@@ -393,7 +412,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
             { path: budgetFiles[0], bytes: 20000 }, { path: readOnly, bytes: 1 },
           ], test.name);
           assert.ok(!sourcePaths.some(({ path }) => path === budgetFiles[1]), test.name);
-          if (test.budgetReason === null) {
+          if (test.budgetReason === null && !test.admitted?.[0]?.contextFiles?.length) {
             const { sizes } = test.tree;
             const editableBytes = budgetProposal.editableFiles.reduce(
               (total, path) => total + (sizes.get(path) ?? assert.fail(`Missing fixture size for ${path}`)), 0,
@@ -419,7 +438,8 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       },
       readState(file) {
         reads.push(file);
-        return state.get(file);
+        const value = state.get(file);
+        return file === 'proposals.json' && typeof value === 'string' ? decodeSavedProposals(value) : value;
       },
       writeState(file, value) {
         if (file === 'planner.json' && interruptRecord) {

@@ -208,6 +208,11 @@ function readList(value: unknown, file: PlannerFile): readonly unknown[] {
   return value;
 }
 
+export function decodeSavedProposals(raw: string | undefined): readonly unknown[] {
+  return readList(raw === undefined ? undefined : parseJson(raw), 'proposals.json').map(entry =>
+    isRecord(entry) && !Object.hasOwn(entry, 'contextFiles') ? { ...entry, contextFiles: [] } : entry);
+}
+
 export function hasInvalidExpectedOutput(checks: GoalContract['checks']): boolean {
   return checks.some(({ expectedOutput }) => expectedOutput === '' || Buffer.byteLength(expectedOutput, 'utf8') > 200);
 }
@@ -223,14 +228,23 @@ export function mergeRegressionChecks(
   return merged;
 }
 
-function admittedContract(
-  proposal: ProposedGoal, ambitionId: string, regressionChecks: GoalContract['checks'],
-): GoalContract {
-  const { id, title, acceptance, nonGoals, whyNow, editableFiles, checks } = proposal;
+function decideProposalAdmission(
+  proposal: ProposedGoal, { paths, sizes }: PlannerTree, ambitionId: string, regressionChecks: GoalContract['checks'],
+): { contract: GoalContract; budgetReason: null } | { contract: null; budgetReason: string } {
+  const { id, title, acceptance, nonGoals, whyNow, editableFiles, contextFiles = [], checks } = proposal;
+  const combinedPaths = [...editableFiles, ...contextFiles];
+  for (const path of combinedPaths) {
+    if (!sizes.has(path) && paths.includes(path)) throw new Error(`Missing landing-tip byte count for ${path}`);
+  }
+  const budgetReason = editableBudgetReason(combinedPaths, sizes);
+  if (budgetReason !== null) return { contract: null, budgetReason };
   const body = `Acceptance: ${acceptance}\n\nNon-goals:\n${nonGoals.map(item => `- ${item}`).join('\n')}\n\nWhy now: ${whyNow}`;
   return {
-    id, ambitionId, title, body, language: 'typescript', editableFiles, contextFiles: [],
-    checks: mergeRegressionChecks(checks, regressionChecks),
+    contract: {
+      id, ambitionId, title, body, language: 'typescript', editableFiles, contextFiles,
+      checks: mergeRegressionChecks(checks, regressionChecks),
+    },
+    budgetReason: null,
   };
 }
 
@@ -261,7 +275,7 @@ async function runPlan(
   };
   let outcome = settlePass(before, after, raw, known);
   if (outcome.kind !== 'proposed' && outcome.kind !== 'empty' && outcome.kind !== 'stale') {
-    const reviewable = proposalsForHumanReview(raw, known);
+    const reviewable = proposalsForHumanReview(raw, known) ?? proposalsForHumanReview(raw, known, paths);
     if (reviewable && reviewable.goals.length !== 0) outcome = { kind: 'proposed', goals: reviewable.goals };
   }
   const record = recordPass(last, before, outcome, planner.now());
@@ -317,25 +331,25 @@ export async function runLoop(
       const entryId = entry.id;
       // The admitted state can already include this proposal even if cleanup was interrupted.
       if (typeof entryId === 'string' && admitted.has(entryId)) continue;
-      const bounded = current && !(typeof entryId === 'string' && reserved.has(entryId))
-        ? boundedProposal(entry, known) : undefined;
-      const proposal = bounded && !hasInvalidExpectedOutput(bounded.checks) ? bounded : undefined;
-      let budgetReason: string | null = null;
-      if (proposal) {
-        const { paths, sizes } = await readTree();
-        for (const path of proposal.editableFiles) {
-          if (!sizes.has(path) && paths.includes(path)) throw new Error(`Missing landing-tip byte count for ${path}`);
-        }
-        budgetReason = editableBudgetReason(proposal.editableFiles, sizes);
+      let bounded: ProposedGoal | undefined;
+      if (current && !(typeof entryId === 'string' && reserved.has(entryId))) {
+        bounded = Object.hasOwn(entry, 'contextFiles')
+          ? boundedProposal(entry, known, (await readTree()).paths)
+          : boundedProposal(entry, known);
       }
-      if (!proposal || budgetReason !== null) {
+      const proposal = bounded && !hasInvalidExpectedOutput(bounded.checks) ? bounded : undefined;
+      const decision = proposal && decideProposalAdmission(
+        proposal, await readTree(), planner.ambitionId ?? 'guide-refresh', planner.regressionChecks ?? [],
+      );
+      const contract = decision?.contract;
+      if (!proposal || !contract) {
+        const budgetReason = decision?.budgetReason ?? null;
         pending.push(budgetReason === null ? { ...entry, reason: 'needs-human' }
           : { ...entry, reason: 'needs-human', detail: budgetReason });
         if (typeof entryId === 'string') reserved.add(entryId);
         continue;
       }
       const { id, dependsOn } = proposal;
-      const contract = admittedContract(proposal, planner.ambitionId ?? 'guide-refresh', planner.regressionChecks ?? []);
       stored.push({ ...contract, dependsOn });
       admitted.set(id, contract);
       scheduled.push({ id, dependsOn });
@@ -490,7 +504,8 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
   }
   const files: StateIO = {
     readFailures: () => readStateFile('failures.json', readTextFile) ?? null,
-    readState: file => readStateFile(file, readJsonFile),
+    readState: file => file === 'proposals.json'
+      ? decodeSavedProposals(readStateFile(file, readTextFile)) : readStateFile(file, readJsonFile),
     writeState(file, value) {
       mkdirSync(state, { recursive: true, mode: 0o700 });
       writeFileSync(join(state, file), JSON.stringify(value) + '\n', { mode: 0o600 });
