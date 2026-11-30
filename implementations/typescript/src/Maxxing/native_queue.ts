@@ -177,7 +177,7 @@ async function executeGoal<Context, Candidate>(retry: boolean, steps: {
   throw new Error(`Candidate rejected: ${display(diagnostic ?? 'No accepted candidate')}`);
 }
 
-async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'openAiCallsPerDay' | 'openAiBuilder' | 'copilotBuilder'>,
+async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'openAiCallsPerDay' | 'openAiBuilder' | 'copilotBuilder' | 'claudeBuilder'>,
   retrying: boolean, prompt: string, verifyEntry: () => void, parseEdits: (raw: string) => Edits,
   infer = runInference, diagnose = (message: string) => console.error(message)): Promise<{ attempt: Attempt; edits: Edits }> {
   async function begin(): Promise<Attempt> {
@@ -201,6 +201,16 @@ async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'openAiCal
         diagnose('OpenAI proposal failed contract validation; switching to a fresh Copilot attempt');
       }
     }
+  }
+  if (retrying && queue.claudeBuilder) {
+    const attempt = await begin();
+    let raw: string | undefined;
+    try {
+      raw = await infer(queue.claudeBuilder, prompt);
+    } catch {
+      diagnose('Claude inference failed; switching to a fresh Copilot attempt');
+    }
+    if (raw !== undefined) return { attempt, edits: parseEdits(raw) };
   }
   const attempt = await begin();
   return { attempt, edits: parseEdits(await infer(queue.copilotBuilder, prompt)) };
@@ -346,21 +356,40 @@ export async function validateQueueFixture(): Promise<void> {
   assert.throws(() => checkStoragePaths('/store', '/state/queue', () => '/store', () => false), /not canonical/);
   assert.throws(() => checkStoragePaths('/store', '/state/queue', path => path === '/state' ? path : '/store', () => true), /not canonical/);
   await assert.rejects(() => runQueue('/store', '/state/queue', '/queue.json', {
-    path: executingEntry, bytes: readFileSync(executingEntry),
+    path: executingEntry, bytes: Buffer.alloc(0),
   }), /direct main.ts launch/);
 
-  const routes = {
-    openAiCallsPerDay: 1,
-    openAiBuilder: { provider: 'openai', model: 'openai-test', effort: 'low' } as const,
-    copilotBuilder: { provider: 'copilot', model: 'copilot-test', effort: 'low' } as const,
-  };
-  for (const outcome of ['available', 'exhausted', 'inference-error', 'invalid-proposal', 'retry', 'identity-error'] as const) {
+  const builders = {
+    openai: { provider: 'openai', model: 'openai-test', effort: 'low' },
+    copilot: { provider: 'copilot', model: 'copilot-test', effort: 'low' },
+    claude: { provider: 'claude', model: 'claude-test', effort: 'medium' },
+  } as const;
+  const first = ['attempt-1', 'identity'];
+  const second = ['attempt-2', 'identity'];
+  const reserve = 'reserve:1';
+  const openAi = ['openai', 'parse:openai'];
+  const copilot = ['copilot', 'parse:copilot'];
+  for (const [retrying, configured, reserved, failure, selected, expected] of [
+    [false, false, true, null, 'openai', [reserve, ...first, ...openAi]],
+    [false, false, false, null, 'copilot', [reserve, ...first, ...copilot]],
+    [false, false, true, 'openai', 'copilot', [reserve, ...first, 'openai',
+      'OpenAI inference failed; switching to a fresh Copilot attempt', ...second, ...copilot]],
+    [false, false, true, 'parse', 'copilot', [reserve, ...first, ...openAi,
+      'OpenAI proposal failed contract validation; switching to a fresh Copilot attempt', ...second, ...copilot]],
+    [true, false, true, null, 'copilot', [...first, ...copilot]],
+    [false, false, true, 'identity', null, [reserve, ...first]],
+    [false, true, true, null, 'openai', [reserve, ...first, ...openAi]],
+    [false, true, false, null, 'copilot', [reserve, ...first, ...copilot]],
+    [true, true, true, null, 'claude', [...first, 'claude', 'parse:claude']],
+    [true, true, true, 'claude', 'copilot', [...first, 'claude',
+      'Claude inference failed; switching to a fresh Copilot attempt', ...second, ...copilot]],
+  ] as const) {
     const calls: string[] = [];
     let attempts = 0;
-    const state = {
-      reserve(limit: number) {
+    const state: State = {
+      reserve(limit) {
         calls.push(`reserve:${limit}`);
-        return outcome !== 'exhausted';
+        return reserved;
       },
       newAttempt() {
         const id = `attempt-${++attempts}`;
@@ -368,36 +397,32 @@ export async function validateQueueFixture(): Promise<void> {
         return { id, write() {} };
       },
     };
-    const choose = () => chooseProposal(state, routes, outcome === 'retry', 'contract', () => {
+    const routes = {
+      openAiCallsPerDay: 1, openAiBuilder: builders.openai, copilotBuilder: builders.copilot,
+      ...(configured ? { claudeBuilder: builders.claude } : {}),
+    };
+    const choose = () => chooseProposal(state, routes, retrying, 'contract', () => {
       calls.push('identity');
-      if (outcome === 'identity-error') throw new Error('identity changed');
+      if (failure === 'identity') throw new Error('identity changed');
     }, raw => {
       calls.push(`parse:${raw}`);
-      if (raw === 'openai' && outcome === 'invalid-proposal') throw new Error('invalid edit');
+      if (raw === 'openai' && failure === 'parse') throw new Error('invalid edit');
       return raw;
     }, async (route, prompt) => {
       assert.equal(prompt, 'contract');
+      assert.deepEqual(route, builders[route.provider]);
       calls.push(route.provider);
-      if (route.provider === 'openai' && outcome === 'inference-error') throw new Error('timeout');
+      if (route.provider === failure) throw new Error('timeout');
       return route.provider;
-    }, () => {});
-    if (outcome === 'identity-error') {
+    }, message => calls.push(message));
+    if (selected === null) {
       await assert.rejects(choose, /identity changed/);
-      assert.deepEqual(calls, ['reserve:1', 'attempt-1', 'identity']);
-      continue;
+    } else {
+      const proposal = await choose();
+      assert.equal(proposal.edits, selected);
+      assert.equal(proposal.attempt.id, expected.filter(call => call.startsWith('attempt-')).at(-1));
     }
-    const proposal = await choose();
-    const usedOpenAi = outcome !== 'exhausted' && outcome !== 'retry';
-    const acceptedOpenAi = outcome === 'available';
-    const selected = acceptedOpenAi ? 'openai' : 'copilot';
-    const selectedAttempt = usedOpenAi && !acceptedOpenAi ? 'attempt-2' : 'attempt-1';
-    assert.equal(proposal.edits, selected);
-    assert.equal(proposal.attempt.id, selectedAttempt);
-    assert.deepEqual(calls, [
-      ...(outcome === 'retry' ? [] : ['reserve:1']),
-      ...(usedOpenAi ? ['attempt-1', 'identity', 'openai', ...(outcome === 'inference-error' ? [] : ['parse:openai'])] : []),
-      ...(acceptedOpenAi ? [] : [selectedAttempt, 'identity', 'copilot', 'parse:copilot']),
-    ]);
+    assert.deepEqual(calls, expected);
   }
 
   const binary = Buffer.from([0, 255]);
