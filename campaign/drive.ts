@@ -10,13 +10,30 @@ import { applyReply } from './reply.ts';
 import { attempt, diagnose, ensureProviders, ensureTarget, integrate, precheck } from './runner.ts';
 import type { DiagnosticKind } from './runner.ts';
 
+function landedGoals(lane: Lane): Set<string> {
+  return new Set(git(lane, ['log', '--format=%(trailers:key=Goal-Id,valueonly)']).match(/\S+/g) ?? []);
+}
+
 function drive(brief: Brief, lane: Lane): boolean {
   const { cfg, status } = lane;
   const record = status.goals[brief.id] ??= { rounds: 0, state: 'ready' };
-  if (git(lane, ['log', '--format=%(trailers:key=Goal-Id,valueonly)']).match(/\S+/g)?.includes(brief.id)) {
+  const landed = landedGoals(lane);
+  if (landed.has(brief.id)) {
     record.state = 'landed';
     return true;
   }
+  if (record.state === 'parked') {
+    lane.log(`goal ${brief.id}: parked earlier, skipping`);
+    return false;
+  }
+  const missing = (brief.dependsOn ?? []).filter(id => !landed.has(id));
+  if (missing.length) {
+    record.state = 'waiting';
+    lane.save();
+    lane.log(`goal ${brief.id}: waiting on ${missing.join(', ')}`);
+    return false;
+  }
+  record.state = 'ready';
   const directory = join(lane.dir, 'goals', brief.id);
   mkdirSync(directory, { recursive: true });
   const bodyPath = join(directory, 'body.txt');
@@ -76,7 +93,7 @@ function drive(brief: Brief, lane: Lane): boolean {
     }
 
     let problem: string | null;
-    [candidate, problem] = precheck(lane, candidate);
+    [candidate, problem] = precheck(lane, goal.language, candidate);
     for (const [path, content] of candidate) {
       if (content === null) throw new TypeError(`Candidate has no content for ${path}`);
       const saved = resolve(candidateDir, path);
@@ -88,6 +105,21 @@ function drive(brief: Brief, lane: Lane): boolean {
       kind = 'gate';
       writeFileSync(diagnosticPath, diagnostic);
       lane.log(`  round ${round}: type check failed`);
+      continue;
+    }
+
+    // Size is the driver's concern, not the contract's: a reviewer enforces any limit a contract states.
+    const lineLimit = cfg.maxNewFileLines ?? 450;
+    const long = [...candidate].flatMap(([path, content]) => {
+      const lines = content === null || baseFiles.get(path) != null ? 0 : content.split('\n').length - 1;
+      return lines > lineLimit ? [`${path} has ${lines} lines`] : [];
+    });
+    if (long.length) {
+      diagnostic = `A new file may have at most ${lineLimit} lines: ${long.join(', ')}. Move part of it into another editable file ` +
+        `(${goal.editableFiles.join(', ')}), for example the fixture into its own file, and keep each file compact.`;
+      kind = 'driver';
+      writeFileSync(diagnosticPath, diagnostic);
+      lane.log(`  round ${round}: ${long.join(', ')}, over the ${lineLimit}-line limit for a new file`);
       continue;
     }
 
@@ -207,14 +239,13 @@ function main(directory: string | undefined): number {
   writeFileSync(pidPath, `${process.pid}\n`);
   try {
     ensureProviders(lane);
+    // A goal that parks or waits on another must not stop unrelated goals.
+    let unfinished = 0;
     for (const brief of backlog) {
-      if (!drive(brief, lane)) {
-        lane.log('stopping at the first parked goal so later goals keep their order');
-        return 1;
-      }
+      if (!drive(brief, lane)) unfinished += 1;
     }
-    lane.log('backlog complete');
-    return 0;
+    lane.log(unfinished ? `${unfinished} goals are not landed` : 'backlog complete');
+    return unfinished ? 1 : 0;
   } finally {
     rmSync(pidPath, { force: true });
   }

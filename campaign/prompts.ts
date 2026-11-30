@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { readText, show, splitLines } from './lane.ts';
+import { languageSettings, readText, show, splitLines } from './lane.ts';
 import type { Brief, Files, Goal, Lane } from './lane.ts';
 import type { DiagnosticKind } from './runner.ts';
 
@@ -38,8 +38,9 @@ export function builderPrompt(
   lane: Lane, goal: Goal, brief: Brief, baseFiles: Files, candidate: Files,
   diagnostic: string | null, kind: DiagnosticKind | null,
 ): string {
+  const settings = languageSettings(lane, goal.language);
   const parts = [
-    lane.cfg.instructions,
+    settings.instructions,
     'Output format. Reply with blocks only, no prose and no Markdown fences.\n' +
       'A whole file:\n@@@ FILE <path> @@@\n<complete file content>\n@@@ END @@@\n' +
       'A targeted change to the current candidate (OLD must match exactly once):\n@@@ EDIT <path> @@@\n<<<<<<< OLD\n<exact existing text>\n=======\n<replacement text>\n>>>>>>> NEW\n@@@ END @@@\n' +
@@ -47,7 +48,7 @@ export function builderPrompt(
       '40000 bytes in total, fixture included. Write compact code and a compact table-driven fixture.',
     `Contract:\n${JSON.stringify(goal, null, 2)}`,
   ];
-  for (const path of lane.cfg.guides ?? []) {
+  for (const path of settings.guides) {
     parts.push(`Repository guide: ${path}\n\`\`\`\n${readText(resolve(lane.repo, path))}\n\`\`\``);
   }
   parts.push(...references(lane, brief));

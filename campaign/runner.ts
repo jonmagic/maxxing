@@ -3,7 +3,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, sta
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CampaignExit, exitStatus, git, isRecord, maxBuffer, readJson, readText, show, splitLines } from './lane.ts';
+import {
+  CampaignExit, exitStatus, git, isRecord, languageSettings, maxBuffer, readJson, readText, show, splitLines,
+} from './lane.ts';
 import type { Files, Goal, Lane } from './lane.ts';
 
 export type DiagnosticKind = 'review' | 'gate' | 'runner' | 'driver';
@@ -138,8 +140,8 @@ export function diagnose(code: number, output: string, evidence: string | null):
   return ['runner', `Runner stopped with exit ${code}:\n${output.slice(-2500)}`];
 }
 
-export function precheck(lane: Lane, candidate: Files): [Files, string | null] {
-  const tool = lane.cfg.precheck;
+export function precheck(lane: Lane, language: string, candidate: Files): [Files, string | null] {
+  const tool = languageSettings(lane, language).precheck;
   if (!tool) return [candidate, null];
   const root = mkdtempSync(join(tmpdir(), 'maxxing-precheck-'));
   try {

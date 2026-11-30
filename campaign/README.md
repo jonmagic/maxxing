@@ -22,7 +22,7 @@ A lane is a directory under `implementations/typescript/bin/`, which Git ignores
 node --disable-warning=ExperimentalWarning campaign/drive.ts implementations/typescript/bin/LANE
 ```
 
-Replace `LANE` with your directory name. The driver logs each step to the terminal and to `drive.log`, and keeps its process ID in `driver.pid` while it runs. It exits with status 0 when the backlog is done and 1 when a goal parks. Leave the branch alone while a lane runs, because the driver fast-forwards it after each landing.
+Replace `LANE` with your directory name. The driver logs each step to the terminal and to `drive.log`, and keeps its process ID in `driver.pid` while it runs. It exits with status 0 when every goal has landed and 1 otherwise. Leave the branch alone while a lane runs, because the driver fast-forwards it after each landing.
 
 `lane.json` holds the settings:
 
@@ -36,10 +36,12 @@ Replace `LANE` with your directory name. The driver logs each step to the termin
 | `instructions` | Opening text of every builder prompt: the language conventions and what the gate allows |
 | `guides` | Repository files to include in every builder prompt |
 | `precheck` | Optional `root`, `format`, `check` and `env`. The driver formats and parses a scratch copy before spending a runner round |
+| `languages` | Optional per-language `instructions`, `guides` and `precheck`, keyed by a goal's `language`, for a lane that mixes languages |
 | `maxRounds`, `maxCalls` | Rounds per goal and Copilot calls per lane |
 | `maxCandidateBytes` | Largest total size of changed files to submit. Defaults to 48000 |
+| `maxNewFileLines` | Longest new file to submit. Defaults to 450 |
 
-`backlog.json` is an ordered list of briefs. Each brief has the fields of a goal contract (`id`, `ambitionId`, `title`, `language`, `editableFiles`, `contextFiles`, `checks`) and either a finished `body` or an `intent` for the driver to draft the body from. `references` lists files to show the builder in full. `signatures` lists files to show as declarations only.
+`backlog.json` is an ordered list of briefs. Each brief has the fields of a goal contract (`id`, `ambitionId`, `title`, `language`, `editableFiles`, `contextFiles`, `checks`) and either a finished `body` or an `intent` for the driver to draft the body from. `references` lists files to show the builder in full. `signatures` lists files to show as declarations only. `dependsOn` lists goals that must land first.
 
 ## What happens to a goal
 
@@ -49,14 +51,15 @@ Replace `LANE` with your directory name. The driver logs each step to the termin
 4. Each round asks Copilot for whole files or targeted edits and applies them to the candidate. The precheck then formats and parses a scratch copy.
 5. The driver submits the candidate to the runner through a `copilot` stand-in on `PATH`. The stand-in replays the recorded proposal for the builder model and passes the reviewer through to the real CLI.
 6. After a landing, it runs the queue again with both provider commands disabled, confirms the branch did not move, and fast-forwards the checkout.
-7. After a rejection, the gate output or the reviewer's reason becomes the next round's diagnostic. A goal that uses all its rounds is parked, and the driver stops there so later goals keep their order.
+7. After a rejection, the gate output or the reviewer's reason becomes the next round's diagnostic. A goal that uses all its rounds is parked. The driver moves on to the next goal, and a goal whose `dependsOn` has not landed waits. To retry a parked goal, reset its entry in `status.json`.
 
 After a review rejection the builder may return a corrected contract body, for a sentence that is broader than the reference. The driver keeps the previous text as `goals/ID/body.N.before.txt`. Read those before you trust a landing.
 
 ## Limits
 
 - The stand-in reads the TypeScript runner's builder prompt. Other runners need their own.
-- `maxCandidateBytes` exists because the TypeScript runner sends its reviewer at most 72000 bytes of contract, diff and check output. A candidate over the limit goes back to the builder with the numbers.
+- `maxCandidateBytes` exists because the TypeScript runner sends its reviewer at most 72000 bytes of contract, diff and check output. A candidate over either size limit goes back to the builder with the numbers.
+- Keep size limits out of contract bodies. The reviewer enforces any limit a contract states.
 - The reviewer rejects any sentence of a contract that the code does not satisfy exactly, one defect a round. Write bodies that state behavior only, and scope each rule.
 - Go checks run without fork, file access or network, so their fixtures must work in memory.
 

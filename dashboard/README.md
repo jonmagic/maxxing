@@ -49,7 +49,7 @@ The server only reads. It answers `GET` and `HEAD` for `/`, `/app.js` and `/stat
   | --- | --- |
   | `lane.json` | Runner command, builder model and effort, `maxRounds`, `maxCalls` |
   | `backlog.json` | Ordered goals with `id`, `title` and `language` |
-  | `status.json` | `calls` so far, and per goal `state` (`landed` or `parked`), `rounds` and `commit` |
+  | `status.json` | `calls` so far, and per goal `state` (`landed`, `parked` or `waiting`), `rounds` and `commit` |
   | `drive.log` | The last 14 lines are shown |
 
   A lane counts as running while the process recorded in its `driver.pid` is a live `drive.ts`. Its first unfinished goal is shown as running.

@@ -4,7 +4,7 @@ import { homedir, hostname, loadavg } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
-export type GoalState = 'landed' | 'running' | 'ready' | 'parked' | 'queued';
+export type GoalState = 'landed' | 'running' | 'ready' | 'waiting' | 'parked' | 'queued';
 
 export type GoalStatus = { id: string; title: string; state: GoalState; rounds: number; commit: string | null };
 
@@ -142,7 +142,7 @@ async function laneStatus(directory: string, name: string, drivers: Set<string>)
     const id = text(brief.id);
     const entry = record(recorded[id]);
     let goalState: GoalState = Object.hasOwn(recorded, id) ? 'ready' : 'queued';
-    if (entry.state === 'landed' || entry.state === 'parked') {
+    if (entry.state === 'landed' || entry.state === 'parked' || entry.state === 'waiting') {
       goalState = entry.state;
     } else if (active) {
       goalState = 'running';

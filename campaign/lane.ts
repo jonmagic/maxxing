@@ -21,6 +21,7 @@ export type Brief = Omit<Goal, 'body'> & {
   references?: string[];
   signatures?: string[];
   amendable?: boolean;
+  dependsOn?: string[];
 };
 
 export type LaneConfig = {
@@ -34,15 +35,22 @@ export type LaneConfig = {
   maxCalls: number;
   maxRounds: number;
   maxCandidateBytes?: number;
-  precheck?: {
-    root: string;
-    env?: Record<string, string>;
-    format?: [string, ...string[]];
-    check: [string, ...string[]];
-  };
+  maxNewFileLines?: number;
+  precheck?: Precheck;
+  languages?: Record<string, LanguageSettings>;
 };
 
-export type GoalRecord = { rounds: number; state: 'ready' | 'landed' | 'parked'; commit?: string };
+export type Precheck = {
+  root: string;
+  env?: Record<string, string>;
+  format?: [string, ...string[]];
+  check: [string, ...string[]];
+};
+
+// One runner may land several languages, each with its own conventions and precheck.
+export type LanguageSettings = { instructions?: string; guides?: string[]; precheck?: Precheck };
+
+export type GoalRecord = { rounds: number; state: 'ready' | 'waiting' | 'landed' | 'parked'; commit?: string };
 
 export type Status = {
   calls: number;
@@ -105,6 +113,17 @@ export function openLane(directory: string): Lane {
       process.stdout.write(line);
       appendFileSync(join(dir, 'drive.log'), line);
     },
+  };
+}
+
+export function languageSettings(lane: Lane, language: string): Required<Omit<LanguageSettings, 'precheck'>> & { precheck?: Precheck } {
+  const { cfg } = lane;
+  const specific = cfg.languages?.[language];
+  if (cfg.languages && !specific) throw new CampaignExit(`lane.json has no settings for ${language} goals`);
+  return {
+    instructions: specific?.instructions ?? cfg.instructions,
+    guides: specific?.guides ?? cfg.guides ?? [],
+    precheck: specific ? specific.precheck : cfg.precheck,
   };
 }
 
