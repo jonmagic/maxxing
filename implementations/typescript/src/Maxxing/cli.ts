@@ -28,6 +28,13 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       return 0;
     });
   }
+  if (args.length === 1 && args[0] === '--fixture-native-planner-pass') {
+    return import('./native_planner_pass_check.ts').then(({ validatePlannerPassFixture }) => {
+      validatePlannerPassFixture();
+      console.log('PASS TypeScriptNativePlannerPass');
+      return 0;
+    });
+  }
   if (args.length === 2 && args[0] === 'status') {
     return status(args[1]);
   }
