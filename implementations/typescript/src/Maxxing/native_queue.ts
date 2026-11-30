@@ -210,7 +210,13 @@ async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'openAiCal
     } catch {
       diagnose('Claude inference failed; switching to a fresh Copilot attempt');
     }
-    if (raw !== undefined) return { attempt, edits: parseEdits(raw) };
+    if (raw !== undefined) {
+      try {
+        return { attempt, edits: parseEdits(raw) };
+      } catch {
+        diagnose('Claude proposal failed contract validation; switching to a fresh Copilot attempt');
+      }
+    }
   }
   const attempt = await begin();
   return { attempt, edits: parseEdits(await infer(queue.copilotBuilder, prompt)) };
@@ -369,6 +375,15 @@ export async function validateQueueFixture(): Promise<void> {
   const reserve = 'reserve:1';
   const openAi = ['openai', 'parse:openai'];
   const copilot = ['copilot', 'parse:copilot'];
+  const path = `${sourceProfiles.typescript.root}native_queue.ts`;
+  const goal = {
+    id: 'fixture', ambitionId: 'fixture', title: 'Fixture', language: 'typescript' as const,
+    body: 'Fixture', editableFiles: [path], contextFiles: [], checks: [],
+  };
+  const edit = { path, old: 'export const original = true;\n', new: 'export {};\n' };
+  const originals = new Map([[path, Buffer.from(edit.old)]]);
+  const valid = JSON.stringify({ edits: [edit] });
+  const malformed = JSON.stringify({ edits: [edit], note: 'extra' });
   for (const [retrying, configured, reserved, failure, selected, expected] of [
     [false, false, true, null, 'openai', [reserve, ...first, ...openAi]],
     [false, false, false, null, 'copilot', [reserve, ...first, ...copilot]],
@@ -383,6 +398,8 @@ export async function validateQueueFixture(): Promise<void> {
     [true, true, true, null, 'claude', [...first, 'claude', 'parse:claude']],
     [true, true, true, 'claude', 'copilot', [...first, 'claude',
       'Claude inference failed; switching to a fresh Copilot attempt', ...second, ...copilot]],
+    [true, true, true, 'malformed-claude', 'copilot', [...first, 'claude', 'parse:claude',
+      'Claude proposal failed contract validation; switching to a fresh Copilot attempt', ...second, ...copilot]],
   ] as const) {
     const calls: string[] = [];
     let attempts = 0;
@@ -405,6 +422,10 @@ export async function validateQueueFixture(): Promise<void> {
       calls.push('identity');
       if (failure === 'identity') throw new Error('identity changed');
     }, raw => {
+      if (failure === 'malformed-claude') {
+        calls.push(raw === malformed ? 'parse:claude' : 'parse:copilot');
+        return planEdits(goal, raw, originals);
+      }
       calls.push(`parse:${raw}`);
       if (raw === 'openai' && failure === 'parse') throw new Error('invalid edit');
       return raw;
@@ -413,13 +434,18 @@ export async function validateQueueFixture(): Promise<void> {
       assert.deepEqual(route, builders[route.provider]);
       calls.push(route.provider);
       if (route.provider === failure) throw new Error('timeout');
+      if (failure === 'malformed-claude') return route.provider === 'claude' ? malformed : valid;
       return route.provider;
     }, message => calls.push(message));
     if (selected === null) {
       await assert.rejects(choose, /identity changed/);
     } else {
       const proposal = await choose();
-      assert.equal(proposal.edits, selected);
+      if (failure === 'malformed-claude') {
+        assert.deepEqual(proposal.edits, new Map([[path, Buffer.from(edit.new)]]));
+      } else {
+        assert.equal(proposal.edits, selected);
+      }
       assert.equal(proposal.attempt.id, expected.filter(call => call.startsWith('attempt-')).at(-1));
     }
     assert.deepEqual(calls, expected);
