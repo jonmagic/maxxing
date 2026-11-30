@@ -1,0 +1,72 @@
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { parseJson } from './native_contracts.ts';
+import { pinTargetGit } from './native_git.ts';
+import { runInference } from './native_inference.ts';
+import { readPlannerTree, repositoryLoopState, runLoop, singleGoalManifest, splitLoopManifest, type PlannerIO } from './native_loop.ts';
+import { withQueueState } from './native_state.ts';
+import { parseTargetSettings, pathAllowed } from './native_target.ts';
+import { checkTargetStoragePaths, parseTargetQueue } from './native_target_manifest.ts';
+import { readTargetDocument, runTargetQueue, targetTrailers } from './native_target_queue.ts';
+
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export async function runTargetLoop(repository: string, state: string, manifest: string, settingsPath: string): Promise<number> {
+  const store = realpathSync.native(resolve(repository));
+  const stateDir = checkTargetStoragePaths(store, state);
+  const settingsBytes = readTargetDocument(settingsPath);
+  const settings = parseTargetSettings(settingsBytes);
+  if (settings.landing !== 'local' || settings.branch !== 'main') {
+    throw new Error('Target loop requires local landing on main');
+  }
+  const manifestBytes = readTargetDocument(manifest);
+  const decoded = splitLoopManifest(parseJson(decoder.decode(manifestBytes)));
+  const { goals, queue, objective, regressionChecks } = decoded;
+  if (regressionChecks !== undefined) throw new Error('Target regression checks belong in the settings file');
+  const parsed = parseTargetQueue(Buffer.from(JSON.stringify(queue)), settings, objective !== undefined);
+  const scope = (path: string) => pathAllowed(settings, path);
+  const pin = () => pinTargetGit(store, scope);
+  const files = repositoryLoopState(stateDir, path => decoder.decode(readTargetDocument(path)));
+  const planner: PlannerIO | undefined = objective === undefined ? undefined : {
+    ...files,
+    objective,
+    reviewer: parsed.copilotReviewer,
+    manifestGoals: [],
+    ambitionId: parsed.goals[0]?.ambitionId ?? 'target-objective',
+    target: { scope, checks: settings.checks },
+    readTip: async () => (await pin()).commit,
+    readTree: request => readPlannerTree(store, request),
+    readObjective: () => readTargetDocument(manifest).equals(manifestBytes) &&
+      readTargetDocument(settingsPath).equals(settingsBytes) ? objective : undefined,
+    infer: runInference,
+    now: Date.now,
+  };
+  const manifestFor = (id: string, admitted?: Record<string, unknown>) =>
+    Buffer.from(singleGoalManifest(admitted === undefined ? queue : { ...queue, goals: [admitted] }, id));
+
+  const result = await withQueueState(stateDir, lease => runLoop(goals, {
+    async readLanded(landingTip, ids, admitted) {
+      if (ids.size === 0) return new Set();
+      const git = await pin();
+      if (landingTip !== undefined && git.commit !== landingTip) throw new Error('Target changed while reading landed goals');
+      const landed = new Set<string>();
+      for (const id of ids) {
+        const [goal] = parseTargetQueue(manifestFor(id, admitted.get(id)), settings).goals;
+        if (await git.completed(targetTrailers(goal))) landed.add(id);
+      }
+      return landed;
+    },
+    async runGoal(id, admitted) {
+      const goalManifest = manifestFor(id, admitted);
+      await runTargetQueue(store, stateDir, manifest, settingsPath, {
+        read: path => path === settingsPath ? settingsBytes : goalManifest,
+        state: (_directory, use) => use(lease),
+      });
+    },
+    reportFailure(id, error) {
+      console.error(`Goal ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
+    },
+  }, planner, files));
+  console.log(result.line);
+  return result.status;
+}

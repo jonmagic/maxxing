@@ -4,11 +4,11 @@ import type { ServerResponse } from 'node:http';
 import { stripTypeScriptTypes } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { collectStatus } from './status.ts';
+import { collectStatus, type TargetRun } from './status.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..');
-const usage = 'Usage: node dashboard/server.ts [--host ADDRESS] [--port NUMBER] [--base /PATH] | --once';
+const usage = 'Usage: node dashboard/server.ts [--host ADDRESS] [--port NUMBER] [--base /PATH] [--once] [--target BARE_REPO STATE MANIFEST]...';
 const policy = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'";
 
 function option(args: string[], name: string, fallback: string): string {
@@ -33,14 +33,26 @@ let cached: { time: number; body: Promise<string> } | undefined;
 function snapshot(): Promise<string> {
   const now = Date.now();
   if (!cached || now - cached.time >= 1000) {
-    cached = { time: now, body: collectStatus(repo).then(status => JSON.stringify(status)) };
+    cached = { time: now, body: collectStatus(repo, targets).then(status => JSON.stringify(status)) };
   }
   return cached.body;
 }
 
-const args = process.argv.slice(2);
+const args: string[] = [];
+const targets: TargetRun[] = [];
+const flags = process.argv.slice(2);
+for (let i = 0; i < flags.length; i++) {
+  if (flags[i] === '--target') {
+    const [store, state, manifest] = flags.slice(i + 1, i + 4);
+    if ([store, state, manifest].some(value => !value || value.startsWith('--'))) throw new Error(usage);
+    targets.push({ store: resolve(store), state: resolve(state), manifest: resolve(manifest) });
+    i += 3;
+  } else {
+    args.push(flags[i]);
+  }
+}
 if (args.includes('--once')) {
-  console.log(JSON.stringify(await collectStatus(repo), null, 2));
+  console.log(JSON.stringify(await collectStatus(repo, targets), null, 2));
 } else {
   const host = option(args, '--host', '127.0.0.1');
   const port = Number(option(args, '--port', '6299'));

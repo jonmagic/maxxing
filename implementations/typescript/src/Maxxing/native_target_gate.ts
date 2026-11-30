@@ -93,8 +93,12 @@ async function copyTargetDependencies(options: TargetGateOptions): Promise<void>
 export function buildTargetGatePolicy(snapshotDir: string, tempDir: string, storeDir: string, stateDir: string): string {
   return [
     '(version 1)',
-    '(allow default)',
+    '(deny default)',
     '(deny network*)',
+    '(allow sysctl-read process-exec process-fork file-read-metadata)',
+    `(allow file-read* (literal "/") (subpath ${quote(snapshotDir)}) (subpath ${quote(tempDir)}) ` +
+      '(subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/bin") ' +
+      '(subpath "/System/Library") (subpath "/opt/homebrew/Cellar") (literal "/dev/null") (literal "/dev/urandom"))',
     '(deny file-write*)',
     `(allow file-write* (subpath ${quote(snapshotDir)}) (subpath ${quote(tempDir)}))`,
     `(deny file-read* (subpath ${quote(storeDir)}) (subpath ${quote(stateDir)}))`,

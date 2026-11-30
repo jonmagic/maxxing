@@ -1,4 +1,4 @@
-import type { GoalStatus, Landing, LaneStatus, Status } from './status.ts';
+import type { GoalStatus, Landing, RunStatus, Status } from './status.ts';
 
 const refreshMs = 2000;
 const main = document.querySelector('main')!;
@@ -22,7 +22,7 @@ function ago(time: number | null, now: number): string {
 }
 
 function goalRow(goal: GoalStatus): HTMLElement {
-  const detail = goal.commit ?? (goal.rounds > 0 ? `round ${goal.rounds}` : '');
+  const detail = goal.commit ?? (goal.failures > 0 ? `${goal.failures} failed ${goal.failures === 1 ? 'run' : 'runs'}` : '');
   return el('li', `goal ${goal.state}`, '', [
     el('span', 'badge', goal.state),
     el('span', 'id', goal.id),
@@ -31,21 +31,12 @@ function goalRow(goal: GoalStatus): HTMLElement {
   ]);
 }
 
-function laneCard(lane: LaneStatus, now: number): HTMLElement {
-  const landed = lane.goals.filter(goal => goal.state === 'landed').length;
-  const facts = [
-    `${lane.runner} runner`, `builder ${lane.builder}`, `${landed}/${lane.goals.length} goals landed`,
-    `${lane.calls}/${lane.maxCalls} provider calls`, `up to ${lane.maxRounds} rounds per goal`, `last activity ${ago(lane.updated, now)}`,
-  ];
-  return el('section', `lane ${lane.running ? 'running' : 'idle'}`, '', [
-    el('header', '', '', [
-      el('h2', '', `${lane.language} lane`),
-      el('span', 'badge', lane.running ? 'running' : 'idle'),
-      el('span', 'name', lane.name),
-    ]),
-    el('p', 'facts', facts.join(' · ')),
-    el('ul', 'goals', '', lane.goals.map(goalRow)),
-    el('pre', 'log', lane.log.join('\n') || 'No driver output yet.'),
+function runCard(run: RunStatus, now: number): HTMLElement {
+  const landed = run.goals.filter(goal => goal.state === 'landed').length;
+  return el('section', 'run', '', [
+    el('h2', '', run.name),
+    el('p', 'facts', `${landed}/${run.goals.length} goals landed · last landing ${ago(run.landings[0]?.time ?? null, now)}`),
+    el('ul', 'goals', '', run.goals.map(goalRow)),
   ]);
 }
 
@@ -65,12 +56,12 @@ function render(status: Status): void {
     `${repo.changes} uncommitted ${repo.changes === 1 ? 'change' : 'changes'}`,
     `load ${status.load.map(value => value.toFixed(1)).join(' ')}`,
   ];
-  const lanes = status.lanes.length
-    ? status.lanes.map(lane => laneCard(lane, status.time))
-    : [el('p', 'empty', 'No lanes yet. A lane appears when a campaign driver writes lane.json under implementations/<language>/bin/.')];
+  const runs = status.runs.length
+    ? status.runs.map(run => runCard(run, status.time))
+    : [el('p', 'empty', 'No targets configured. Start the dashboard with --target BARE_REPO STATE MANIFEST.')];
   main.replaceChildren(
     el('section', 'summary', '', [el('h1', '', `Maxxing on ${status.host}`), el('p', 'facts', facts.join(' · ')), el('p', 'subject', repo.subject)]),
-    ...lanes,
+    ...runs,
     el('section', 'landings', '', [
       el('h2', '', 'Recent landings'),
       el('ul', '', '', status.landings.map(landing => landingRow(landing, status.time))),

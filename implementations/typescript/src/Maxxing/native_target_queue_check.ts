@@ -72,6 +72,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
   for (const [scenario, error, refusedTarget] of [
     ['land', null], ['replay', null], ['pr', /landing mode pr/],
     ['gate', /Target checks/], ['reject', /Review rejected.*fixture defect/], ['health', /Target health/],
+    ['repair-check', null], ['repair-review', null],
     ['moved', /stale main/], ['stage-race', /differs from pinned base/], ['fallback', null],
     ['oversized', { message: 'Review evidence exceeds the reviewer limit' }],
     ['oversized-diff', { message: 'Review evidence exceeds the reviewer limit' }],
@@ -80,7 +81,8 @@ export async function validateTargetQueueFixture(): Promise<void> {
     ['escaping-through-link', unsafeLink, 'alias/../tree-sibling/file'],
     ['escaping-through-case-alias', unsafeLink, 'ALIAS/../tree-sibling/file'],
   ] as const) {
-    const didLand = scenario === 'land' || scenario === 'fallback';
+    const repairs = scenario === 'repair-check' || scenario === 'repair-review';
+    const didLand = scenario === 'land' || scenario === 'fallback' || repairs;
     const diff = scenario === 'land' ? binaryDiff : scenario === 'oversized-diff' ?
       Buffer.concat([binaryDiff, Buffer.alloc(54_000, 0x61)]) : textDiff;
     const calls: string[] = [];
@@ -123,7 +125,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
         calls.push('parse:manifest');
         assert.equal(raw, manifestBytes);
         assert.equal(parsed, settings);
-        return { goals, openAiCallsPerDay: 2, openAiBuilder, copilotBuilder, copilotReviewer };
+        return { goals, openAiCallsPerDay: 2, retryFailedCandidate: repairs, openAiBuilder, copilotBuilder, copilotReviewer };
       },
       storage(store, state) {
         calls.push('storage');
@@ -181,7 +183,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
           async stage(edits, index) {
             calls.push('pin-stage');
             assert.deepEqual(edits, expectedEdits);
-            assert.equal(index, '/fixture-index/index');
+            assert.equal(index, scratchCount === 1 ? '/fixture-index/index' : `/fixture-snapshot-${scratchCount}/index`);
             return tree;
           },
           async diff(candidate) {
@@ -298,7 +300,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
           assert.deepEqual(JSON.parse(prompt.slice(prompt.indexOf('\n') + 1)), {
             goal, base, tree, diffEncoding, diff: diff.toString(diffEncoding), gate: evidence,
           });
-          return rawReview;
+          return scenario === 'repair-review' && attempts === 1 ? '{"accept":false,"reason":"fixture defect"}' : rawReview;
         }
         calls.push(`builder:${route.provider}`);
         assert.equal(route, scenario === 'land' || (scenario === 'fallback' && attempts === 1) ? openAiBuilder : copilotBuilder);
@@ -307,6 +309,13 @@ export async function validateTargetQueueFixture(): Promise<void> {
         assert.deepEqual(JSON.parse(prompt.slice(split + 1)), {
           goal: goal.id, contract: JSON.stringify(goal),
           files: [['src/file.txt', 'line before\n'], ['src/new.txt', null], ['notes.txt', 'context\n']],
+          ...(repairs && attempts === 2 ? {
+            diagnostic: scenario === 'repair-review' ? { review: 'fixture defect' } : { check: {
+              args: settings.checks[0], termination: 'exit', exitCode: 7,
+              stdout: '\0\ufffd', stdoutTruncated: false, stdoutOriginalBytes: 2,
+              stderr: 'stderr-0', stderrTruncated: false, stderrOriginalBytes: 8,
+            } },
+          } : {}),
         });
         return scenario === 'fallback' && attempts === 1 ?
           '{"edits":[{"path":"notes.txt","old":"context","new":"wrong"}]}' : proposal;
@@ -331,7 +340,12 @@ export async function validateTargetQueueFixture(): Promise<void> {
         assert.deepEqual([options.storeDir, options.stateDir], ['/bare', '/state']);
         assert.equal(options.tempDir, join(options.snapshotDir, '..', 'tmp'));
         if (scenario === 'moved' && phase === 'health') branch = external;
+        const earlyFailure = phase === 'checks' && scenario === 'repair-check' && attempts === 1;
         const fail = scenario === (phase === 'checks' ? 'gate' : 'health');
+        if (earlyFailure) {
+          const [[stdout], [stderr]] = outputs(phase, 0);
+          return [{ command: options.settings.checks[0], termination: 'exit', code: 7, stdout, stderr }];
+        }
         return options.settings[phase].map((command, i) => {
           const [[stdout], [stderr]] = outputs(phase, i);
           return { command, termination: 'exit', code: fail && i === 1 ? 7 : 0, stdout, stderr };
@@ -362,6 +376,11 @@ export async function validateTargetQueueFixture(): Promise<void> {
       ...prefix, ...(scenario === 'land' ? ['pin', `trailers:${earlier.id}`] : []),
       'pin', `trailers:${goal.id}`, 'paths', 'blob:src/file.txt', 'blob:notes.txt', 'reserve', 'attempt-1',
       ...(scenario === 'fallback' ? ['builder:openai', 'fallback', 'attempt-2'] : []),
+      ...(repairs ? [
+        'builder:copilot', 'stage', 'pin-stage', 'checkout', 'temp', 'checks', 'gate.json',
+        ...(scenario === 'repair-review' ? ['diff', 'candidate.diff', 'reviewer', 'review.json'] : []),
+        'attempt-2',
+      ] : []),
       scenario === 'land' ? 'builder:openai' : 'builder:copilot', 'stage', 'pin-stage',
       ...(reachedCheckout ? ['checkout'] : []),
       ...(reachedChecks ? ['temp', 'checks', 'gate.json'] : []),
@@ -371,7 +390,10 @@ export async function validateTargetQueueFixture(): Promise<void> {
       ...(didLand || scenario === 'moved' ? ['commit', 'cas:main'] : []),
       ...(didLand ? ['pin', `trailers:${later.id}`] : []),
     ]);
-    assert.equal(receipts.size, Number(reachedChecks) + Number(reachedDiff) + Number(reachedReview) + Number(reachedHealth));
+    const rejectedReceipts = scenario === 'repair-check' ? ['gate.json'] :
+      scenario === 'repair-review' ? ['gate.json', 'candidate.diff', 'review.json'] : [];
+    assert.equal(receipts.size, rejectedReceipts.length + Number(reachedChecks) + Number(reachedDiff) + Number(reachedReview) + Number(reachedHealth));
+    for (const name of rejectedReceipts) assert.ok(receipts.has(`attempt-1/${name}`));
     for (const [reached, phase, kind, name] of [
       [reachedChecks, 'checks', 'check', 'gate.json'],
       [reachedHealth, 'health', 'health', 'health.json'],

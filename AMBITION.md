@@ -20,7 +20,7 @@ One implementation at a time leads the guide's next milestone, and the others po
 
 ## Apply the findings from the running engine
 
-The [guide refresh campaign](docs/guide-refresh.md) tracks the new implementation goals and the proof each one needs. Runners that have demonstrated native landings and replay can apply the goals to their own source in rotation. Hand a runner an unattended project only after its single-repository proofs pass and Jonathan approves its review baseline and target.
+The [guide refresh](docs/guide-refresh.md) tracks the new implementation goals and the proof each one needs. Runners that have demonstrated native landings and replay can apply the goals to their own source in rotation. Hand a runner an unattended project only after its single-repository proofs pass and @jonmagic approves its review baseline and target.
 
 ## Keep running and keep the project reachable
 

@@ -6,6 +6,8 @@ Run the entry point from the repository root on Apple Silicon macOS with Xcode C
 node --no-addons implementations/typescript/src/Maxxing/main.ts selfcheck
 ```
 
+If a version manager shadows Homebrew's Node, use `/opt/homebrew/bin/node` explicitly. The native gate checks the running executable's physical Homebrew path.
+
 Look for `selfcheck passed`. The selfcheck uses temporary Git repositories and local fixture providers, so it needs no AI account. It lands a one-file change through the real queue, confirms that malformed and negative reviews leave `main` in place, and replays after an abrupt shutdown and after removing local state. The queue's nested health check runs only the small Git fixture inside its sandbox.
 
 Run the syntax verifier below when changing TypeScript source.
@@ -37,9 +39,11 @@ Replace the three placeholders with your paths. Builders are chosen per attempt.
 node --no-addons implementations/typescript/src/Maxxing/main.ts run BARE_TARGET STATE_DIRECTORY QUEUE_JSON
 ```
 
-It prints one line when it stops, such as `wait idle new-goal`, and exits 0 only when every goal has landed. Running it again does no new work for goals that already landed.
+It prints one line when it stops, such as `wait idle new-goal`, and exits 0 only when every goal has landed. Running it again does no new work for goals that already landed. Set `"retryFailedCandidate": true` to let a second builder attempt use the previous check failure or review rejection. Each candidate must pass the same checks, review, and fresh health check.
 
-When the manifest has an `objective` and the queue drains, `run` asks the planner for up to two new goals. The planner sees the TypeScript source paths it may edit, example checks, recent landings, and failed goals with their reasons. A proposal is admitted only when its editable files are TypeScript source paths outside `main.ts` and fixtures, and its checks are short enough to compare against a command's whole output. Anything else is kept in `proposals.json` for a person to review. A goal that fails in two runs is parked in `failures.json` until an operator removes its entry. A planning pass waits ten minutes after the last one, and the loop stops planning after three passes in a row that propose nothing. On November 30, 2026, a planner goal written from an objective landed in a disposable repository after the planner steered around a goal the reviewer had rejected twice, and the new goal passed both the gate and the review.
+When the manifest has an `objective` and the queue drains, `run` asks the planner for up to two new goals. Start with `"goals": []` if the planner should write the first contract. It sees the TypeScript source paths it may edit, example checks, recent landings, and failed goals with their reasons. A proposal is admitted only when its editable files are TypeScript source paths outside `main.ts` and fixtures, and its checks are short enough to compare against a command's whole output. Anything else is kept in `proposals.json` for a person to review.
+
+A goal that fails in two runs is parked in `failures.json` until an operator removes its entry. Provider failures don't count toward that limit. A planning pass waits ten minutes after the last one, and the planner stops asking after three empty passes against the same objective and tip. Add `--watch` after the arguments to keep re-reading the manifest and resuming work every ten minutes. Run one loop per target and keep it in a terminal or run the same command under your process manager. SIGINT or SIGTERM lets the current pass finish and then stops the watch.
 
 ## Work on another repository
 
@@ -61,7 +65,9 @@ node --no-addons implementations/typescript/src/Maxxing/main.ts run-target BARE_
 }
 ```
 
-Each check runs in a sandbox with the network denied and writes limited to the snapshot. Dependencies are copied with APFS copy-on-write, so build tools can write inside them without touching the originals. Goals in a target queue have no `language` member. Only `local` landing is supported right now, and `pr` is refused. On November 30, 2026, this landed changes in [thisistheway.to](https://github.com/jonmagic/thisistheway.to/pull/2) and [agentconfig.org](https://github.com/agentconfig/agentconfig.org/pull/44).
+Each check runs in a sandbox with the network denied, reads limited to the snapshot, temporary directory and runtime files, and writes limited to the snapshot and temporary directory. Dependencies are copied with APFS copy-on-write, so build tools can write inside them without touching the originals. Goals in a target queue have no `language` member. `run-target` shares the scheduler, planner cooldown, parking rules, and `--watch` mode with `run`. Its planner may only use existing files allowed by the target settings and cannot choose commands: the settings file supplies checks and health. Only `local` landing on `main` is supported right now.
+
+Use a private state directory for each dedicated target. To inspect multiple runs without sharing provider evidence, pass their bare repository, state directory, and queue manifest to the [dashboard](../../dashboard/README.md).
 
 ## Check the local target
 
@@ -73,7 +79,7 @@ demo="$(mktemp -d "${TMPDIR:-/tmp}/maxxing-typescript.XXXXXX")"
 demo="$(cd "$demo" && pwd -P)"
 target="$demo/target.git"
 git init --bare --template='' --initial-branch=main "$target"
-git -C "$target" -c maintenance.auto=false \
+git --git-dir="$target" -c maintenance.auto=false \
   fetch --no-tags --no-write-fetch-head "$PWD" refs/heads/main:refs/heads/main
 ```
 

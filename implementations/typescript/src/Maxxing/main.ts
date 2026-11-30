@@ -203,8 +203,9 @@ async function main(args: string[]): Promise<number> {
     return 0;
   }
   if (command === 'run') {
-    if (args.length !== 4 || store === undefined || state === undefined || manifest === undefined) {
-      console.error('Usage: maxxing-typescript run BARE_REPO STATE MANIFEST');
+    const watch = args.length === 5 && args[4] === '--watch';
+    if ((!watch && args.length !== 4) || store === undefined || state === undefined || manifest === undefined) {
+      console.error('Usage: maxxing-typescript run BARE_REPO STATE MANIFEST [--watch]');
       return 2;
     }
     const path = fileURLToPath(import.meta.url);
@@ -215,8 +216,9 @@ async function main(args: string[]): Promise<number> {
       pendingLaunch = { token, entry: { path, bytes: readFileSync(path) } };
       return token;
     };
-    const { runRepositoryLoop } = await import('./native_loop.ts');
-    return runRepositoryLoop(store, state, manifest, launch);
+    const { runRepositoryLoop, watchRepository } = await import('./native_loop.ts');
+    const run = () => runRepositoryLoop(store, state, manifest, launch);
+    return watch ? watchRepository(run) : run();
   }
   const { dispatch } = await import('./cli.ts');
   return dispatch(args);

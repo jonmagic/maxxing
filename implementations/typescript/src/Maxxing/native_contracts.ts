@@ -199,7 +199,7 @@ function readGoal(input: unknown): Goal {
   });
 }
 
-export function parseQueue(raw: Buffer): Queue {
+export function parseQueue(raw: Buffer, allowEmpty = false): Queue {
   const fields = object(parseJson(decode(raw, maxDocumentBytes, 'queue')), [
     'openAiCallsPerDay', 'openAiBuilder', 'copilotBuilder', 'copilotReviewer', 'goals',
   ], ['retryFailedCandidate', 'claudeBuilder']);
@@ -216,7 +216,7 @@ export function parseQueue(raw: Buffer): Queue {
   if (copilotBuilder.model.trim().toLowerCase() === copilotReviewer.model.trim().toLowerCase()) invalid('Copilot models must be distinct');
   const ids = new Set<string>();
   const spellings = new Map<string, string>();
-  const goals = Object.freeze(array(fields.goals, 1, 128, 'goal').map(input => {
+  const goals = Object.freeze(array(fields.goals, allowEmpty ? 0 : 1, 128, 'goal').map(input => {
     const goal = readGoal(input);
     const id = goal.id.toLowerCase();
     if (ids.has(id)) invalid(`duplicate goal ${goal.id}`);

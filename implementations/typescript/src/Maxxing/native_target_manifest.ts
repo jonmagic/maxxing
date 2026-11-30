@@ -94,7 +94,7 @@ function readGoal(input: unknown, settings: TargetSettings, pathRules: TargetSet
   });
 }
 
-export function parseTargetQueue(raw: Buffer, settings: TargetSettings): TargetQueue {
+export function parseTargetQueue(raw: Buffer, settings: TargetSettings, allowEmpty = false): TargetQueue {
   const fields = object(parseJson(decode(raw)), [
     'openAiCallsPerDay', 'openAiBuilder', 'copilotBuilder', 'copilotReviewer', 'goals',
   ], ['retryFailedCandidate']);
@@ -111,7 +111,7 @@ export function parseTargetQueue(raw: Buffer, settings: TargetSettings): TargetQ
   const pathRules = { ...settings, editable: ['**'], protected: [] };
   const ids = new Set<string>();
   const spellings = new Map<string, string>();
-  const goals = Object.freeze(array(fields.goals, 1, 128, 'goal').map(input => {
+  const goals = Object.freeze(array(fields.goals, allowEmpty ? 0 : 1, 128, 'goal').map(input => {
     const goal = readGoal(input, settings, pathRules);
     const id = goal.id.toLowerCase();
     if (ids.has(id)) invalid(`duplicate goal ${goal.id}`);

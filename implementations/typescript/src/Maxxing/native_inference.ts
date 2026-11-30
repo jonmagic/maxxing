@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { runCommand, type CommandOptions, type CommandResult } from './native_command.ts';
 
 type Route = { provider: 'openai' | 'copilot' | 'claude'; model: string; effort: string };
+
+export class NativeInferenceError extends Error {}
 type RecordValue = Record<string, unknown>;
 const outputCap = 1024 * 1024;
 const timeoutSeconds = 600;
@@ -405,7 +407,7 @@ function inferenceWith(seams: InferenceSeams) {
       }
       return answer;
     } catch {
-      throw new Error(`Native inference failed: ${provider} ${failure ?? 'invalid reply'}`);
+      throw new NativeInferenceError(`Native inference failed: ${provider} ${failure ?? 'invalid reply'}`);
     } finally {
       if (workspace !== undefined) {
         try {

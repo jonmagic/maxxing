@@ -1,4 +1,4 @@
-const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | run BARE_REPO STATE MANIFEST | run-target BARE_REPO STATE MANIFEST SETTINGS | status BARE_REPO';
+const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | run BARE_REPO STATE MANIFEST [--watch] | run-target BARE_REPO STATE MANIFEST SETTINGS [--watch] | status BARE_REPO';
 
 async function run(args: readonly string[]): Promise<number> {
   try {
@@ -13,9 +13,11 @@ async function run(args: readonly string[]): Promise<number> {
 
 async function runTarget(args: readonly string[]): Promise<number> {
   try {
-    const { runTargetQueue } = await import('./native_target_queue.ts');
-    await runTargetQueue(args[1], args[2], args[3], args[4]);
-    return 0;
+    const { runTargetLoop } = await import('./native_target_loop.ts');
+    const run = () => runTargetLoop(args[1], args[2], args[3], args[4]);
+    if (args[5] !== '--watch') return await run();
+    const { watchRepository } = await import('./native_loop.ts');
+    return await watchRepository(run);
   } catch (error) {
     console.error(`Target queue failed: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
@@ -109,7 +111,7 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
   if (args.length === 4 && args[0] === 'run') {
     return run(args);
   }
-  if (args.length === 5 && args[0] === 'run-target') {
+  if ((args.length === 5 || args.length === 6 && args[5] === '--watch') && args[0] === 'run-target') {
     return runTarget(args);
   }
   if (args.length === 2 && args[0] === 'status') {

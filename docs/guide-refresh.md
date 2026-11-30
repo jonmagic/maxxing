@@ -1,6 +1,6 @@
 # Bring Maxxing up to the updated engine guide
 
-The guide update turns lessons from a running continuous software engine into specific proofs. This campaign applies those proofs to each Maxxing implementation and uses the same evidence to decide when a runner is ready for more responsibility. The campaign baseline is guide commit `7e7bcf8`, and the requirements below track the changes through `8f2299f`. [Guide comparison](https://github.com/jonmagic/thisistheway.to/compare/7e7bcf8d01c5009d65015541d67b7eda7aa6be41...8f2299f45d4237b10210ab59735c898002079dee)
+The guide update turns lessons from a running continuous software engine into specific proofs. Each Maxxing implementation runs those proofs before taking on more responsibility. The baseline is guide commit `7e7bcf8`, and the requirements below track the changes through `8f2299f`. [Guide comparison](https://github.com/jonmagic/thisistheway.to/compare/7e7bcf8d01c5009d65015541d67b7eda7aa6be41...8f2299f45d4237b10210ab59735c898002079dee)
 
 ## Shared goals
 
@@ -13,7 +13,7 @@ The guide update turns lessons from a running continuous software engine into sp
 | 5. Continuous work in one repository | Persist ready, running, and parked goals across restarts. Show that approval, confirmed provider trouble, and interrupted attempts have explicit wake conditions while unrelated work progresses. Bound retries, planner proposals, execution deadlines, and provider spending. Backtest the reviewer against human-labeled evidence and use human approval before unattended handoff. |
 | 6. Independent repositories and fleet operation | Run the same executable against an authorized second repository and verify isolation even when both repositories use the same goal ID. Prove peer races, resumable events, sanitized local status when services are offline, and external supervision. Record the full proof matrix before fleet handoff. |
 
-## Run the campaign
+## Run the guide proofs
 
 Translate each shared goal into small native contracts. Each contract names its writable files and a runnable check. Start each turn from a verified Git tip in a dedicated bare target. Run the native selfcheck, let that runner build and independently review the change, then verify the gate and health receipts. Rebuild from the new tip and replay the same goal to confirm the ref stays fixed and the builder and reviewer do no new work. Replay may record a fresh local health receipt. Keep raw provider receipts in local state and record the commit and proof outcome in Git.
 
@@ -54,7 +54,7 @@ TypeScript landed the Go lock contract at `5fb3dca` and replayed it with both pr
 
 TypeScript landed the reservation ledger at `af3534e` and attempt receipts at `f0e783c` from recorded proposals. Each had a live Copilot review, a separate health check, and replay with both provider commands disabled. The [Go ledger fixtures](../implementations/go/src/Maxxing/state_ledger_fixture_test.go) check concurrent reservations and reject publication after replacement of the prepared file or held lock. The [Go receipt fixtures](../implementations/go/src/Maxxing/state_receipts_fixture_test.go) check exact binary writes, exclusive creation, teardown, and rejection after case-only renames of a receipt or either directory. The Go native queue still needs its own landing and replay before it joins the rotation.
 
-TypeScript then landed Go's [reviewer boundary, provider transport, and Git object rules](../implementations/go/goals/native-engine.json) at `256f46c`, `c00e288`, and `c0ed395`. Go's review adapter applies the reasoned-verdict rule from the first shared goal. The [campaign driver](../campaign/README.md) now asks Copilot to build and repair each candidate and hands it to the TypeScript runner as a recorded proposal, so the runner still owns every gate, review, health check, and landing. The driver is an operator tool that stands in for the planner and retry ladder the runners do not have yet, and the [dashboard](../dashboard/README.md) shows its lanes.
+TypeScript then landed Go's [reviewer boundary, provider transport, and Git object rules](../implementations/go/goals/native-engine.json) at `256f46c`, `c00e288`, and `c0ed395`. Go's review adapter applies the reasoned-verdict rule from the first shared goal. The [native TypeScript loop](../implementations/typescript/README.md#keep-a-repository-moving) owns planning, candidate repair, checks, review, health, and local landing. The [dashboard](../dashboard/README.md) reads its state directly.
 
 Go's transport accepts the numbered answer chunks and placeholder provider metadata that the Copilot CLI emits at medium reasoning effort. TypeScript landed the [same change](../implementations/typescript/goals/guide-reply-chunks.json) to its own parser at `357e6ca`, using Go's adapter as the reference, and replayed it with both provider commands disabled. The C#, Swift, and Ruby parsers have not been checked against chunked replies yet.
 

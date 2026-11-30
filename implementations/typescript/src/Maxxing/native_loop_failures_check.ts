@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { NativeInferenceError } from './native_inference.ts';
 import { parseFailures, recordFailure, runLoop } from './native_loop.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
@@ -77,6 +78,30 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     assert.deepEqual(dispatches, expectedDispatches);
     assert.deepEqual(writes, expectedWrites);
     assert.deepEqual(parseFailures(readFailures()), saved);
+  }
+
+  const unavailable = new NativeInferenceError('fixture provider unavailable');
+  const resumed = new Set<string>();
+  const providerIO = {
+    readFailures: () => null,
+    readState: () => undefined,
+    writeState() { assert.fail('A provider failure must not charge the goal'); },
+  };
+  for (const firstRun of [true, false]) {
+    const result = await runLoop([goal('provider'), goal('unrelated')], {
+      readLanded: () => resumed,
+      runGoal(id) {
+        if (firstRun && id === 'provider') throw unavailable;
+        resumed.add(id);
+      },
+      reportFailure(id, error) {
+        assert.equal(id, 'provider');
+        assert.equal(error, unavailable);
+      },
+    }, undefined, providerIO);
+    assert.equal(result.status, firstRun ? 1 : 0);
+    assert.equal(resumed.has('unrelated'), true);
+    assert.equal(resumed.has('provider'), !firstRun);
   }
 
   for (const raw of [

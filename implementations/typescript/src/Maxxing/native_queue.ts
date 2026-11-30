@@ -142,12 +142,22 @@ function display(text: string): string {
   return JSON.stringify(text).replace(/[^\x20-\x7e]/g, c => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
+function gateRejection(results: Gate): string | undefined {
+  if (passed(results)) return;
+  const failure = results.find(result => !result.passed)!;
+  return `Deterministic gate rejected the candidate: ${JSON.stringify({
+    kind: failure.kind, args: failure.args, exitCode: failure.code,
+    stdout: failure.stdout.subarray(-2048).toString('utf8'),
+    stderr: failure.stderr.subarray(-2048).toString('utf8'),
+  })}`;
+}
+
 async function executeGoal<Context, Candidate>(retry: boolean, steps: {
   pinAndCheckReplay(): Promise<boolean>;
   replayGate(): Promise<boolean>;
   context(): Promise<Context>;
   build(context: Context, diagnostic: string | undefined, retrying: boolean): Promise<Candidate>;
-  gate(candidate: Candidate): Promise<boolean>;
+  gate(candidate: Candidate): Promise<string | undefined>;
   review(candidate: Candidate): Promise<{ approved: boolean; reason?: string }>;
   health(candidate: Candidate): Promise<void>;
   promote(candidate: Candidate): Promise<void>;
@@ -158,15 +168,18 @@ async function executeGoal<Context, Candidate>(retry: boolean, steps: {
   }
   const context = await steps.context();
   let diagnostic: string | undefined;
+  let finalReason: string | undefined;
   for (let round = 0; round < (retry ? 2 : 1); round++) {
     const candidate = await steps.build(context, diagnostic, round !== 0);
-    if (!await steps.gate(candidate)) {
-      diagnostic = 'Deterministic gate rejected the candidate; inspect the contract checks.';
+    diagnostic = await steps.gate(candidate);
+    if (diagnostic !== undefined) {
+      finalReason = 'Deterministic gate rejected the candidate';
       continue;
     }
     const verdict = await steps.review(candidate);
     if (verdict.approved !== true) {
       diagnostic = verdict.reason ?? 'Independent reviewer rejected the candidate.';
+      finalReason = diagnostic;
       report(`Review rejected: ${display(diagnostic)}`);
       continue;
     }
@@ -174,7 +187,7 @@ async function executeGoal<Context, Candidate>(retry: boolean, steps: {
     await steps.promote(candidate);
     return;
   }
-  throw new Error(`Candidate rejected: ${display(diagnostic ?? 'No accepted candidate')}`);
+  throw new Error(`Candidate rejected: ${display(finalReason ?? 'No accepted candidate')}`);
 }
 
 async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'openAiCallsPerDay' | 'openAiBuilder' | 'copilotBuilder' | 'claudeBuilder'>,
@@ -289,7 +302,7 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
       const results = await snapshotGate(store, stateDirectory, candidate.sources, goal, trustedEntry);
       candidate.gateJson = evidence(results);
       await candidate.attempt.write('gate.json', Buffer.from(candidate.gateJson));
-      return passed(results);
+      return gateRejection(results);
     },
     async review(candidate) {
       const diff = await git.diff(candidate.tree);
@@ -477,19 +490,24 @@ export async function validateQueueFixture(): Promise<void> {
   assert.deepEqual(receipts.map((r: { exitCode: number | null; signal: string | null; stdout: string; stderr: string }) => [r.exitCode, r.signal, r.stdout, r.stderr]), [
     [7, null, 'AP8=', 'AP8='], [9, null, 'AP8=', 'AP8='], [null, 'SIGKILL', 'AP8=', 'AP8='],
   ]);
-  for (const outcome of ['replay', 'replay-gate', 'accept', 'gate', 'reject', 'review-error', 'health', 'cas', 'retry'] as const) {
+  for (const outcome of ['replay', 'replay-gate', 'accept', 'gate', 'reject', 'review-error', 'health', 'cas', 'retry', 'repair-gate'] as const) {
     const calls: string[] = [];
     const replay = outcome === 'replay' || outcome === 'replay-gate';
-    const go = () => executeGoal(outcome === 'retry', {
+    const retry = outcome === 'retry' || outcome === 'repair-gate';
+    const gateDiagnostic = 'Deterministic gate rejected the candidate: {"kind":"check","args":["--version"],"exitCode":7,"stdout":"\\u0000\ufffd","stderr":"\\u0000\ufffd"}';
+    const go = () => executeGoal(retry, {
       async pinAndCheckReplay() { calls.push('pin', 'identity', 'trailers'); return replay; },
       async replayGate() { calls.push('replay-gate'); return outcome !== 'replay-gate'; },
       async context() { calls.push('context'); },
       async build(_, diagnostic, retrying) {
-        if (retrying) assert.equal(diagnostic, 'fixture defect');
+        if (retrying) assert.equal(diagnostic, outcome === 'retry' ? 'fixture defect' : gateDiagnostic);
         calls.push('builder', 'stage');
         return retrying;
       },
-      async gate() { calls.push('gate'); return outcome !== 'gate'; },
+      async gate(retrying) {
+        calls.push('gate');
+        return gateRejection(outcome === 'gate' || (outcome === 'repair-gate' && !retrying) ? [testResults[0]] : [trustedReceipt]);
+      },
       async review(retrying) {
         calls.push('independent-review');
         if (outcome === 'review-error') throw new Error('invalid verdict');
@@ -498,18 +516,18 @@ export async function validateQueueFixture(): Promise<void> {
       async health() { calls.push('health'); if (outcome === 'health') throw new Error('health failed'); },
       async promote() { calls.push('cas'); if (outcome === 'cas') throw new Error('stale CAS'); calls.push('promoted'); },
     }, () => {});
-    if (outcome === 'replay' || outcome === 'accept' || outcome === 'retry') await go();
+    if (outcome === 'replay' || outcome === 'accept' || retry) await go();
     else if (outcome === 'replay-gate') await assert.rejects(go, /Replay gate rejected/);
     else await assert.rejects(go);
     const pinned = ['pin', 'identity', 'trailers'];
     const candidate = ['builder', 'stage', 'gate'];
     assert.deepEqual(calls, replay ? [...pinned, 'replay-gate'] : [
       ...pinned, 'context', ...candidate,
-      ...(outcome === 'gate' ? [] : ['independent-review']),
-      ...(outcome === 'retry' ? [...candidate, 'independent-review'] : []),
-      ...(['accept', 'health', 'cas', 'retry'].includes(outcome) ? ['health'] : []),
-      ...(['accept', 'cas', 'retry'].includes(outcome) ? ['cas'] : []),
-      ...(['accept', 'retry'].includes(outcome) ? ['promoted'] : []),
+      ...(outcome === 'gate' || outcome === 'repair-gate' ? [] : ['independent-review']),
+      ...(retry ? [...candidate, 'independent-review'] : []),
+      ...(retry || ['accept', 'health', 'cas'].includes(outcome) ? ['health'] : []),
+      ...(retry || ['accept', 'cas'].includes(outcome) ? ['cas'] : []),
+      ...(retry || outcome === 'accept' ? ['promoted'] : []),
     ]);
   }
 }

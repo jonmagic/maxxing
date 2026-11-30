@@ -31,8 +31,12 @@ export async function validateTargetGateFixture(): Promise<void> {
   };
   const policy = [
     '(version 1)',
-    '(allow default)',
+    '(deny default)',
     '(deny network*)',
+    '(allow sysctl-read process-exec process-fork file-read-metadata)',
+    String.raw`(allow file-read* (literal "/") (subpath "/snapshot\\root\"dir") (subpath "/private/temp\"gate\\dir") ` +
+      '(subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/bin") ' +
+      '(subpath "/System/Library") (subpath "/opt/homebrew/Cellar") (literal "/dev/null") (literal "/dev/urandom"))',
     '(deny file-write*)',
     String.raw`(allow file-write* (subpath "/snapshot\\root\"dir") (subpath "/private/temp\"gate\\dir"))`,
     String.raw`(deny file-read* (subpath "/store\\data\"dir") (subpath "/state\"dir\\data"))`,

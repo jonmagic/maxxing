@@ -1,4 +1,4 @@
-import { planProposals, type ProposedGoal } from './native_planner.ts';
+import { planProposals, type PlanResult, type ProposedGoal } from './native_planner.ts';
 
 export type PassView = { ambitionHash: string; landingTip: string };
 export type PassSettings = { cooldownMs: number; emptyPassLimit: number };
@@ -41,11 +41,12 @@ export function passAllowed(last: PassRecord | null, view: PassView, now: number
   return { allowed: true };
 }
 
-export function settlePass(before: PassView, after: PassView, raw: string, existingIds: ReadonlySet<string>): PassOutcome {
+export function settlePass(before: PassView, after: PassView, raw: string, existingIds: ReadonlySet<string>,
+  decode: (raw: string, ids: ReadonlySet<string>) => PlanResult = planProposals): PassOutcome {
   if (!matches(before, after)) return { kind: 'stale' };
   let reply: ReturnType<typeof planProposals>;
   try {
-    reply = planProposals(raw, existingIds);
+    reply = decode(raw, existingIds);
   } catch {
     return { kind: 'invalid' };
   }

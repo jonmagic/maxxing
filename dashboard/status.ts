@@ -1,35 +1,29 @@
 import { execFile } from 'node:child_process';
-import { open, readFile, readdir, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import { homedir, hostname, loadavg } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 
-export type GoalState = 'landed' | 'running' | 'ready' | 'waiting' | 'parked' | 'queued';
+export type GoalState = 'landed' | 'ready' | 'waiting' | 'failed' | 'parked';
 
-export type GoalStatus = { id: string; title: string; state: GoalState; rounds: number; commit: string | null };
+export type GoalStatus = { id: string; title: string; state: GoalState; failures: number; commit: string | null };
 
-export type LaneStatus = {
+export type TargetRun = { store: string; state: string; manifest: string };
+export type RunStatus = {
   name: string;
-  runner: string;
-  language: string;
-  builder: string;
-  running: boolean;
-  calls: number;
-  maxCalls: number;
-  maxRounds: number;
   goals: GoalStatus[];
-  log: string[];
-  updated: number | null;
+  landings: Landing[];
 };
 
-export type Landing = { commit: string; goal: string; subject: string; time: number };
+export type Landing = { commit: string; goal: string; time: number };
 
 export type Status = {
   host: string;
   time: number;
   load: number[];
   repo: { branch: string; commit: string; subject: string; time: number; ahead: number | null; changes: number };
-  lanes: LaneStatus[];
+  runs: RunStatus[];
   landings: Landing[];
 };
 
@@ -37,12 +31,11 @@ type Json = Record<string, unknown>;
 
 const run = promisify(execFile);
 const home = homedir();
-const logBytes = 16 * 1024;
-const logLines = 14;
+const documentCap = 1024 * 1024;
 
 // Status leaves the machine, so shorten the home path and bound every line.
 function tidy(text: string): string {
-  return text.replaceAll(home, '~').slice(0, 320);
+  return text.replaceAll(home, '~').replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 320);
 }
 
 function record(value: unknown): Json {
@@ -57,43 +50,27 @@ function count(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
-async function readJson(path: string): Promise<unknown> {
+async function readJson(path: string, optional = false): Promise<unknown> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+    if (optional && error?.code === 'ENOENT') return undefined;
+    throw error;
+  });
+  if (!file) return undefined;
   try {
-    return JSON.parse(await readFile(path, 'utf8'));
-  } catch {
-    return undefined;
-  }
-}
-
-async function list(directory: string): Promise<string[]> {
-  try {
-    return (await readdir(directory)).sort();
-  } catch {
-    return [];
-  }
-}
-
-async function tail(path: string): Promise<{ lines: string[]; updated: number | null }> {
-  try {
-    const { size, mtimeMs } = await stat(path);
-    const file = await open(path, 'r');
-    try {
-      const length = Math.min(size, logBytes);
-      const { buffer } = await file.read(Buffer.alloc(length), 0, length, size - length);
-      const lines = buffer.toString('utf8').split('\n').filter(line => line.trim() !== '');
-      return { lines: lines.slice(-logLines).map(tidy), updated: mtimeMs };
-    } finally {
-      await file.close();
-    }
-  } catch {
-    return { lines: [], updated: null };
+    const meta = await file.stat();
+    if (!meta.isFile() || meta.size > documentCap) throw new Error('Invalid dashboard input');
+    const { bytesRead, buffer } = await file.read(Buffer.alloc(documentCap + 1), 0, documentCap + 1, 0);
+    if (bytesRead !== meta.size) throw new Error('Dashboard input changed while reading');
+    return JSON.parse(buffer.toString('utf8', 0, bytesRead));
+  } finally {
+    await file.close();
   }
 }
 
 async function git(repo: string, args: string[]): Promise<string> {
   // Optional locks stay off so a status read never contends with a running queue.
   const { stdout } = await run('git', ['-C', repo, ...args], {
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, maxBuffer: 1024 * 1024,
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' }, maxBuffer: documentCap, timeout: 5000,
   });
   return stdout.trimEnd();
 }
@@ -112,70 +89,46 @@ async function repoStatus(repo: string): Promise<Status['repo']> {
   };
 }
 
-async function landings(repo: string): Promise<Landing[]> {
-  const format = '%h%x1f%s%x1f%ct%x1f%(trailers:key=Goal-Id,valueonly,separator=%x2c)%x1e';
-  const log = await git(repo, ['log', '-80', `--format=${format}`]);
+const landingFormat = '%h%x1f%ct%x1f%(trailers:key=Goal-Id,valueonly,separator=%x2c)%x1e';
+
+function readLandings(log: string): Landing[] {
   return log.split('\x1e').map(entry => entry.trim().split('\x1f'))
-    .filter(fields => fields.length === 4 && fields[3] !== '')
-    .slice(0, 12)
-    .map(([commit, subject, time, goal]) => ({ commit, goal: tidy(goal), subject: tidy(subject), time: Number(time) * 1000 }));
+    .filter(fields => fields.length === 3 && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(fields[2]))
+    .map(([commit, time, goal]) => ({ commit, goal: tidy(goal), time: Number(time) * 1000 }));
 }
 
-// A lane is a directory under implementations/<language>/bin that holds lane.json.
-// The campaign driver reads backlog.json there and writes status.json and drive.log.
-async function laneStatus(directory: string, name: string, drivers: Set<string>): Promise<LaneStatus | undefined> {
-  const config = await readJson(join(directory, 'lane.json'));
-  if (config === undefined) return undefined;
-  const settings = record(config);
-  const state = record(await readJson(join(directory, 'status.json')));
-  const recorded = record(state.goals);
-  const backlog = await readJson(join(directory, 'backlog.json'));
-  const briefs = Array.isArray(backlog) ? backlog.map(record) : [];
-  // A killed driver leaves its file behind, so the recorded process must still be a driver.
-  const pid = await readFile(join(directory, 'driver.pid'), 'utf8').then(text => text.trim(), () => '');
-  const running = pid !== '' && drivers.has(pid);
-  const builder = record(settings.builder);
-  const runner = (Array.isArray(settings.runner) ? settings.runner : []).map(part => text(part))
-    .map(part => /implementations\/([a-z]+)\//.exec(part)?.[1]).find(Boolean) ?? 'unknown';
-  let active = running;
-  const goals = briefs.map((brief): GoalStatus => {
-    const id = text(brief.id);
-    const entry = record(recorded[id]);
-    let goalState: GoalState = Object.hasOwn(recorded, id) ? 'ready' : 'queued';
-    if (entry.state === 'landed' || entry.state === 'parked' || entry.state === 'waiting') {
-      goalState = entry.state;
-    } else if (active) {
-      goalState = 'running';
-      active = false;
-    }
-    return { id: tidy(id), title: tidy(text(brief.title)), state: goalState, rounds: count(entry.rounds),
-      commit: typeof entry.commit === 'string' ? entry.commit.slice(0, 7) : null };
-  });
-  const { lines, updated } = await tail(join(directory, 'drive.log'));
-  return {
-    name, runner, language: text(briefs[0]?.language, 'unknown'),
-    builder: `${text(builder.model, 'unknown')} (${text(builder.effort, '?')})`,
-    running, calls: count(state.calls), maxCalls: count(settings.maxCalls), maxRounds: count(settings.maxRounds),
-    goals, log: lines, updated,
-  };
-}
-
-async function lanes(repo: string): Promise<LaneStatus[]> {
-  const { stdout } = await run('/bin/ps', ['-axo', 'pid=,command='], { maxBuffer: 4 * 1024 * 1024 });
-  const drivers = new Set(stdout.split('\n').map(line => /^\s*(\d+) .*\bdrive\.ts\b/.exec(line)?.[1] ?? '').filter(Boolean));
-  const root = join(repo, 'implementations');
-  const found: LaneStatus[] = [];
-  for (const language of await list(root)) {
-    const bin = join(root, language, 'bin');
-    for (const name of await list(bin)) {
-      const lane = await laneStatus(join(bin, name), name, drivers);
-      if (lane) found.push(lane);
-    }
+async function runStatus({ store, state, manifest }: TargetRun): Promise<RunStatus> {
+  const [queue, admitted, failureState, { stdout }] = await Promise.all([
+    readJson(manifest), readJson(join(state, 'admitted.json'), true), readJson(join(state, 'failures.json'), true),
+    run('/usr/bin/git', [`--git-dir=${store}`, 'log', '--no-notes', '--no-show-signature',
+      '--grep=^Goal-Id:', `--format=${landingFormat}`, 'refs/heads/main', '--'], {
+      env: { GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+        GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
+      maxBuffer: documentCap, timeout: 5000,
+    }),
+  ]);
+  const configured = record(queue).goals;
+  if (!Array.isArray(configured) || (admitted !== undefined && !Array.isArray(admitted))) {
+    throw new Error('Invalid dashboard goal list');
   }
-  return found.sort((a, b) => Number(b.running) - Number(a.running) || (b.updated ?? 0) - (a.updated ?? 0));
+  const landings = readLandings(stdout);
+  const byGoal = new Map(landings.slice().reverse().map(landing => [landing.goal, landing]));
+  const failures = record(failureState);
+  const goals = [...configured, ...(admitted ?? [])].map(record).map((goal): GoalStatus => {
+    const id = text(goal.id);
+    const landed = byGoal.get(id);
+    const failedRuns = count(Object.hasOwn(failures, id) ? record(failures[id]).count : undefined);
+    const blocked = Array.isArray(goal.dependsOn) && goal.dependsOn.some(dependency => !byGoal.has(dependency));
+    return { id: tidy(id), title: tidy(text(goal.title)), commit: landed?.commit ?? null, failures: failedRuns,
+      state: landed ? 'landed' : failedRuns >= 2 ? 'parked' : blocked ? 'waiting' : failedRuns > 0 ? 'failed' : 'ready' };
+  });
+  return { name: tidy(basename(store).replace(/\.git$/, '')), goals, landings: landings.slice(0, 12) };
 }
 
-export async function collectStatus(repo: string): Promise<Status> {
-  const [repoState, laneStates, landed] = await Promise.all([repoStatus(repo), lanes(repo), landings(repo)]);
-  return { host: hostname(), time: Date.now(), load: loadavg(), repo: repoState, lanes: laneStates, landings: landed };
+export async function collectStatus(repo: string, targets: readonly TargetRun[] = []): Promise<Status> {
+  const [repoState, runs, log] = await Promise.all([
+    repoStatus(repo), Promise.all(targets.map(runStatus)),
+    git(repo, ['log', '-80', `--format=${landingFormat}`]),
+  ]);
+  return { host: hostname(), time: Date.now(), load: loadavg(), repo: repoState, runs, landings: readLandings(log).slice(0, 12) };
 }

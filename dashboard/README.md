@@ -1,6 +1,6 @@
 # Maxxing dashboard
 
-A read-only page showing what the Maxxing runners on this machine are doing, including the campaign lanes, each goal's state, the latest driver output, and recent landings on local `main`. The server and the page are both TypeScript and use only Node built-ins, so there is no install or build step.
+A read-only page showing native TypeScript goals, dependencies, and recent landings for the targets you configure. It reads engine state and Git directly. The server and the page use only Node built-ins, so there is no install or build step.
 
 ## Run it
 
@@ -16,6 +16,12 @@ To print one snapshot as JSON and exit:
 
 ```sh
 node dashboard/server.ts --once
+```
+
+For each native `run` or `run-target`, pass the same bare repository, state directory, and queue manifest to the dashboard. Repeat `--target` to show more than one repository.
+
+```sh
+node --disable-warning=ExperimentalWarning dashboard/server.ts --target BARE_REPO STATE_DIRECTORY QUEUE_JSON
 ```
 
 The flag in the first command hides Node's notice that `stripTypeScriptTypes` is experimental. The server uses that function to serve [`app.ts`](app.ts) to the browser with its types erased.
@@ -42,19 +48,10 @@ The server listens on loopback unless you say otherwise. Two ways to share it:
 The server only reads. It answers `GET` and `HEAD` for `/`, `/app.js`, and `/status.json`, and rejects other methods and paths.
 
 - **Repository.** The branch, the tip commit, how far it is ahead of its upstream, and the count of uncommitted changes, from Git with optional locks off.
-- **Landings.** The twelve most recent commits on the current branch that carry a `Goal-Id` trailer.
-- **Lanes.** Every directory under `implementations/<language>/bin/` that contains `lane.json`. The [campaign driver](../campaign/README.md) keeps these files there:
+- **Landings.** Up to twelve recent commits on the checkout's current branch and on each configured bare target's `main` that carry a `Goal-Id` trailer.
+- **Goals.** The queue manifest and the native state's `admitted.json` supply goal IDs, titles, and dependencies. `failures.json` supplies failure counts. A goal waiting on a prerequisite is marked waiting; two failed runs park it. This is a view of durable state, not a live inference monitor.
 
-  | File | Used for |
-  | --- | --- |
-  | `lane.json` | Runner command, builder model and effort, `maxRounds`, `maxCalls` |
-  | `backlog.json` | Ordered goals with `id`, `title`, and `language` |
-  | `status.json` | `calls` so far, and per goal `state` (`landed`, `parked`, or `waiting`), `rounds`, and `commit` |
-  | `drive.log` | The last 14 lines are shown |
-
-  A lane counts as running while the process recorded in its `driver.pid` is a live `drive.ts`. Its first unfinished goal is shown as running.
-
-Before anything leaves the machine, the server shortens your home directory to `~` and cuts each line to 320 characters. It does not read evidence, diffs, review text, provider output, or credentials. Each snapshot is reused for one second, so extra viewers do not add Git reads.
+The server shortens your home directory to `~`, bounds displayed strings, and only returns the fields listed above. It does not read evidence, diffs, review files, provider output, or credentials. The dashboard can still show goal titles and the checkout tip's subject, so share it only with people allowed to see them. Each snapshot is reused for one second.
 
 ## Files
 
