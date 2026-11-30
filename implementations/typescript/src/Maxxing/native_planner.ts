@@ -65,7 +65,8 @@ export function plannerPromptData(
 export function planPrompt(input: PlanInput): string {
   const { objective, existingIds, recentLandings, friction, sourcePaths = [], exampleChecks = [] } = input;
   const data = {
-    instruction: instruction + ' Choose editableFiles only from sourcePaths and model checks on exampleChecks.',
+    instruction: instruction + ' Choose editableFiles only from sourcePaths and model checks on exampleChecks.' +
+      ' expectedOutput must equal the command’s entire standard output byte for byte; the gate allows one trailing newline. Use a command whose entire output is short and fully known, such as an existing fixture check that prints a single PASS line or a new fixture flag that the goal itself adds to its editable files.',
     objective, existingIds, recentLandings, friction,
   };
   const empty = JSON.stringify({ ...data, sourcePaths: [], exampleChecks });
@@ -194,6 +195,9 @@ export function validatePlannerFixture(): void {
   assert.match(requested, /one to four distinct editable TypeScript repository source paths for editableFiles/);
   assert.match(requested, /one to four manifest checks, each with exactly "args" \(an array of strings\) and "expectedOutput" \(a string\)/);
   assert.match(requested, /Choose editableFiles only from sourcePaths and model checks on exampleChecks\./);
+  assert.ok(requested.includes(
+    'expectedOutput must equal the command’s entire standard output byte for byte; the gate allows one trailing newline. Use a command whose entire output is short and fully known, such as an existing fixture check that prints a single PASS line or a new fixture flag that the goal itself adds to its editable files.',
+  ));
   const remaining = 72000 - Buffer.byteLength(prompt, 'utf8');
   const tail = input.friction[1] + '\u00e9'.repeat(Math.floor(remaining / 2)) + 'x'.repeat(remaining % 2);
   const atLimit = { ...input, friction: [input.friction[0], tail] };

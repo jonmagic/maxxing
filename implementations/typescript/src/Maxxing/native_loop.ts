@@ -129,6 +129,10 @@ function readList(value: unknown, file: PlannerFile): readonly unknown[] {
   return value;
 }
 
+export function hasInvalidExpectedOutput(checks: GoalContract['checks']): boolean {
+  return checks.some(({ expectedOutput }) => expectedOutput === '' || Buffer.byteLength(expectedOutput, 'utf8') > 200);
+}
+
 function admittedContract(proposal: ProposedGoal, ambitionId: string): GoalContract {
   const { id, title, acceptance, nonGoals, whyNow, editableFiles, checks } = proposal;
   const body = `Acceptance: ${acceptance}\n\nNon-goals:\n${nonGoals.map(item => `- ${item}`).join('\n')}\n\nWhy now: ${whyNow}`;
@@ -204,7 +208,7 @@ export async function runLoop(
       if (typeof entryId === 'string' && admitted.has(entryId)) continue;
       const proposal = current && !(typeof entryId === 'string' && reserved.has(entryId))
         ? boundedProposal(entry, known) : undefined;
-      if (!proposal) {
+      if (!proposal || hasInvalidExpectedOutput(proposal.checks)) {
         pending.push({ ...entry, reason: 'needs-human' });
         if (typeof entryId === 'string') reserved.add(entryId);
         continue;

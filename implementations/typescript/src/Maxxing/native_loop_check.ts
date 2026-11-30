@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { parseQueue } from './native_contracts.ts';
-import { finishLoop, loopSnapshot, readLandedTrailers, runLoop, singleGoalManifest, splitLoopManifest } from './native_loop.ts';
+import {
+  finishLoop, hasInvalidExpectedOutput, loopSnapshot, readLandedTrailers, runLoop, singleGoalManifest, splitLoopManifest,
+} from './native_loop.ts';
 import { planPrompt, type ProposedGoal } from './native_planner.ts';
 import type { PassRecord } from './native_planner_pass.ts';
 
@@ -146,6 +148,12 @@ async function validatePlannerLoop(): Promise<void> {
   });
   const first = proposal('first-proposal', ['done']);
   const second = proposal('second-proposal', [first.id]);
+  const atOutputLimit = '\u00e9'.repeat(100);
+  for (const [expectedOutput, invalid] of [
+    [' ', false], [' ' + atOutputLimit, true], [atOutputLimit + '\n', true],
+  ] as const) {
+    assert.equal(hasInvalidExpectedOutput([{ ...first.checks[0], expectedOutput }]), invalid);
+  }
   const prior = { ...proposal('earlier-proposal', []), reason: 'needs-human' };
   const needsHuman = (item: ProposedGoal) => ({ ...item, reason: 'needs-human' });
   const protectedPath = { ...first, editableFiles: [root + 'main.ts'] };
@@ -225,6 +233,18 @@ async function validatePlannerLoop(): Promise<void> {
       prior: [prior], admitted: [first, second], ambitionId: 'approved-guide',
       emptyPasses: 0, line: 'plan skipped: cooldown',
     },
+    ...([
+      ['empty expected output needs a human', [''], false],
+      ['201 UTF-8 bytes in the second check needs a human', [first.checks[0].expectedOutput, atOutputLimit + 'x'], false],
+      ['exactly 200 UTF-8 bytes is admitted', [atOutputLimit], true],
+    ] as const).map(([name, outputs, admit]) => {
+      const item = { ...first, checks: outputs.map((expectedOutput, i) => ({ ...first.checks[i], expectedOutput })) };
+      return {
+        name, raw: JSON.stringify({ goals: [item] }), emptyPasses: 0,
+        ...(admit ? { admitted: [item], line: 'plan skipped: cooldown' }
+          : { pending: [item], line: 'planned 1 proposals' }),
+      };
+    }),
     {
       name: 'bounded proposal admits but out-of-scope path needs a human',
       raw: JSON.stringify({ goals: [first, outsidePath] }),
