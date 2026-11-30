@@ -314,6 +314,39 @@
           "expectedOutput": "selfcheck passed"
         }
       ]
+    },
+    {
+      "id": "go-native-planner-pass",
+      "ambitionId": "multilingual-self-host",
+      "title": "Port the planner pass rules to Go",
+      "language": "go",
+      "body": "Implement the planner pass rules in implementations/go/src/Maxxing/planner_pass.go and their in-memory fixture in implementations/go/src/Maxxing/planner_pass_check.go. Define PassView with AmbitionHash and LandingTip strings, PassSettings with CooldownMS and EmptyPassLimit int64 fields, and PassRecord with AmbitionHash and LandingTip strings and FinishedAt and EmptyPasses int64 fields. Define PassDecision with Allowed bool, Reason string and WakeAt int64, and PassOutcome with Kind and Reason strings and Goals []proposedGoal. Leave fields unused by a decision or outcome variant at their Go zero values. A nil *PassRecord means there is no prior record. The caller supplies both settings; define no defaults. Two views match only when their ambition hashes and landing tips both compare equal. Implement func passAllowed(last *PassRecord, view PassView, now int64, settings PassSettings) (PassDecision, error). Before making a decision, validate that now and CooldownMS are in the inclusive range 0 through 9007199254740991, EmptyPassLimit is in the inclusive range 1 through 9007199254740991, and, for a non-nil last, FinishedAt and EmptyPasses are in the inclusive range 0 through 9007199254740991. Return an error whose message is exactly \"Invalid planner pass input\" on validation failure. With no prior record, allow the pass. Otherwise, first deny with reason \"empty-pass-limit\" if the record matches the view and its count is at least the limit. Otherwise compute WakeAt as FinishedAt plus CooldownMS using the reference's binary64 addition semantics, without rejecting a sum above 9007199254740991. Deny with reason \"cooldown\" and that WakeAt if now is strictly less than WakeAt, regardless of whether the views match; otherwise allow. Implement func settlePass(before, after PassView, raw string, existingIDs map[string]struct{}) PassOutcome. Return kind \"stale\" on a view mismatch before parsing the reply. For matching views, pass raw and existingIDs to the existing planProposals from planner.go. A parser error yields kind \"invalid\". A parser result with a reason yields kind \"empty\" with that reason unchanged. A proposal result yields kind \"proposed\" with the one or two goals unchanged and in parser order. Implement func recordPass(last *PassRecord, before PassView, outcome PassOutcome, now int64) (PassRecord, error). Validate now and, if last is non-nil, its EmptyPasses against the inclusive range 0 through 9007199254740991; do not validate or use its FinishedAt. Return an error whose message is exactly \"Invalid planner pass input\" on validation failure. Start with the prior count if last matches before, or zero otherwise. For \"stale\" retain that count, for \"invalid\" or \"empty\" increment it by one without capping it, and for \"proposed\" reset it to zero. Return a new record containing the before identifiers, now as FinishedAt and the resulting count. Both error-returning functions return a nil error on success. Behavior for kinds not produced by settlePass is outside this contract. The three rules do not modify their inputs, read the clock, access files or environment variables, start subprocesses, or make network or provider calls. Real process and file calls are out of scope and belong behind injectable seams in later runtime wiring. Persistence, scheduling and provider integration are left to later goals. Unspecified details follow the reference adapter and are not part of this contract. In main.go, make --fixture-go-planner-pass run the in-memory fixture and print exactly the line \"PASS GoPlannerPassFixture\" on success, without forking, reading or writing files, or using the network. The fixture must check complete decisions for no prior record, just before and exactly at the cooldown boundary, zero cooldown at and before FinishedAt, a matching count at and above the limit, and limit precedence when cooldown would also deny. For each identifier changed independently, check that a capped record allows at expiry but still denies before expiry. Check a wake time of 9007199254740992 with FinishedAt at 9007199254740991 and cooldown of one, and with the same FinishedAt and cooldown of two to pin binary64 rounding. Check the exact error message for negative and above-range values in each validated numeric field and for a zero limit, including invalid settings and now with no prior record and invalid prior fields when the limit would otherwise deny. For each identifier changed independently, check a stale outcome with both a valid reply and a reply that reuses an existing ID. With matching views, check invalid outcomes for malformed JSON and a reused ID, an empty outcome preserving a reason with surrounding whitespace and an embedded newline, and proposed outcomes for one and two goals preserving their contents and order, including a dependency on an existing ID and a dependency from the second goal on the first. Check complete returned records for stale, invalid, empty, one-goal proposed and two-goal proposed outcomes, each with a nil prior, a matching prior and a prior differing in each identifier independently. Check a stale record at time zero with no prior and an empty outcome at the maximum valid time that increments a matching maximum count to 9007199254740992 despite a negative prior FinishedAt. Check the exact recordPass error for negative and above-range now and prior counts, including prior count validation for a proposed outcome. Check that inputs remain unchanged, including the existing ID map and proposal slices supplied in outcomes. Keep existing commands, fixtures and the usage line unchanged, including the output lines \"PASS GoPlannerFixture\" from --fixture-go-planner and \"selfcheck passed\" from selfcheck.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/planner_pass.go",
+        "implementations/go/src/Maxxing/planner_pass_check.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-go-planner-pass"
+          ],
+          "expectedOutput": "PASS GoPlannerPassFixture"
+        },
+        {
+          "args": [
+            "--fixture-go-planner"
+          ],
+          "expectedOutput": "PASS GoPlannerFixture"
+        },
+        {
+          "args": [
+            "selfcheck"
+          ],
+          "expectedOutput": "selfcheck passed"
+        }
+      ]
     }
   ]
 }
