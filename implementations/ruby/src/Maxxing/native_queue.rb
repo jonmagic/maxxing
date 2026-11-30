@@ -13,6 +13,7 @@ module NativeQueue
   ROOT = NativeGit::RUBY_ROOT.join('/').freeze
   TRUSTED = %w[main.rb native_command.rb native_contracts.rb native_git.rb].freeze
   BUDGET = NativeContracts::MAX_JSON
+  TYPESCRIPT_QUEUE_FIXTURE = 'implementations/typescript/src/Maxxing/queue_fixture.ts'.freeze
 
   module_function
 
@@ -115,6 +116,8 @@ module NativeQueue
     arguments = { snapshot: root, sources: names, checks: goal.fetch('checks'), store: store, state: directory }
     if language == 'ruby'
       arguments.merge!(selfcheck: File.join(__dir__, 'main.rb'), selfcheck_digests: digests)
+    else
+      arguments[:split_health] = paths.include?(TYPESCRIPT_QUEUE_FIXTURE)
     end
     results = gate.call(**arguments)
     report = results.map do |r|
@@ -355,19 +358,36 @@ module NativeQueue
 
     proposal = JSON.generate('edits' => [{ 'path' => name, 'old' => nil, 'new' => '' }])
     writes = NativeContracts.plan_edits(goal, proposal, sources)
-    calls = []
-    runner = lambda do |snapshot:, sources:, checks:, store:, state:|
-      raise 'incorrect TypeScript snapshot bytes' unless File.binread(File.join(snapshot, 'main.ts')) == writes.fetch(name)
-      calls << [File.basename(snapshot), sources, checks, store, state]
-      [NativeGate::Result.new(:check, [], ''.b, ''.b, nil, :exit, true)]
+    companion = 'implementations/typescript/src/Maxxing/queue_fixture.ts'
+    companion_bytes = 'export {};'.b
+    fixture_git = Object.new
+    fixture_git.define_singleton_method(:read_blob) do |path, limit:|
+      raise 'unexpected TypeScript base read' unless path == companion && companion_bytes.bytesize <= limit
+      NativeGit::Blob.new(nil, '100644', companion_bytes)
     end
-    with_workspace do |workspace|
-      %w[gate health].each do |phase|
-        verify(phase, workspace, git, ruby.fetch('editableFiles'), writes, runner, goal, {}, '/store', '/state', ->(*) {})
+
+    base_paths = ruby.fetch('editableFiles')
+    [[base_paths, writes, false],
+     [base_paths, writes.merge(companion => companion_bytes), false],
+     [base_paths + [companion], writes, true]].each do |paths, candidate, expected_split|
+      calls = []
+      runner = lambda do |snapshot:, sources:, checks:, store:, state:, split_health:|
+        raise 'incorrect TypeScript snapshot bytes' unless File.binread(File.join(snapshot, 'main.ts')) == writes.fetch(name)
+        if sources.include?('queue_fixture.ts') && File.binread(File.join(snapshot, 'queue_fixture.ts')) != companion_bytes
+          raise 'incorrect TypeScript companion bytes'
+        end
+        calls << [File.basename(snapshot), sources, checks, store, state, split_health]
+        [NativeGate::Result.new(:check, [], ''.b, ''.b, nil, :exit, true)]
       end
+      with_workspace do |workspace|
+        %w[gate health].each do |phase|
+          verify(phase, workspace, fixture_git, paths, candidate, runner, goal, {}, '/store', '/state', ->(*) {})
+        end
+      end
+      names = paths.include?(companion) || candidate.key?(companion) ? %w[main.ts queue_fixture.ts] : ['main.ts']
+      expected = %w[gate health].map { |phase| [phase, names, goal.fetch('checks'), '/store', '/state', expected_split] }
+      raise 'incorrect TypeScript gate or health profile' unless calls == expected
     end
-    expected = %w[gate health].map { |phase| [phase, ['main.ts'], goal.fetch('checks'), '/store', '/state'] }
-    raise 'TypeScript gate and health profiles differ' unless calls == expected
   end
 
   def fixture_review_diff_fields
