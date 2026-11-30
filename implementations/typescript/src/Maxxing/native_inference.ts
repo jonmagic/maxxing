@@ -105,11 +105,24 @@ function metadata(value: unknown, model: string, usageCheckpoint = false): void 
   }
 }
 
-function events(bytes: Buffer): RecordValue[] {
+function eventLines(bytes: Buffer): string[] {
   requireReply(bytes.length > 0 && bytes.length <= outputCap);
   const lines = decoder.decode(bytes).split('\n');
   if (lines.at(-1) === '') lines.pop();
-  return lines.map(line => record(JSON.parse(line) as unknown));
+  return lines;
+}
+
+function events(bytes: Buffer): RecordValue[] {
+  return eventLines(bytes).map(line => record(JSON.parse(line) as unknown));
+}
+
+function exactChunkInteger(source: string): boolean {
+  const [mantissa, exponent = '0'] = source.split(/[eE]/);
+  const [whole, fraction = ''] = mantissa.split('.');
+  const digits = whole.replace(/^-/, '') + fraction;
+  let end = digits.length;
+  while (end > 0 && digits[end - 1] === '0') end--;
+  return end === 0 || Number(exponent) >= fraction.length - (digits.length - end);
 }
 
 const passive = new Set(['session.info', 'instruction.update', 'user.message',
@@ -117,10 +130,18 @@ const passive = new Set(['session.info', 'instruction.update', 'user.message',
   'assistant.turn_end', 'session.usage_checkpoint', 'assistant.idle']);
 
 function copilotAnswer(bytes: Buffer, model: string): string {
+  const inexactChunks = new WeakSet<object>();
+  // Check the original decimal before rounding can hide a fractional part.
+  const log = eventLines(bytes).map(line => record(JSON.parse(line,
+    function (this: object, key: string, value: unknown, context?: { source?: string }) {
+      if ((key === 'chunkIndex' || key === 'chunkCount') && typeof value === 'number' &&
+          (context?.source === undefined || !exactChunkInteger(context.source))) inexactChunks.add(this);
+      return value;
+    }) as unknown));
   let answer: string | undefined;
   let started = false;
   let terminal = false;
-  for (const event of events(bytes)) {
+  for (const event of log) {
     requireReply(!terminal);
     if (event.type === 'result') {
       keys(event, 'type timestamp sessionId exitCode usage');
@@ -165,25 +186,31 @@ function copilotAnswer(bytes: Buffer, model: string): string {
         }
         break;
       case 'assistant.message': {
-        keys(data, 'model content phase toolRequests serverTools messageId turnId apiCallId rte isByok originatingMessageId providerId interactionId reasoningOpaque reasoningText reasoningBlocks');
+        keys(data, 'model content phase toolRequests serverTools messageId turnId apiCallId rte isByok originatingMessageId providerId interactionId reasoningOpaque reasoningText reasoningBlocks chunkIndex chunkCount');
         optionalStrings(data, 'messageId turnId apiCallId originatingMessageId providerId interactionId reasoningOpaque reasoningText');
         for (const flag of ['rte', 'isByok']) {
           requireReply(!Object.hasOwn(data, flag) || typeof data[flag] === 'boolean');
         }
         requireReply(data.model === model && typeof data.content === 'string' && empty(data.toolRequests));
+        if (Object.hasOwn(data, 'chunkIndex') || Object.hasOwn(data, 'chunkCount')) {
+          const { chunkIndex, chunkCount } = data;
+          requireReply(!inexactChunks.has(data) && typeof chunkIndex === 'number' && typeof chunkCount === 'number' &&
+            Number.isSafeInteger(chunkIndex) && Number.isSafeInteger(chunkCount) && chunkIndex >= 0 && chunkIndex < chunkCount);
+        }
         if (Object.hasOwn(data, 'reasoningBlocks')) {
           requireReply(data.reasoningBlocks !== null && typeof data.reasoningBlocks === 'object');
           metadata(data.reasoningBlocks, model);
         }
         const finalPhase = data.phase === 'final' || data.phase === 'final_answer';
+        const placeholder = !Object.hasOwn(data, 'phase') && data.content === '';
         if (Object.hasOwn(data, 'serverTools') && !empty(data.serverTools)) {
-          requireReply(finalPhase);
+          requireReply(finalPhase || placeholder);
           const tools = record(data.serverTools);
           keys(tools, 'provider');
-          requireReply(nonblank(tools.provider));
+          requireReply(Object.hasOwn(tools, 'provider') && nonblank(tools.provider));
         }
         requireReply(answer === undefined);
-        if (!Object.hasOwn(data, 'phase') && data.content === '') break;
+        if (placeholder) break;
         requireReply((finalPhase || !Object.hasOwn(data, 'phase')) && nonblank(data.content));
         answer = data.content;
         break;
@@ -401,6 +428,42 @@ export function validateInferenceFixture(): void {
     assert.throws(() => copilotAnswer(jsonl(log.with(index, replacement)), model), /Invalid inference reply/);
   }
   assert.throws(() => copilotAnswer(jsonl([...log, reasoning]), model), /Invalid inference reply/);
+
+  const firstChunk = { chunkIndex: 0, chunkCount: 2 };
+  const lastChunk = { chunkIndex: 1, chunkCount: 2 };
+  const providerTools = { serverTools: { provider: ' fixture ' } };
+  const chunkAnswer = (first: RecordValue, last: RecordValue) => {
+    const reply = jsonl(log.with(11, event('assistant.message', { model, content: '', toolRequests: [], ...first }))
+      .with(12, event('assistant.message', { ...liveMessage, ...last })));
+    return copilotAnswer(Buffer.from(reply.toString().replace(/("chunk(?:Index|Count)":)"raw:([-+.0-9eE]+)"/g, '$1$2')), model);
+  };
+  for (const tools of [providerTools, {}, { serverTools: [] }, { serverTools: { provider: '\u0085' } }]) {
+    assert.equal(chunkAnswer({ ...firstChunk, ...tools }, lastChunk), liveMessage.content);
+  }
+  assert.equal(chunkAnswer(providerTools, {}), liveMessage.content);
+  assert.equal(chunkAnswer({ ...providerTools, chunkIndex: 'raw:-0.0', chunkCount: 'raw:9007199254740991.0' },
+    { chunkIndex: 'raw:90071992547409900e-1', chunkCount: Number.MAX_SAFE_INTEGER }), liveMessage.content);
+  for (const invalid of [
+    { chunkIndex: 1 }, { chunkCount: 2 },
+    { chunkIndex: -1, chunkCount: 2 },
+    { chunkIndex: 'raw:1.00000000000000001', chunkCount: 2 },
+    { chunkIndex: 'raw:1e-400', chunkCount: 2 },
+    { chunkIndex: '1', chunkCount: 2 },
+    { chunkIndex: 1, chunkCount: null },
+    { chunkIndex: 1, chunkCount: 9007199254740992 },
+    { chunkIndex: 2, chunkCount: 2 },
+    { chunkIndex: 3, chunkCount: 2 },
+  ]) {
+    assert.throws(() => chunkAnswer({ ...invalid, ...providerTools }, lastChunk), /Invalid inference reply/);
+    assert.throws(() => chunkAnswer({ ...firstChunk, ...providerTools }, invalid), /Invalid inference reply/);
+  }
+  for (const serverTools of [
+    { provider: 'fixture', extra: true }, { provider: ' \ufeff\t' }, { provider: 1 },
+    {}, ['fixture'], 'fixture', null,
+  ]) {
+    assert.throws(() => chunkAnswer({ ...firstChunk, serverTools }, lastChunk), /Invalid inference reply/);
+  }
+
   const codex = [{ type: 'thread.started', thread_id: 'fixture' }, { type: 'turn.started' },
     { type: 'item.completed', item: { type: 'reasoning', id: 'r', text: 'not an answer' } },
     { type: 'item.completed', item: { type: 'agent_message', id: 'a', text: 'answer' } },
