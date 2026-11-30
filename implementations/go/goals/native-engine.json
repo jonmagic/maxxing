@@ -273,6 +273,47 @@
           "expectedOutput": "selfcheck passed"
         }
       ]
+    },
+    {
+      "id": "go-native-gate-run",
+      "ambitionId": "multilingual-self-host",
+      "title": "Build and check Go candidates in a sandboxed scratch volume",
+      "language": "go",
+      "body": "Implement runGoGate(snapshot string, sources map[string][]byte, checks []queueCheck, store, state string) ([]gateResult, error) in implementations/go/src/Maxxing/gate.go, with gate_support.go only if needed to keep gate.go readable. Reuse the declarations in gate_policy.go without redeclaring them. Route every process start through one injectable runner backed by runCommand and every filesystem operation through injectable seams. Put the in-memory fixture in gate_check.go, with gate_check_cases.go only if needed to keep gate_check.go readable, and have it exercise the same gate logic with fake process and filesystem operations. Specify process invocations with pure helpers that return arguments, options and policy text; make file operations observable as calls to the fakes with their paths, flags, modes and bytes. Neither fixture command may start a process, access the filesystem or use the network.\n\nReject platforms other than darwin/arm64. Resolve /opt/homebrew/bin/go to a physical path of the form /opt/homebrew/Cellar/go/<version>/libexec/bin/go. Use its libexec directory as GOROOT and use pinExecutable for Go and for compile, asm and link, in that order, under GOROOT/pkg/tool/darwin_arm64. Before creating scratch, validate checks with checkSteps, derive the protected paths with protectedPath in store then state order with duplicates removed, and verify the snapshot. Require a clean absolute snapshot path other than / whose resolved path equals the input. Use goSourcePaths to select sources in sorted order. From the package directory up through the snapshot root, require each directory to resolve to itself and have no write bits; require exact directory entry spelling for each component below the snapshot root. Require the package directory to contain exactly the selected source basenames. Open each source read-only with no-follow and nonblocking flags, verify on the open descriptor that it is regular, has one link and no write bits, and has the expected byte length, then compare the bytes read with the supplied bytes and close the descriptor. Stage the verified bytes, not a second read of the snapshot.\n\nHave the scratch helpers use a fresh directory made under /private/tmp with prefix maxxing-native-gate-, containing scratch.dmg and a mount directory created with mode 0700. Use /usr/bin/hdiutil with create -size 256m -fs HFS+ -volname MaxxingGate followed by the image path, then attach -nobrowse -noautoopen -mountpoint followed by the mount path and image path. Give disk commands cwd /, a 30-second timeout, a 64 KiB output cap and environment(\"/var/empty\", \"/private/tmp\", \"/var/empty\"). Require the attached mount to have a different device from the scratch directory. Create home, tmp, config and source inside the mount with mode 0700. Create each staged source exclusively with mode 0444, then chmod the source directory to 0500. Build with /usr/bin/sandbox-exec, -p, the build policy from goPolicy and the pinned Go path, followed by goBuildArgs for mount/candidate and the sorted absolute staged paths. Use the source directory as cwd, goBuildEnvironment applied to environment for the scratch home, tmp and config, a 120-second timeout and a 64 KiB output cap. Pass the pinned tools, GOROOT, mount and protected paths to the build policy.\n\nRecord the build result with kind build, the build arguments without the sandbox and Go prefix, and a pass only for a normal exit with code zero and no signal. Do not inspect or run the candidate after a failed build. Before running it, require that its resolved path equals its own path, that it is regular and singly linked, that its owner is the effective UID, that both 0500 bits are set and that none of the 07022 bits are set; then chmod it to 0500. Use the same runtime options for health and checks: /usr/bin/sandbox-exec, -p, the runtime policy from goPolicy with no build configuration, the candidate path and the step arguments. Give the runtime policy the protected paths followed by the snapshot path and GOROOT. Use the mount as cwd, environment(\"/var/empty\", \"/var/empty\", \"/var/empty\") with PWD set to the mount, a 5-second timeout and a 64 KiB output cap. Run health once as the first candidate invocation even when there are no checks, with the single argument --fixture-go-health. Record it after the build and pass it only for a normal exit with code zero and no signal, empty stderr and stdout exactly PASS GoHealthFixture followed by one LF. Run no checks after failed health. After passing health, run every check in input order without stopping at a failed check, use matches to decide its pass flag and record each result in execution order with kind check and the original arguments.\n\nAfter a successful attach, attempt detach on every exit path, including a failed mount verification. After an attach error, skip detach only if the mount resolves to itself and its device equals the scratch directory's device. Use detach followed by the mount path and retry a failed detach as detach -force followed by the mount path. Remove the image, mount directory and scratch directory after detachment, in that order; do not unlink the image while the mount remains on a different device. Report operational and cleanup errors, preserving both if both occur.\n\nAdd --fixture-go-gate and --fixture-go-health to main.go. The former runs the new fixture and on success prints only PASS GoGateFixture followed by one LF. The latter runs every pre-existing in-memory fixture function and on success prints only PASS GoHealthFixture followed by one LF. Keep existing commands and fixtures unchanged, including --fixture-go-gate-policy with output PASS GoGatePolicyFixture and selfcheck with output selfcheck passed. Require the new fixture to assert the accepted snapshot and rejected snapshot paths, directory metadata and spelling, source listings, source descriptor metadata and byte mismatches, as well as the platform and toolchain acceptance and rejection rules. Assert the exact process arguments, environments, policy inputs and command options, and the staging destinations, modes, flags and bytes. Assert candidate metadata acceptance and rejection, build and receipt order, health with no checks, rejection of failed or abnormal health exits, stderr and any stdout other than the exact health line, and ordered checks continuing after a nonpassing check. Assert that build and health failure skip their dependent steps and still detach, that success detaches, that a staging error detaches, that attach errors cover both mounted and unmounted cases, and that forced detach and image preservation follow the cleanup rules. Use no real volumes, sandbox processes or toolchain invocations in the fixture. Queue integration and live macOS verification are left to later goals. Unspecified details follow the reference adapter and are not part of this contract.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/gate.go",
+        "implementations/go/src/Maxxing/gate_support.go",
+        "implementations/go/src/Maxxing/gate_check.go",
+        "implementations/go/src/Maxxing/gate_check_cases.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-go-gate"
+          ],
+          "expectedOutput": "PASS GoGateFixture"
+        },
+        {
+          "args": [
+            "--fixture-go-health"
+          ],
+          "expectedOutput": "PASS GoHealthFixture"
+        },
+        {
+          "args": [
+            "--fixture-go-gate-policy"
+          ],
+          "expectedOutput": "PASS GoGatePolicyFixture"
+        },
+        {
+          "args": [
+            "selfcheck"
+          ],
+          "expectedOutput": "selfcheck passed"
+        }
+      ]
     }
   ]
 }
