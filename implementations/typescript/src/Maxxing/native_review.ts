@@ -3,6 +3,7 @@ import { types } from 'node:util';
 import { parseJson } from './native_contracts.ts';
 
 const reviewCap = 72000;
+const reviewOutputCap = 1024 * 1024;
 const retryInstruction = '\nYour previous reply was malformed. Return only the required JSON object with boolean "accept" and nonblank string "reason", with no extra members or surrounding text. Do not infer approval from the previous reply.';
 export const reviewRequestLimit = reviewCap;
 const byteLengthGetter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), 'byteLength')?.get;
@@ -42,7 +43,7 @@ export function reviewPrompt(goalJson: string, base: string, tree: string, diff:
 }
 
 export function reviewVerdict(raw: string): Verdict {
-  if (typeof raw !== 'string' || raw.length > reviewCap || Buffer.byteLength(raw, 'utf8') > reviewCap) {
+  if (typeof raw !== 'string' || raw.length > reviewOutputCap || Buffer.byteLength(raw, 'utf8') > reviewOutputCap) {
     return { approved: false };
   }
   let value: unknown;
@@ -59,7 +60,9 @@ export function reviewVerdict(raw: string): Verdict {
   }
   const marker = '[truncated]';
   const original = Buffer.from(value.reason, 'utf8');
-  if (value.accept) return original.length < 1024 ? { approved: true } : { approved: false };
+  if (value.accept) {
+    return original.length < 1024 && Buffer.byteLength(raw, 'utf8') <= reviewCap ? { approved: true } : { approved: false };
+  }
   const text = original.length < 1024 ? value.reason : value.reason.trimStart();
   const bytes = Buffer.from(text, 'utf8');
   let end = 1023 - Buffer.byteLength(marker);
@@ -165,6 +168,12 @@ export function validateReviewFixture(): void {
     { approved: false, reason: 'Actual defect' });
   const padding = ' '.repeat(reviewCap - Buffer.byteLength(accepted, 'utf8'));
   assert.deepEqual(reviewVerdict(accepted + padding), { approved: true });
+  const providerRejection = JSON.stringify({ accept: false, reason: 'production defect: ' + 'x'.repeat(reviewCap) });
+  assert.ok(Buffer.byteLength(providerRejection, 'utf8') > reviewCap);
+  assert.match((reviewVerdict(providerRejection) as { reason?: string }).reason ?? '', /^production defect: x+\[truncated\]$/);
+  const maximumRejection = '{"accept":false,"reason":"defect"}';
+  assert.equal(reviewVerdict(maximumRejection + ' '.repeat(reviewOutputCap - Buffer.byteLength(maximumRejection))).approved, false);
+  assert.deepEqual(reviewVerdict(maximumRejection + ' '.repeat(reviewOutputCap + 1 - Buffer.byteLength(maximumRejection))), { approved: false });
   for (const invalid of [
     '{"approved":true}', '{"approved":false,"reason":"x"}',
     '{"accept":true,"accept":true,"reason":"x"}', '{"accept":true,"\\u0061ccept":true,"reason":"x"}',

@@ -392,6 +392,7 @@ export async function validateQueueFixture(): Promise<void> {
     [['not JSON', '{"accept":false,"reason":"Reproduce defect"}'], false],
     [['{"accept":true}', '{"accept":"true","reason":"Invalid"}'], null],
     [['{"accept":false,"reason":"Real defect"}'], false],
+    [[JSON.stringify({ accept: false, reason: 'Real defect: ' + 'x'.repeat(72000) })], false],
   ] as const) {
     const receipts: string[] = [];
     const reports: string[] = [];
