@@ -1,8 +1,8 @@
 # Campaign driver
 
-An operator tool that keeps one lane of goals moving through a Maxxing runner. For each goal it asks Copilot for a candidate, hands the candidate to the runner as a recorded proposal, and turns a gate failure or a review rejection into the next repair round. The runner still owns every gate, independent review, health check and landing. The driver never runs candidate code.
+An operator tool that keeps one lane of goals moving through a Maxxing runner. For each goal, it asks Copilot for a candidate, hands that candidate to the runner as a recorded proposal, and turns a gate failure or review rejection into the next repair round. The runner still owns every gate, independent review, health check, and landing, and the driver never runs candidate code.
 
-The driver is not an engine. It stands in for the planner, the tool-using builder and the retry ladder that the implementations do not have yet. It works with the TypeScript runner, which lands TypeScript and Go goals.
+This driver is a temporary stand-in for the planner, tool-using builder, and retry ladder that the implementations do not have yet. It works with the TypeScript runner, which lands TypeScript and Go goals.
 
 ## Check it
 
@@ -12,7 +12,7 @@ From the repository root with Node 26:
 node campaign/drive.ts selfcheck
 ```
 
-Look for `selfcheck passed`. The selfcheck needs no provider, runner or Git repository.
+Look for `selfcheck passed`. The selfcheck runs without a provider, runner, or Git repository.
 
 ## Run a lane
 
@@ -33,10 +33,10 @@ Replace `LANE` with your directory name. The driver logs each step to the termin
 | `copilot` | Absolute path of the Copilot CLI |
 | `builder` | `model` and `effort` for the driver's own Copilot calls |
 | `queue` | The runner's queue settings without `goals`. `copilotBuilder.model` must equal `builder.model`, and the reviewer must be a different model |
-| `instructions` | Opening text of every builder prompt: the language conventions and what the gate allows |
+| `instructions` | Opening text for every builder prompt, covering the language conventions and what the gate allows |
 | `guides` | Repository files to include in every builder prompt |
-| `precheck` | Optional `root`, `format`, `check` and `env`. The driver formats and parses a scratch copy before spending a runner round |
-| `languages` | Optional per-language `instructions`, `guides` and `precheck`, keyed by a goal's `language`, for a lane that mixes languages |
+| `precheck` | Optional `root`, `format`, `check`, and `env`. The driver formats and parses a scratch copy before spending a runner round |
+| `languages` | Optional per-language `instructions`, `guides`, and `precheck`, keyed by a goal's `language`, for a lane that mixes languages |
 | `maxRounds`, `maxCalls` | Rounds per goal and Copilot calls per lane |
 | `maxCandidateBytes` | Largest total size of changed files to submit. Defaults to 48000 |
 | `maxNewFileLines` | Longest new file to submit. Defaults to 450 |
@@ -53,17 +53,17 @@ Replace `LANE` with your directory name. The driver logs each step to the termin
 6. After a landing, it runs the queue again with both provider commands disabled, confirms the branch did not move, and fast-forwards the checkout.
 7. After a rejection, the gate output or the reviewer's reason becomes the next round's diagnostic. A goal that uses all its rounds is parked. The driver moves on to the next goal, and a goal whose `dependsOn` has not landed waits. To retry a parked goal, reset its entry in `status.json`.
 
-After a review rejection the builder may return a corrected contract body, for a sentence that is broader than the reference. The driver keeps the previous text as `goals/ID/body.N.before.txt`. Read those before you trust a landing.
+After a review rejection, the builder can return a corrected contract body if a sentence was written more broadly than the reference. The driver keeps the previous text as `goals/ID/body.N.before.txt`, so read those before trusting a landing.
 
 ## Limits
 
 - The stand-in reads the TypeScript runner's builder prompt. Other runners need their own.
 - The runner reports every provider failure as "Native inference failed". The driver checks that the stand-in starts before each submission, retries the same candidate twice when the runner's provider call fails, and then stops without charging the goal a round.
-- The Copilot CLI replaces text shaped like `PWD=value` or `PASSWORD=value` in a reply with `******`. Every prompt tells the model to write such strings another way. The driver discards a contract draft or a builder reply that would put the marker into a contract or a candidate.
-- `maxCandidateBytes` exists because the TypeScript runner sends its reviewer at most 72000 bytes of contract, diff and check output. A candidate over either size limit goes back to the builder with the numbers.
-- Keep size limits out of contract bodies. The reviewer enforces any limit a contract states.
-- The reviewer rejects any sentence of a contract that the code does not satisfy exactly, one defect a round. Write bodies that state behavior only, and scope each rule.
-- Go checks run without fork, file access or network, so their fixtures must work in memory.
+- The Copilot CLI redacts text that looks like `PWD=value` or `PASSWORD=value` in a reply with `******`. Every prompt tells the model to write those strings another way, and the driver discards any contract draft or builder reply that would put the redaction marker into a contract or candidate.
+- `maxCandidateBytes` exists because the TypeScript runner sends its reviewer at most 72000 bytes of contract, diff, and check output. A candidate over either size limit goes back to the builder with the numbers.
+- Keep size limits out of contract bodies, since the reviewer enforces any limit a contract states.
+- The reviewer rejects any sentence in a contract that the code does not satisfy, so keep goal bodies focused on observable behavior and scope each rule to the exact case it covers.
+- Go checks run without fork, file access, or network, so their fixtures must work in memory.
 
 ## Files
 
@@ -72,6 +72,6 @@ After a review rejection the builder may return a corrected contract body, for a
 - [`prompts.ts`](prompts.ts) builds the contract-draft and builder prompts.
 - [`provider.ts`](provider.ts) makes one tool-free Copilot call.
 - [`reply.ts`](reply.ts) applies a builder reply to the candidate.
-- [`runner.ts`](runner.ts) seeds targets, submits candidates, reads evidence and integrates landings.
+- [`runner.ts`](runner.ts) seeds targets, submits candidates, reads evidence, and integrates landings.
 - [`shim.ts`](shim.ts) is the `copilot` stand-in.
 - [`syntax.ts`](syntax.ts) parses TypeScript files without running them, for a TypeScript lane's precheck.

@@ -21,23 +21,25 @@ node --no-addons --experimental-vm-modules --input-type=module -e '
 ' < implementations/typescript/src/Maxxing/main.ts
 ```
 
-For live queues, use a dedicated local bare repository with committed TypeScript source, a single `main` branch and empty hook and info directories. Use `--template=''` when creating the target. The native adapters use Homebrew Node and the macOS `lockf` utility. Make the provider CLIs for the selected routes available on PATH with their logins.
+For live queues, use a dedicated local bare repository with committed TypeScript source, a single `main` branch, and empty hook and info directories. Use `--template=''` when creating the target. The native adapters use Homebrew Node and the macOS `lockf` utility. Make the provider CLIs for the selected routes available on PATH with their logins.
 
 ```sh
 node --no-addons implementations/typescript/src/Maxxing/main.ts run-queue BARE_TARGET STATE_DIRECTORY QUEUE_JSON
 ```
 
-Replace the three placeholders with your paths. Builders are chosen per attempt. A first attempt uses `openAiBuilder` while `openAiCallsPerDay` has allowance left, and `copilotBuilder` after that. The retry after a rejected candidate uses `copilotBuilder`, or `claudeBuilder` when the manifest sets one (`{ "provider": "claude", "model": "...", "effort": "..." }`, run through `claude -p` with tools, sessions, settings and MCP turned off). If the Claude call fails, the retry falls back to Copilot. `copilotReviewer` reviews every candidate. For the basic queue and evidence workflow, follow the [first queue walkthrough](../../docs/first-queue.md). Use the [engine map](../../docs/engine-map.md) to find the TypeScript adapters and the [TypeScript agent guide](AGENTS.md) for source layout and fixture boundaries.
+Replace the three placeholders with your paths. Builders are chosen per attempt. A first attempt uses `openAiBuilder` while `openAiCallsPerDay` has allowance left, and `copilotBuilder` after that. The retry after a rejected candidate uses `copilotBuilder`, or `claudeBuilder` when the manifest sets one (`{ "provider": "claude", "model": "...", "effort": "..." }`, run through `claude -p` with tools, sessions, settings, and MCP turned off). If the Claude call fails, the retry falls back to Copilot. `copilotReviewer` reviews every candidate. For the basic queue and evidence workflow, follow the [first queue walkthrough](../../docs/first-queue.md). Use the [engine map](../../docs/engine-map.md) to find the TypeScript adapters and the [TypeScript agent guide](AGENTS.md) for source layout and fixture boundaries.
 
 ## Keep a repository moving
 
-`run` works through a queue on its own. Each step reads which goals already landed from the commit trailers, asks a pure scheduler for the next action, and runs one goal through the normal queue: builder, sandboxed checks, a distinct reviewer, a health check and compare-and-swap. A goal that fails is skipped for the rest of the run so unrelated goals keep moving, and a goal can wait on others with `dependsOn`.
+`run` works through a queue on its own. Each step reads which goals already landed from the commit trailers, asks a pure scheduler for the next action, and runs one goal through the normal queue with a builder, sandboxed checks, a distinct reviewer, a health check, and compare-and-swap. A goal that fails is skipped for the rest of the run so unrelated goals keep moving, and a goal can wait on others with `dependsOn`.
 
 ```sh
 node --no-addons implementations/typescript/src/Maxxing/main.ts run BARE_TARGET STATE_DIRECTORY QUEUE_JSON
 ```
 
-It prints one line when it stops, such as `wait idle new-goal`, and exits 0 only when every goal has landed. Running it again does no new work for goals that already landed. When the manifest has an `objective` and the queue drains, `run` asks the planner for up to two new goals. The planner sees the TypeScript source paths it may edit, example checks, recent landings, and goals that failed with their reasons. A proposal is admitted only when its editable files are TypeScript source paths outside `main.ts` and fixtures, and its checks are short enough to compare against a command's whole output. Anything else is kept in `proposals.json` for a person to review. A goal that fails in two runs is parked in `failures.json` until an operator removes its entry. A planning pass waits ten minutes after the last one, and the loop stops planning after three passes in a row that propose nothing. On November 30, 2026 a planner goal written from an objective landed in a disposable repository: the planner steered around a goal the reviewer had rejected twice, and the new goal passed the gate and the review.
+It prints one line when it stops, such as `wait idle new-goal`, and exits 0 only when every goal has landed. Running it again does no new work for goals that already landed.
+
+When the manifest has an `objective` and the queue drains, `run` asks the planner for up to two new goals. The planner sees the TypeScript source paths it may edit, example checks, recent landings, and failed goals with their reasons. A proposal is admitted only when its editable files are TypeScript source paths outside `main.ts` and fixtures, and its checks are short enough to compare against a command's whole output. Anything else is kept in `proposals.json` for a person to review. A goal that fails in two runs is parked in `failures.json` until an operator removes its entry. A planning pass waits ten minutes after the last one, and the loop stops planning after three passes in a row that propose nothing. On November 30, 2026, a planner goal written from an objective landed in a disposable repository after the planner steered around a goal the reviewer had rejected twice, and the new goal passed both the gate and the review.
 
 ## Work on another repository
 
@@ -59,7 +61,7 @@ node --no-addons implementations/typescript/src/Maxxing/main.ts run-target BARE_
 }
 ```
 
-Each check runs in a sandbox with the network denied and writes limited to the snapshot. Dependencies are copied with APFS copy-on-write, so build tools can write inside them without touching the originals. Goals in a target queue have no `language` member. Only `local` landing is supported; `pr` is refused. On November 30, 2026 this landed changes in [thisistheway.to](https://github.com/jonmagic/thisistheway.to/pull/2) and [agentconfig.org](https://github.com/agentconfig/agentconfig.org/pull/44).
+Each check runs in a sandbox with the network denied and writes limited to the snapshot. Dependencies are copied with APFS copy-on-write, so build tools can write inside them without touching the originals. Goals in a target queue have no `language` member. Only `local` landing is supported right now, and `pr` is refused. On November 30, 2026, this landed changes in [thisistheway.to](https://github.com/jonmagic/thisistheway.to/pull/2) and [agentconfig.org](https://github.com/agentconfig/agentconfig.org/pull/44).
 
 ## Check the local target
 

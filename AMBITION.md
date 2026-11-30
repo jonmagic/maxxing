@@ -16,7 +16,7 @@ After verifying its own landing and replay, each implementation bootstraps an ex
 
 ## Lead with one implementation
 
-One implementation at a time leads the guide's next milestone, and the others port only what it has proven. Building every feature in every language before moving on costs more than it teaches. As of November 29, 2026, TypeScript leads, and its next milestone is working on a repository other than Maxxing.
+One implementation at a time leads the guide's next milestone, and the others port only what it has proven. Building every feature in every language before moving on slows down learning what actually works. As of November 29, 2026, TypeScript leads, and its next milestone is working on a repository other than Maxxing.
 
 ## Apply the findings from the running engine
 

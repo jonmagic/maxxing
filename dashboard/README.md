@@ -1,6 +1,6 @@
 # Maxxing dashboard
 
-A read-only page that shows what the Maxxing runners on this machine are doing: the campaign lanes, each goal's state, the latest driver output, and recent landings on local `main`. The server and the page are both TypeScript and use only Node built-ins, so there is no install or build step.
+A read-only page showing what the Maxxing runners on this machine are doing, including the campaign lanes, each goal's state, the latest driver output, and recent landings on local `main`. The server and the page are both TypeScript and use only Node built-ins, so there is no install or build step.
 
 ## Run it
 
@@ -39,7 +39,7 @@ The server listens on loopback unless you say otherwise. Two ways to share it:
 
 ## What it reads
 
-The server only reads. It answers `GET` and `HEAD` for `/`, `/app.js` and `/status.json`, and rejects other methods and paths.
+The server only reads. It answers `GET` and `HEAD` for `/`, `/app.js`, and `/status.json`, and rejects other methods and paths.
 
 - **Repository.** The branch, the tip commit, how far it is ahead of its upstream, and the count of uncommitted changes, from Git with optional locks off.
 - **Landings.** The twelve most recent commits on the current branch that carry a `Goal-Id` trailer.
@@ -48,13 +48,13 @@ The server only reads. It answers `GET` and `HEAD` for `/`, `/app.js` and `/stat
   | File | Used for |
   | --- | --- |
   | `lane.json` | Runner command, builder model and effort, `maxRounds`, `maxCalls` |
-  | `backlog.json` | Ordered goals with `id`, `title` and `language` |
-  | `status.json` | `calls` so far, and per goal `state` (`landed`, `parked` or `waiting`), `rounds` and `commit` |
+  | `backlog.json` | Ordered goals with `id`, `title`, and `language` |
+  | `status.json` | `calls` so far, and per goal `state` (`landed`, `parked`, or `waiting`), `rounds`, and `commit` |
   | `drive.log` | The last 14 lines are shown |
 
   A lane counts as running while the process recorded in its `driver.pid` is a live `drive.ts`. Its first unfinished goal is shown as running.
 
-Before anything leaves the machine, the server shortens your home directory to `~` and cuts each line to 320 characters. It does not read evidence, diffs, review text, provider output or credentials. Each snapshot is reused for one second, so extra viewers do not add Git reads.
+Before anything leaves the machine, the server shortens your home directory to `~` and cuts each line to 320 characters. It does not read evidence, diffs, review text, provider output, or credentials. Each snapshot is reused for one second, so extra viewers do not add Git reads.
 
 ## Files
 
