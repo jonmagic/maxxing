@@ -37,8 +37,11 @@ demo="$(mktemp -d "${TMPDIR:-/tmp}/maxxing-typescript.XXXXXX")"
 demo="$(cd "$demo" && pwd -P)"
 target="$demo/target.git"
 git init --bare --template='' --initial-branch=main "$target"
-git -C "$target" fetch --no-tags --no-write-fetch-head "$PWD" refs/heads/main:refs/heads/main
+git -C "$target" -c maintenance.auto=false \
+  fetch --no-tags --no-write-fetch-head "$PWD" refs/heads/main:refs/heads/main
 ```
+
+Disabling automatic maintenance for this fetch keeps `objects/info` empty during setup. The TypeScript adapter checks the target's on-disk layout before it reads `main` or starts a queue.
 
 ```sh
 node --no-addons implementations/typescript/src/Maxxing/main.ts status "$target"

@@ -15,11 +15,12 @@ Look for `maxxing-go 0.1.0` and `selfcheck passed`. The [Go agent guide](AGENTS.
 
 ## Verify the macOS state lock
 
-TypeScript landed the [state lock contract](goals/state-lock.json) at `5fb3dca` and replayed it without provider calls or ref movement. The adapter admits private state and confirms the lock using its open descriptor. Reservation writes, attempt receipts, and the native Go queue are subsequent stages.
+TypeScript landed the [state lock contract](goals/state-lock.json) at `5fb3dca` and the [reservation ledger contract](goals/state-followups.json) at `af3534e`. Both replayed without provider calls or ref movement. The adapter admits private state, confirms the original lock using its open descriptor, and records reservations durably within the rolling 24-hour allowance. Go attempt receipts and native queue dispatch are the next stages.
 
 ```sh
 implementations/go/bin/maxxing-go --fixture-go-state-lock
+implementations/go/bin/maxxing-go --fixture-go-state-ledger
 GO111MODULE=off go test -race ./implementations/go/src/Maxxing
 ```
 
-The first command prints `PASS GoStateLockFixture`. The second runs the real filesystem checks on macOS, including contention with the system Ruby.
+The first two commands print `PASS GoStateLockFixture` and `PASS GoStateLedgerFixture`. The race-enabled tests exercise the real macOS filesystem, including contention with the system Ruby, concurrent reservations, and replacement of the lock or prepared ledger file.

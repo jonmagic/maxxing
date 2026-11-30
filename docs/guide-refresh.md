@@ -46,6 +46,8 @@ Run three bounded contracts in order. First admit private queue storage and hold
 
 The queue state directory belongs to the local operator. Participating runners use the same lock and keep its file in place while any runner holds it. Each review checks the current contract and rechecks earlier guarantees affected by the diff. A blocked Go contract leaves the other languages free to work on their next guide proof.
 
-TypeScript landed the Go lock contract at `5fb3dca` and replayed it with both provider commands disabled. The [Go host fixtures](../implementations/go/src/Maxxing/state_lock_fixture_test.go) cover canonical names, replacement and linked files, directory permissions, ACLs read from the held descriptor, and Ruby lock contention. The reservation ledger contract is next.
+TypeScript landed the Go lock contract at `5fb3dca` and replayed it with both provider commands disabled. The [Go lock fixtures](../implementations/go/src/Maxxing/state_lock_fixture_test.go) cover canonical names, replacement and linked files, directory permissions, ACLs read from the held descriptor, and Ruby lock contention.
+
+TypeScript landed the reservation ledger at `af3534e` from a recorded proposal, with a live Copilot review, a separate health check, and replay with both provider commands disabled. The [Go ledger fixtures](../implementations/go/src/Maxxing/state_ledger_fixture_test.go) check concurrent reservations and reject publication after replacement of the prepared file or held lock. The next contract is attempt receipts.
 
 Read the [engine map](engine-map.md) to find where each implementation handles the contract, review and landing. The [first queue walkthrough](first-queue.md) shows how to inspect a real result.
