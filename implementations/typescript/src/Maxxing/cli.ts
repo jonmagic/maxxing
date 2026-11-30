@@ -17,6 +17,17 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
     console.log(usage);
     return 0;
   }
+  if (args.length === 1 && args[0] === '--version') {
+    console.log('maxxing-typescript 0.1.0');
+    return 0;
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-planner') {
+    return import('./native_planner.ts').then(({ validatePlannerFixture }) => {
+      validatePlannerFixture();
+      console.log('PASS TypeScriptNativePlanner');
+      return 0;
+    });
+  }
   if (args.length === 2 && args[0] === 'status') {
     return status(args[1]);
   }
