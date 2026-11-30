@@ -35,6 +35,7 @@ The v1 campaign starts with C#. Each version after C# is bootstrapped by its pre
 
 - [Find a component in the code](docs/engine-map.md). Start with one chapter of the engine guide and follow it to the corresponding code in your language. The [full engine specification](https://thisistheway.to/engine/llms-full.txt) includes the interfaces and proof requirements.
 - [Follow the guide refresh](docs/guide-refresh.md). See what the updated guide asks each runner to prove and which changes have landed.
+- [Watch a campaign](dashboard/README.md). A read-only page shows each lane's goals, the latest driver output, and recent landings from this machine.
 - [Read the ethos](docs/ethos.md). It explains what we mean by working continuously, being approachable, and staying reachable when something fails.
 - [Open an issue](https://github.com/jonmagic/maxxing/issues/new) if you have a question or get stuck. Tell us which language you tried, the command you ran, and the output you saw. Questions and fixes to the walkthrough are welcome.
 
