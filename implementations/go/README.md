@@ -25,3 +25,21 @@ GO111MODULE=off go test -race ./implementations/go/src/Maxxing
 ```
 
 The three CLI fixtures print `PASS GoStateLockFixture`, `PASS GoStateLedgerFixture`, and `PASS GoStateReceiptsFixture`. The race-enabled tests exercise the real macOS filesystem, including Ruby lock contention, concurrent reservations, case-only renames, and exclusive writes that preserve binary receipt bytes.
+
+## Verify the review, provider and Git object adapters
+
+TypeScript landed the [reviewer prompt and verdict reader](goals/native-engine.json) at `256f46c`, the tool-free provider transport at `c00e288`, and the pure Git object and trailer rules at `c0ed395`. Each passed sandboxed checks, a live Copilot review and a fresh health check, then replayed with both provider commands disabled.
+
+```sh
+implementations/go/bin/maxxing-go --fixture-go-review
+implementations/go/bin/maxxing-go --fixture-go-inference
+implementations/go/bin/maxxing-go --fixture-go-git-objects
+```
+
+Look for `PASS GoReviewFixture`, `PASS GoInferenceFixture` and `PASS GoGitObjectsFixture`. These fixtures run in memory. To send one real request through the Copilot CLI, set `MAXXING_LIVE_COPILOT_MODEL` to a model your login offers.
+
+```sh
+MAXXING_LIVE_COPILOT_MODEL=MODEL GO111MODULE=off go test -run TestLiveCopilotInference ./implementations/go/src/Maxxing
+```
+
+Replace `MODEL` with the model name. The test asks for one word and fails unless the reply passes the transport's checks.

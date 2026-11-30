@@ -1,0 +1,122 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "go-native-review",
+      "ambitionId": "multilingual-self-host",
+      "title": "Build the Go reviewer prompt and strict verdict reader",
+      "language": "go",
+      "body": "Add review.go, the reviewer boundary for the native Go queue, using only the Go standard library. Provide reviewPrompt(goalJSON, base, tree string, diff []byte, gateJSON string) (string, error). It returns one JSON object with the members instruction, goal, base, tree, diffEncoding, diff and gate in that order. Embed the goal and gate documents verbatim. Each must be exactly one JSON object with valid UTF-8, no unpaired surrogate escapes, no repeated member name in any nested object, and at most 64 nested containers. base and tree must each be 40 or 64 lowercase hexadecimal characters. Carry a diff that is valid UTF-8 as a JSON string with diffEncoding utf8 and without HTML escaping, and any other diff as standard base64 with diffEncoding base64. Reject the request when the combined input or the finished prompt exceeds 72000 bytes. Provide reviewVerdict(raw string). It approves only when the reply is exactly one JSON object, with optional surrounding JSON white space and within 72000 bytes, that holds exactly the members accept (a JSON Boolean) and reason (a string that is not blank and is under 1024 UTF-8 bytes). A well-formed rejection returns its reason unchanged. Member names are compared after JSON unescaping, so a name spelled with escapes such as \\u0072eason is the member reason. Every other reply is a rejection with no reason, including a missing member, a member repeated either literally or through an escaped spelling, a differently cased or extra member, a wrong type, null, invalid UTF-8, an unpaired surrogate escape, and trailing data. Blank means strings.TrimSpace leaves nothing. Both functions are pure and use no files, environment, subprocesses or network. Expose an in-memory fixture as --fixture-go-review through main.go that prints exactly PASS GoReviewFixture. Keep the existing commands and fixtures unchanged. Provider transport and queue dispatch come in later goals.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/review.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": [
+        "implementations/go/src/Maxxing/contracts.go"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--fixture-go-review"
+          ],
+          "expectedOutput": "PASS GoReviewFixture"
+        },
+        {
+          "args": [
+            "--fixture-go-contracts"
+          ],
+          "expectedOutput": "PASS GoContractsFixture"
+        },
+        {
+          "args": [
+            "selfcheck"
+          ],
+          "expectedOutput": "selfcheck passed"
+        }
+      ]
+    },
+    {
+      "id": "go-native-inference",
+      "ambitionId": "multilingual-self-host",
+      "title": "Build the tool-free Go provider transport",
+      "language": "go",
+      "body": "Add inference.go, the provider transport for the native Go queue, using only the Go standard library and the existing runCommand. Provide runInference(route queueRoute, prompt string) (string, error). It accepts the providers openai and copilot, a model matching ^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$, an effort matching ^[a-zA-Z0-9][a-zA-Z0-9_-]*$, and a valid UTF-8 prompt of at most 48000 bytes for openai or 72000 bytes for copilot. Each call runs one tool-free CLI session with the prompt on standard input, a 120 second limit and a 1 MiB output limit. The session runs in a new private workspace under the temporary directory. Resolve the temporary directory to its physical path without first cleaning it lexically, so a .. after a symbolic link is resolved through the link. Set the workspace and its home, cache and tmp directories to mode 0700 explicitly so the inherited umask cannot change them, and remove the workspace afterwards. Resolve the bare program name codex or copilot against the PATH given to the child: consider only absolute directories and take the first regular file with an execute bit. The child environment holds only PATH, HOME, USER, LOGNAME, LANG and LC_ALL copied from the engine when set (PATH otherwise /usr/bin:/bin and HOME otherwise the private home), TMPDIR set to the private tmp, the provider's own credential variables when nonempty (OPENAI_API_KEY and CODEX_API_KEY for openai, COPILOT_GITHUB_TOKEN for copilot), CODEX_HOME for openai when set, and for copilot COPILOT_HOME set to the private home, COPILOT_CACHE_HOME set to the private cache, and COPILOT_PLUGIN_DIR_ONLY and COPILOT_DISABLE_LOGIN_SHELL_ENV set to true. The codex arguments are: exec --ignore-user-config --ignore-rules --ephemeral --skip-git-repo-check --sandbox read-only --disable shell_tool --disable hooks --disable plugins --disable multi_agent_v2 --enable skip_host_skill_discovery -c approval_policy=never -c web_search=disabled -c model_reasoning_effort=EFFORT --model MODEL --color never --json --output-last-message FILE - where FILE is inside the workspace. The copilot arguments are: --model MODEL --reasoning-effort EFFORT --silent --output-format json --stream off --no-color --no-auto-update --no-custom-instructions --no-bash-env --no-ask-user --disable-builtin-mcps --sync-session=off --available-tools=maxxing_no_tools --deny-tool=shell --deny-tool=read --deny-tool=write --deny-tool=url --deny-tool=memory --disallow-temp-dir --max-ai-credits 30. The prompt never appears in the arguments. Accept a reply only when the process exits normally with status zero and its JSON Lines log passes the rules for its provider. Every line must be one strict JSON object as defined by strictJSONObject. These rules describe the passive shape the current CLIs emit, and any other shape fails closed. In both providers, reject an object with a model identity member whose value is not the requested model. The identity members are model, selectedModel, modelId, modelName, requestedModel, resolvedModel and actualModel in any ASCII case, with underscores and hyphens ignored. Copilot rules. Each event other than the result has only the members type, data, id, timestamp, parentId and optionally a Boolean ephemeral, with a nonblank id and timestamp and a parentId that is null or nonblank. session.start occurs exactly once and before any assistant.reasoning, assistant.message or result. When it reports a sessionId, that value is nonblank and the result must carry the same one. The handled events are session.start, session.tools_updated, session.mcp_servers_loaded, assistant.reasoning, assistant.message and result. The passive events are session.info, instruction.update, user.message, assistant.turn_start, model.call_start, model.call_finished, model.call_final_result, assistant.turn_end, session.usage_checkpoint and assistant.idle. Reject any other event type. Reject an MCP server whose status is not disabled, and an assistant.message whose toolRequests is not an empty array. Metadata means the data of session.start and of the passive events, reasoningBlocks, and the usage of the result, at any depth. Reject a metadata member whose name, ignoring ASCII case, contains tool, mcp, command or error, contains function and call separated only by characters other than letters and digits, or starts with __proto__, constructor, prototype or arguments. Reject a metadata member named type whose value, ignoring ASCII case and after characters other than letters and digits are removed, contains tool, functioncall, error, command or mcp. The session usage checkpoint alone may report an empty tool inventory (tools as an empty array, tool_count, tool_tokens and tools_truncated as zero, advisor_tool as false) and the six fixed fingerprint members as 12 hexadecimal digits. Accept exactly one nonblank Copilot answer: an assistant.message in the final or final_answer phase or with no phase. An empty assistant.message without a phase is a placeholder. No assistant.message and no user.message may follow the answer. Other passive events and assistant.reasoning may. An assistant.message may carry chunkIndex and chunkCount together as nonnegative integers no greater than 9007199254740991, with chunkIndex below chunkCount, and may carry serverTools as an empty array or as an object whose only member is a nonblank provider. The log must end with a result whose exitCode is zero, and nothing may follow it. Codex rules. The phase, placeholder, chunk and serverTools rules above apply only to Copilot assistant.message events and not to codex. The codex log is, in order: thread.started with a nonblank thread_id and only the members type, thread_id and model; turn.started with only type and model; zero or more item.completed events whose item type is reasoning; one item.completed whose item type is agent_message with nonblank text, which is the answer; and turn.completed with only type, usage and model, whose usage holds exactly input_tokens, cached_input_tokens and output_tokens as nonnegative integers no greater than 9007199254740991. Each item.completed has only the members type, item and model. Each item has only type, id, text and model, a nonblank id that no other item uses, and a string text. Also require the last-message file to be a regular file with one link, read without following a symbolic link, whose bytes are valid UTF-8 and equal the answer. Reject an answer that contains a credential value passed to the child. Every failure returns one fixed opaque error so provider output, paths and environment values stay out of logs. A failure to remove the workspace returns a second fixed error. Expose an in-memory fixture as --fixture-go-inference through main.go that prints exactly PASS GoInferenceFixture. The fixture covers the environment rules, request validation, both argument lists, PATH resolution with a fake stat, and accepted and rejected event logs. It starts no process, touches no file and does not read the real environment, because the candidate runs without fork or file access. Keep the existing commands and fixtures unchanged. Queue dispatch comes in a later goal.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/inference.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": [
+        "implementations/go/src/Maxxing/command.go",
+        "implementations/go/src/Maxxing/review.go"
+      ],
+      "checks": [
+        {
+          "args": [
+            "--fixture-go-inference"
+          ],
+          "expectedOutput": "PASS GoInferenceFixture"
+        },
+        {
+          "args": [
+            "--fixture-go-review"
+          ],
+          "expectedOutput": "PASS GoReviewFixture"
+        },
+        {
+          "args": [
+            "--fixture-go-command"
+          ],
+          "expectedOutput": "PASS GoCommandFixture"
+        },
+        {
+          "args": [
+            "selfcheck"
+          ],
+          "expectedOutput": "selfcheck passed"
+        }
+      ]
+    },
+    {
+      "id": "go-native-git-objects",
+      "ambitionId": "multilingual-self-host",
+      "title": "Build the pure Git object and trailer rules for Go",
+      "language": "go",
+      "body": "Implement the in-memory Go Git adapter in implementations/go/src/Maxxing/git_objects.go and change only that file and implementations/go/src/Maxxing/main.go. Add goGitObjectsFixture() error and dispatch --fixture-go-git-objects to it, printing exactly PASS GoGitObjectsFixture on its own line on success. Keep existing commands and fixtures unchanged, including selfcheck with output selfcheck passed. The adapter and new fixture must not start processes, read or write files, or use the network. Supply object reads through injected functions, command output and file contents as byte slices, and command arguments as returned values; later real calls must go through injectable seams. Repository pinning, storage inspection, process execution, history walking, staging, commit creation and ref updates are out of scope. Unspecified details follow the reference adapter and are not part of this contract. Implement oid(id string) error for exactly 40 lowercase ASCII hexadecimal digits excluding all zeroes; digest(kind string, body []byte) string for blob, tree and commit, returning lowercase SHA-1 hex of the kind, one ASCII space, the decimal byte length, one NUL and the unmodified body; and authenticate(kind, id string, body []byte) ([]byte, error), which returns the body only if the ID is valid and equals that digest. Define gitTreeEntry with string fields mode and id and gitTree with entries map[string]gitTreeEntry and order []string. Implement treeEntries(root string, read func(string) ([]byte, error), remaining *int) (gitTree, error) and verifyTreeLeaves(tree gitTree, read func(string) ([]byte, error), remaining *int) error. The caller initializes the shared object budget to 33554432 bytes for a full verification. Validate each tree ID before reading; reject read errors, bodies of 8388608 bytes or more, budget overruns and hash mismatches. Charge each tree visit, including repeated IDs. Parse consecutive mode, space, component, NUL and 20 raw ID byte records with no trailing partial record; modes are exactly 40000, 100644 and 100755, components are 1 to 255 bytes without slash, and IDs cannot be all zeroes. Require strict unsigned byte order within each tree, comparing directory components with an appended slash and file components as-is. Record both directories and files by full path, with no synthetic root entry, and record their order by visiting each directory's children immediately after recording the directory. Reject repeated full paths under ASCII case folding. Limit traversal to 4096 trees including the root and 50000 entries; root depth is zero, a tree at depth 64 must be empty, and deeper trees are rejected. Limit each full path to 4096 bytes and the sum of all recorded full path lengths, including separators, to 33554432 bytes independently of object bytes. Leaf verification walks order, skips directories, authenticates each distinct blob ID once, propagates read errors and charges the authenticated blob bytes to the same budget; exact budget exhaustion is allowed. Implement checkPath(path, mode string) error for the supported modes and editPath(path string) error. Paths use printable ASCII bytes 0x20 through 0x7e and at most 64 slash-separated components, with no empty component, dot, dot-dot or ASCII case variant of .git. For the single source root implementations/go/src/Maxxing/, every initial component matching the root under ASCII case folding must have exact spelling until the first nonmatching component, and every entry ending at such a root prefix must be a directory. Inside that root allow only direct regular files, either AGENTS.md or a name matching ^[A-Za-z0-9_][A-Za-z0-9_.-]*\\.go$ with at most 256 full path bytes. Only those .go paths are editable, including main.go but excluding any filename containing fixture under ASCII case folding. Implement commitBody(body []byte) (tree string, parents []string, message []byte, err error). Reject NUL anywhere and require the first double LF at byte offset 1 through 65536 inclusive. Require a tree line with a valid ID, then zero through 64 consecutive parent lines with valid IDs in input order, then lines beginning with author and committer respectively, each keyword followed by a space. Reject any later header line beginning with tree, parent, author or committer followed by a space; return all bytes after the separator unchanged. Implement trailerMatch(block []byte, expected map[string]string) (bool, error) on git interpret-trailers --parse --no-divider output. Empty input returns false without error; otherwise require valid UTF-8, no NUL, final LF and a first colon after a nonempty name followed by a space on each line. Ignore other names after framing validation. Recognize Goal-Id, Ambition-Id and Contract-Hash by ASCII case folding, but return true only for exactly one of each with exact key spelling and exact expected value in any order. Goal-Id and Ambition-Id values are 1 to 256 ASCII bytes, start alphanumeric and otherwise use alphanumeric, dot, underscore or hyphen; Contract-Hash is 64 lowercase hex digits. Missing, duplicate, misspelled or invalid recognized trailers and unequal values return false without error. Implement configOkay(data []byte) error on git config --null --list output: each NUL-terminated record is 1 to 1024 bytes excluding NUL, with a nonempty key, one LF and the value. Reject duplicate or unknown keys and require core.repositoryformatversion with 0 or 1 and core.bare with true. Allow only core.filemode, core.ignorecase and core.precomposeunicode with true or false, core.logallrefupdates with false and extensions.objectformat with sha1 as optional keys. Implement packedRefs(data []byte) (string, error) for at most 512 bytes with final LF, an optional first header beginning exactly # pack-refs with: followed by zero or more space-prefixed tokens peeled, fully-peeled or sorted and at most one trailing space, and at most one record of a valid ID followed by one space and refs/heads/main. Return an empty ID for a header-only file. Implement bucketName(name string) bool for info, pack or two lowercase hex digits and memberName(bucket, name string) bool for 38 lowercase hex digits in a hex bucket or pack- plus 40 lowercase hex digits plus .pack, .idx or .rev in pack; info admits no members. Implement patchArgs(before, after string) []string returning, in order, diff-tree -r -p --binary --full-index --no-renames --no-ext-diff --no-textconv --no-color --no-commit-id --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers before after --, with before and after replaced by their argument values. Pin every stated acceptance, rejection, ordering and boundary in the fixture, using in-memory inputs and readers that record calls, including known hashes and tampering for all three kinds, malformed tree records and root aliases, exact and exceeded limits, repeated subtree charging and blob deduplication, malformed and nonmatching trailers, configuration and packed-ref grammar, storage names and the full diff argument vector.",
+      "editableFiles": [
+        "implementations/go/src/Maxxing/git_objects.go",
+        "implementations/go/src/Maxxing/main.go"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-go-git-objects"
+          ],
+          "expectedOutput": "PASS GoGitObjectsFixture"
+        },
+        {
+          "args": [
+            "selfcheck"
+          ],
+          "expectedOutput": "selfcheck passed"
+        }
+      ]
+    }
+  ]
+}
