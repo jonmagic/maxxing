@@ -1,4 +1,14 @@
-const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | run-target BARE_REPO STATE MANIFEST SETTINGS | status BARE_REPO';
+const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | run BARE_REPO STATE MANIFEST | run-target BARE_REPO STATE MANIFEST SETTINGS | status BARE_REPO';
+
+async function run(args: readonly string[]): Promise<number> {
+  try {
+    const { runRepositoryLoop } = await import('./native_loop.ts');
+    return await runRepositoryLoop(args[1], args[2], args[3]);
+  } catch (error) {
+    console.error(`Loop failed: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
 
 async function runTarget(args: readonly string[]): Promise<number> {
   try {
@@ -46,6 +56,13 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       return 0;
     });
   }
+  if (args.length === 1 && args[0] === '--fixture-native-loop') {
+    return import('./native_loop_check.ts').then(async ({ validateLoopFixture }) => {
+      await validateLoopFixture();
+      console.log('PASS TypeScriptNativeLoop');
+      return 0;
+    });
+  }
   if (args.length === 1 && args[0] === '--fixture-native-scheduler') {
     return import('./native_scheduler_check.ts').then(({ validateSchedulerFixture }) => {
       validateSchedulerFixture();
@@ -87,6 +104,9 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       console.log('PASS TypeScriptNativeTargetQueue');
       return 0;
     });
+  }
+  if (args.length === 4 && args[0] === 'run') {
+    return run(args);
   }
   if (args.length === 5 && args[0] === 'run-target') {
     return runTarget(args);
