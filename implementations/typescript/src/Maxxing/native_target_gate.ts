@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readdirSync, symlinkSync, type Stats } from 'node:fs';
+import { lstatSync, mkdirSync, type Stats } from 'node:fs';
 import { posix } from 'node:path';
 import { runCommand, type CommandOptions, type CommandResult } from './native_command.ts';
 import type { TargetDependency, TargetSettings } from './native_target.ts';
@@ -6,15 +6,11 @@ import type { TargetDependency, TargetSettings } from './native_target.ts';
 type TargetGateFilesystem = {
   lstat(path: string): Pick<Stats, 'isDirectory'> | undefined;
   mkdir(path: string): void;
-  readdir(path: string): readonly string[];
-  symlink(from: string, path: string): void;
 };
 
 const filesystem: TargetGateFilesystem = {
   lstat: path => lstatSync(path, { throwIfNoEntry: false }),
   mkdir: mkdirSync,
-  readdir: readdirSync,
-  symlink: symlinkSync,
 };
 
 export type TargetGateOptions = {
@@ -41,13 +37,10 @@ function quote(dir: string): string {
   return `"${dir.replace(/[\\"]/g, '\\$&')}"`;
 }
 
-type TargetDependencyPlan = TargetDependency & { links(): readonly TargetDependency[] };
-
-export function planTargetDependencyLinks(
+function planTargetDependencyCopies(
   snapshot: string,
   dependencies: readonly TargetDependency[],
-  fs: Pick<TargetGateFilesystem, 'readdir'> = filesystem,
-): readonly TargetDependencyPlan[] {
+): readonly TargetDependency[] {
   const root = posix.resolve(snapshot);
   return dependencies.map(({ path, from }) => {
     if (posix.relative(root, from).split('/')[0] !== '..') {
@@ -56,26 +49,24 @@ export function planTargetDependencyLinks(
     const destination = posix.resolve(root, path);
     const relative = posix.relative(root, destination);
     if (relative === '' || relative.split('/')[0] === '..') {
-      throw new Error(`Target dependency link is not below snapshot: ${path}`);
+      throw new Error(`Target dependency copy is not below snapshot: ${path}`);
     }
-    return {
-      path: destination,
-      from,
-      // Read the source only after the destination has been checked.
-      links: () => fs.readdir(from)
-        .filter(name => !name.startsWith('.vite-temp') && !name.startsWith('.cache'))
-        .map(name => ({ path: posix.join(destination, name), from: posix.join(from, name) })),
-    };
+    return { path: destination, from };
   });
 }
 
-export function targetDependencyPolicy(dependencies: readonly TargetDependency[]): string {
-  return dependencies.map(({ from }) => `(allow file-read* (subpath ${quote(from)}))`).join('\n');
+function targetCommandOptions({ snapshotDir, tempDir, timeoutMs, maxOutputBytes }: TargetGateOptions): CommandOptions {
+  return {
+    cwd: snapshotDir,
+    env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', PWD: snapshotDir, TMPDIR: tempDir },
+    timeoutMs,
+    maxOutputBytes,
+  };
 }
 
-function linkTargetDependencies(options: TargetGateOptions): void {
-  const { snapshotDir, filesystem: fs = filesystem } = options;
-  for (const { path, links } of planTargetDependencyLinks(snapshotDir, options.settings.dependencies ?? [], fs)) {
+async function copyTargetDependencies(options: TargetGateOptions): Promise<void> {
+  const { snapshotDir, filesystem: fs = filesystem, runner = runCommand } = options;
+  for (const { path, from } of planTargetDependencyCopies(snapshotDir, options.settings.dependencies ?? [])) {
     const parents = posix.relative(snapshotDir, path).split('/').slice(0, -1);
     let parent = posix.resolve(snapshotDir);
     for (const segment of parents) {
@@ -84,10 +75,18 @@ function linkTargetDependencies(options: TargetGateOptions): void {
       if (!entry) fs.mkdir(parent);
       else if (!entry.isDirectory()) throw new Error(`Target dependency parent is not a directory: ${parent}`);
     }
-    if (fs.lstat(path)) throw new Error(`Target dependency link path is occupied: ${path}`);
-    const entries = links();
-    fs.mkdir(path);
-    for (const entry of entries) fs.symlink(entry.from, entry.path);
+    if (fs.lstat(path)) throw new Error(`Target dependency copy path is occupied: ${path}`);
+
+    const failure = `Target dependency copy failed: ${from} -> ${path}`;
+    let result: CommandResult;
+    try {
+      result = await runner(['/bin/cp', '-c', '-R', from, path], targetCommandOptions(options));
+    } catch (cause) {
+      throw new Error(failure, { cause });
+    }
+    if (result.termination !== 'exit' || result.code !== 0) {
+      throw new Error(`${failure} (${result.termination}, code ${result.code})`);
+    }
   }
 }
 
@@ -107,26 +106,19 @@ export function buildTargetGateInvocation(command: readonly string[], options: T
   commandOptions: CommandOptions;
   runner: typeof runCommand;
 } {
-  const { snapshotDir, tempDir, storeDir, stateDir, timeoutMs, maxOutputBytes } = options;
+  const { snapshotDir, tempDir, storeDir, stateDir } = options;
   const [program, ...args] = command;
   const executable = program.includes('/') && !posix.isAbsolute(program) ? posix.resolve(snapshotDir, program) : program;
-  const basePolicy = buildTargetGatePolicy(snapshotDir, tempDir, storeDir, stateDir);
-  const dependencyPolicy = targetDependencyPolicy(options.settings.dependencies ?? []);
-  const policy = dependencyPolicy ? `${basePolicy}\n${dependencyPolicy}` : basePolicy;
+  const policy = buildTargetGatePolicy(snapshotDir, tempDir, storeDir, stateDir);
   return {
     argv: ['/usr/bin/sandbox-exec', '-p', policy, executable, ...args],
-    commandOptions: {
-      cwd: snapshotDir,
-      env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', PWD: snapshotDir, TMPDIR: tempDir },
-      timeoutMs,
-      maxOutputBytes,
-    },
+    commandOptions: targetCommandOptions(options),
     runner: options.runner ?? runCommand,
   };
 }
 
 export async function runTargetGate(options: TargetGateOptions): Promise<TargetGateReceipt[]> {
-  linkTargetDependencies(options);
+  await copyTargetDependencies(options);
   const receipts: TargetGateReceipt[] = [];
   for (const phase of ['checks', 'health'] as const) {
     for (const command of options.settings[phase]) {

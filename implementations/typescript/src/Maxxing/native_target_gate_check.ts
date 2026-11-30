@@ -3,8 +3,7 @@ import { constants as bufferConstants } from 'node:buffer';
 import { posix } from 'node:path';
 import { runCommand, type CommandResult } from './native_command.ts';
 import {
-  buildTargetGateInvocation, buildTargetGatePolicy, planTargetDependencyLinks, runTargetGate,
-  targetDependencyPolicy, type TargetGateOptions,
+  buildTargetGateInvocation, buildTargetGatePolicy, runTargetGate, type TargetGateOptions,
 } from './native_target_gate.ts';
 
 export async function validateTargetGateFixture(): Promise<void> {
@@ -122,113 +121,120 @@ export async function validateTargetGateFixture(): Promise<void> {
   ];
   const nested = `${root}/vendor/nested`;
   const destinations = [`${nested}/z`, `${root}/vendor/a`];
-  const sourceEntries = new Map([
-    [dependencies[0].from, ['@scope', '.vite-temp', '.vite-temp-next', 'index.js', '.cache', '.cache-old', 'cache']],
-    [dependencies[1].from, ['.cache-only']],
-  ]);
-  const sourceFs = {
-    readdir: (from: string) => {
-      const names = sourceEntries.get(from);
-      assert.ok(names, `Unexpected source read: ${from}`);
-      return names;
-    },
-  };
-  const entryLinks = ['@scope', 'index.js', 'cache'].map(name => ({
-    path: `${destinations[0]}/${name}`, from: `${dependencies[0].from}${name}`,
-  }));
-  assert.deepEqual(planTargetDependencyLinks(root, [], sourceFs), []);
-  assert.equal(targetDependencyPolicy([]), '');
-  const plans = planTargetDependencyLinks(root, dependencies, sourceFs);
-  assert.deepEqual(plans.map(({ path, from }) => ({ path, from })),
-    destinations.map((path, index) => ({ path, from: dependencies[index].from })));
-  assert.deepEqual(plans.map(plan => plan.links()), [entryLinks, []]);
-  for (const from of [root, `${root}/`, `${root}//sdk/lib`]) {
-    assert.throws(() => planTargetDependencyLinks(root, [{ ...dependencies[0], from }]), /source is inside snapshot/);
-  }
-  for (const path of ['.', '../lib', '/elsewhere/lib']) {
-    assert.throws(() => planTargetDependencyLinks(root, [{ ...dependencies[0], path }]), /link is not below snapshot/);
-  }
-  const addition = [
-    String.raw`(allow file-read* (subpath "/preinstalled\\sdk\"one/"))`,
-    String.raw`(allow file-read* (subpath "/snapshot\\root\"dir-sibling/sdk"))`,
-  ].join('\n');
-  assert.equal(targetDependencyPolicy(dependencies), addition);
-
-  type Entry = { kind: 'directory' | 'file' } | { kind: 'link'; from: string };
-  const directory: Entry = { kind: 'directory' };
-  const dangling: Entry = { kind: 'link', from: '/missing/sdk' };
   const { branch, editable, protected: protectedPaths, checks, health } = options.settings;
-  const settingsWithDependencies = { branch, editable, protected: protectedPaths, checks, health,
-    get landing() { return options.settings.landing; }, dependencies };
-  const firstOperations = [
-    ['mkdir', nested],
-    ['readdir', dependencies[0].from],
-    ['mkdir', destinations[0]],
-    ...entryLinks.map(({ path, from }) => ['symlink', path, from]),
+  const settingsWithDependencies = (dependencies: NonNullable<TargetGateOptions['settings']['dependencies']>) => ({
+    branch, editable, protected: protectedPaths, checks, health,
+    get landing() { return options.settings.landing; },
+    dependencies,
+  });
+  const settings = settingsWithDependencies(dependencies);
+
+  for (const [dependency, error] of [
+    ...[root, `${root}/`, `${root}//sdk/lib`].map(from =>
+      [{ ...dependencies[0], from }, /source is inside snapshot/] as const),
+    ...['.', '../lib', '/elsewhere/lib'].map(path =>
+      [{ ...dependencies[0], path }, /copy is not below snapshot/] as const),
+  ]) {
+    await assert.rejects(runTargetGate({
+      ...options,
+      settings: settingsWithDependencies([dependencies[0], dependency]),
+      filesystem: {
+        lstat: () => assert.fail('Inspected snapshot before validating dependencies'),
+        mkdir: () => assert.fail('Created directory for invalid dependencies'),
+      },
+      runner: async () => assert.fail('Ran command for invalid dependencies'),
+    }), error);
+  }
+
+  type Entry = 'directory' | 'file' | 'link';
+  const occupiedError = /copy path is occupied/;
+  const scenarios: {
+    occupied?: readonly [string, Entry];
+    error?: RegExp;
+    failure?: Outcome | Error;
+    copies: number;
+    mkdir: boolean;
+  }[] = [
+    { copies: 2, mkdir: true },
+    ...(['file', 'directory', 'link'] as const).map(kind => ({
+      occupied: [destinations[0], kind] as const, error: occupiedError, copies: 0, mkdir: false,
+    })),
+    { occupied: [destinations[1], 'link'], error: occupiedError, copies: 1, mkdir: true },
+    { occupied: [nested, 'link'], error: /parent is not a directory/, copies: 0, mkdir: false },
+    ...failures.map((failure, index) => ({ failure, copies: index % 2 + 1, mkdir: true })),
   ];
-  const expectedOperations = [
-    ...firstOperations,
-    ['readdir', dependencies[1].from],
-    ['mkdir', destinations[1]],
-  ];
-  for (const [occupied, occupant, error, expected] of [
-    [undefined, undefined, undefined, expectedOperations],
-    [destinations[0], { kind: 'file' }, /link path is occupied/, []],
-    [destinations[0], directory, /link path is occupied/, []],
-    [destinations[0], dangling, /link path is occupied/, []],
-    [destinations[1], dangling, /link path is occupied/, firstOperations],
-    [nested, dangling, /parent is not a directory/, []],
-  ] as const) {
-    const entries = new Map<string, Entry>([[root, directory], [`${root}/vendor`, directory]]);
-    if (occupied && occupant) entries.set(occupied, occupant);
-    if (occupied === destinations[0]) entries.set(nested, directory);
-    const operations: string[][] = [];
-    function insert(path: string, entry: Entry): void {
-      assert.equal(entries.get(posix.dirname(path)), directory);
+  const copyArgv = dependencies.map(({ from }, index) => ['/bin/cp', '-c', '-R', from, destinations[index]]);
+  const timeoutMs = 5000;
+  const maxOutputBytes = 1024;
+  const output = { stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+  for (const { occupied, error, failure, copies, mkdir } of scenarios) {
+    const entries = new Map<string, Entry>([[root, 'directory'], [`${root}/vendor`, 'directory']]);
+    if (occupied) entries.set(...occupied);
+    if (occupied?.[0] === destinations[0]) entries.set(nested, 'directory');
+    const operations: (readonly string[])[] = [];
+    function insertDirectory(path: string): void {
+      assert.equal(entries.get(posix.dirname(path)), 'directory');
       assert.equal(entries.has(path), false, `Attempted to replace ${path}`);
-      entries.set(path, entry);
+      entries.set(path, 'directory');
     }
     let started = 0;
+    let completed = 0;
     const pending = runTargetGate({
-      ...options,
-      settings: settingsWithDependencies,
+      ...options, settings, timeoutMs, maxOutputBytes,
       filesystem: {
         lstat: path => {
           const entry = entries.get(path);
-          return entry && { isDirectory: () => entry.kind === 'directory' };
+          return entry && { isDirectory: () => entry === 'directory' };
         },
         mkdir: path => {
-          insert(path, directory);
+          insertDirectory(path);
           operations.push(['mkdir', path]);
         },
-        readdir: from => {
-          operations.push(['readdir', from]);
-          return sourceFs.readdir(from);
-        },
-        symlink: (from, path) => {
-          insert(path, { kind: 'link', from });
-          operations.push(['symlink', path, from]);
-        },
       },
-      runner: async argv => {
-        assert.equal(error, undefined, 'Command invoked despite an occupied path');
-        assert.deepEqual(operations, expected);
-        const expectedInvocation = expectedArgv(started++);
-        expectedInvocation[2] = `${policy}\n${addition}`;
-        assert.deepEqual(argv, expectedInvocation);
-        return { ...exited, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+      runner: async (argv, commandOptions) => {
+        const index = started++;
+        operations.push(argv);
+        assert.equal(index, completed, 'Runner calls must not overlap');
+        assert.deepEqual(commandOptions, expectedOptions(timeoutMs, maxOutputBytes));
+        if (index < copies) {
+          assert.deepEqual(argv, copyArgv[index]);
+          assert.equal(entries.get(posix.dirname(destinations[index])), 'directory');
+          assert.equal(entries.has(destinations[index]), false);
+          await Promise.resolve();
+          completed++;
+          if (index === copies - 1 && failure) {
+            if (failure instanceof Error) throw failure;
+            return { ...failure, ...output };
+          }
+          insertDirectory(destinations[index]);
+        } else {
+          assert.ok(!error && !failure, 'Check invoked after dependency setup failed');
+          assert.deepEqual(argv, expectedArgv(index - copies));
+          assert.ok(destinations.every(path => entries.get(path) === 'directory'));
+          completed++;
+        }
+        return { ...exited, ...output };
       },
     });
     if (error) {
       await assert.rejects(pending, error);
-      assert.equal(started, 0);
-      assert.equal(entries.get(occupied!), occupant);
+    } else if (failure) {
+      const index = copies - 1;
+      const message = `Target dependency copy failed: ${dependencies[index].from} -> ${destinations[index]}`;
+      await assert.rejects(pending, failure instanceof Error
+        ? { message, cause: failure }
+        : { message: `${message} (${failure.termination}, code ${failure.code})` });
     } else {
       const receipts = await pending;
       assert.deepEqual(receipts.map(({ command, termination, code }) => [command, termination, code]),
         commands.map(command => [command, 'exit', 0]));
-      assert.equal(started, commands.length);
     }
-    assert.deepEqual(operations, expected);
+    if (occupied) assert.equal(entries.get(occupied[0]), occupied[1]);
+    assert.deepEqual(operations, [
+      ...(mkdir ? [['mkdir', nested]] : []),
+      ...copyArgv.slice(0, copies),
+      ...(error || failure ? [] : commands.map((_, index) => expectedArgv(index))),
+    ]);
+    assert.equal(completed, started);
   }
 }
