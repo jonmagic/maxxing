@@ -3,12 +3,13 @@ import { constants } from 'node:fs';
 import { mkdir, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runCommand } from './native_command.ts';
+import { runCommand, type CommandOptions, type CommandResult } from './native_command.ts';
 
 type Route = { provider: 'openai' | 'copilot' | 'claude'; model: string; effort: string };
 type RecordValue = Record<string, unknown>;
 const outputCap = 1024 * 1024;
-const timeoutMs = 120000;
+const timeoutSeconds = 600;
+const timeoutMs = timeoutSeconds * 1000;
 const promptCaps = { openai: 48000, copilot: 72000 };
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const credentialNames = {
@@ -330,8 +331,20 @@ type InferenceSeams = {
   makeDirectory: (path: string) => Promise<void>;
   removeWorkspace: (path: string) => Promise<void>;
   readAnswer: (path: string) => Promise<Buffer>;
-  command: (...args: CommandArgs) => Promise<Pick<Awaited<ReturnType<typeof runCommand>>, 'termination' | 'code' | 'signal' | 'stdout'>>;
+  command: typeof runCommand;
 };
+
+function commandOptions(cwd: string, env: CommandOptions['env'], input: string): CommandOptions {
+  return { cwd, env, stdin: Buffer.from(input, 'utf8'), timeoutMs, maxOutputBytes: outputCap };
+}
+
+function commandFailure({ termination, code, signal }: CommandResult): string | null {
+  if (termination === 'timeout') return `timed out after ${timeoutSeconds} seconds`;
+  if (termination !== 'exit') return 'output over the byte limit';
+  if (signal !== null) return `killed by signal ${signal}`;
+  if (code === null) return 'invalid reply';
+  return code === 0 ? null : `exited with status ${code}`;
+}
 
 function inferenceWith(seams: InferenceSeams) {
   return async function runInference(route: Route, prompt: string): Promise<string> {
@@ -344,24 +357,25 @@ function inferenceWith(seams: InferenceSeams) {
       throw new Error('Inference prompt exceeds provider byte limit');
     }
     let workspace: string | undefined;
+    let failure: string | null = null;
     try {
       workspace = await seams.createWorkspace();
       const last = join(workspace, 'answer');
       let argv: string[];
-      let options: CommandArgs[1];
+      let options: CommandOptions;
       if (provider === 'claude') {
-        const { argv: claudeArgv, input, env, ...invocation } = claudeInvocation(model, prompt, workspace, seams.sourceEnv());
+        const { argv: claudeArgv, cwd, input, env } = claudeInvocation(model, prompt, workspace, seams.sourceEnv());
         argv = claudeArgv;
         const definedEnv = Object.fromEntries(Object.entries(env)
           .filter((entry): entry is [string, string] => entry[1] !== undefined));
-        options = { ...invocation, env: definedEnv, stdin: Buffer.from(input, 'utf8') };
+        options = commandOptions(cwd, definedEnv, input);
       } else {
         const home = join(workspace, 'home');
         const cache = join(workspace, 'cache');
         const temp = join(workspace, 'tmp');
         for (const directory of [home, cache, temp]) await seams.makeDirectory(directory);
         const env = providerEnvironment(provider, seams.sourceEnv(), home, cache, temp);
-        options = { cwd: workspace, env, stdin: Buffer.from(prompt, 'utf8'), timeoutMs, maxOutputBytes: outputCap };
+        options = commandOptions(workspace, env, prompt);
         if (provider === 'openai') {
           argv = ['codex', 'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
             '--skip-git-repo-check', '--sandbox', 'read-only', '--disable', 'shell_tool',
@@ -378,18 +392,20 @@ function inferenceWith(seams: InferenceSeams) {
         }
       }
       const result = await seams.command(argv, options);
-      requireReply(result.termination === 'exit' && result.code === 0 && result.signal === null);
+      failure = commandFailure(result);
+      requireReply(failure === null);
       const answer = provider === 'claude' ? parseClaudeReply(decoder.decode(result.stdout))
         : provider === 'openai' ? codexAnswer(result.stdout, await seams.readAnswer(last), model)
         : copilotAnswer(result.stdout, model);
       requireReply(answer !== null);
       for (const name of credentialNames[provider]) {
         const credential = options.env?.[name];
-        requireReply(!credential || !answer.includes(credential));
+        if (credential && answer.includes(credential)) failure = 'reply contained a credential';
+        requireReply(failure === null);
       }
       return answer;
     } catch {
-      throw new Error('Native inference failed');
+      throw new Error(`Native inference failed: ${provider} ${failure ?? 'invalid reply'}`);
     } finally {
       if (workspace !== undefined) {
         try {
@@ -549,6 +565,54 @@ export async function validateInferenceFixture(): Promise<void> {
     { type: 'item.completed', item: { type: 'command_execution', id: 'r', text: 'unsafe' } })),
   Buffer.from('answer'), model), /Invalid inference reply/);
   await validateClaudeFixture();
+  await validateInferenceFailures();
+}
+
+async function validateInferenceFailures(): Promise<void> {
+  const prompt = 'fixture-prompt-sentinel';
+  const stdout = 'fixture-stdout-sentinel';
+  const stderr = 'fixture-stderr-sentinel';
+  const env = 'fixture-environment-sentinel';
+  const credential = 'fixture-credential-sentinel';
+  const reply = (result: string) => Buffer.from(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result }));
+  const success: CommandResult = { termination: 'exit', code: 0, signal: null,
+    stdout: Buffer.from(stdout), stderr: Buffer.from(stderr) };
+  const cases: [Route['provider'], Partial<CommandResult>, string, boolean?][] = [
+    ['copilot', { termination: 'timeout', code: null, signal: 'SIGKILL' }, 'timed out after 600 seconds'],
+    ['openai', { code: 37 }, 'exited with status 37'],
+    ['claude', { code: null, signal: 'SIGTERM' }, 'killed by signal SIGTERM'],
+    ['copilot', { termination: 'output-limit', code: null, signal: 'SIGKILL' }, 'output over the byte limit'],
+    ['copilot', {}, 'invalid reply'],
+    ['claude', { stdout: reply(`${stdout} ${credential}`) }, 'reply contained a credential'],
+    ['claude', { stdout: reply(stdout) }, 'Native inference workspace cleanup failed', true],
+  ];
+  for (const [provider, result, reason, cleanupFails] of cases) {
+    const key = credentialNames[provider][0];
+    const calls: CommandOptions[] = [];
+    const infer = inferenceWith({
+      sourceEnv: () => ({ HOME: env, [key]: credential }),
+      createWorkspace: async () => '/fixture/work',
+      makeDirectory: async () => {},
+      removeWorkspace: async () => { if (cleanupFails) throw new Error(env); },
+      readAnswer: async () => assert.fail('Unexpected answer file'),
+      command: async (_argv, options) => {
+        calls.push(options);
+        return { ...success, ...result };
+      },
+    });
+    const expected = cleanupFails ? reason : `Native inference failed: ${provider} ${reason}`;
+    await assert.rejects(infer({ provider, model: 'fixture-model', effort: 'low' }, prompt), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, expected);
+      for (const sentinel of [prompt, stdout, stderr, env, credential]) assert.ok(!error.message.includes(sentinel));
+      return true;
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].timeoutMs, 600000);
+    assert.deepEqual(calls[0].stdin, Buffer.from(prompt));
+    assert.equal(calls[0].env?.HOME, env);
+    assert.equal(calls[0].env?.[key], credential);
+  }
 }
 
 async function validateClaudeFixture(): Promise<void> {
@@ -561,7 +625,7 @@ async function validateClaudeFixture(): Promise<void> {
   const parent = Object.freeze({ ...env, OPENAI_API_KEY: 'fake-openai', CODEX_API_KEY: 'fake-codex',
     COPILOT_GITHUB_TOKEN: 'fake-copilot', GH_TOKEN: 'fake-gh', EXTRA: 'ignored' });
   const prompt = ' \u00e9 prompt\n';
-  const limits = { timeoutMs: 120000, maxOutputBytes: 1048576 };
+  const limits = { timeoutMs: 600000, maxOutputBytes: 1048576 };
   assert.deepEqual(claudeInvocation(route.model, prompt, '/fixture/direct', parent), {
     argv, cwd: '/fixture/direct', input: prompt, env, ...limits,
   });
@@ -584,7 +648,7 @@ async function validateClaudeFixture(): Promise<void> {
     readAnswer: async () => assert.fail('Unexpected answer file for Claude'),
     command: async (...args) => {
       calls.push(args);
-      return { termination: 'exit', code: 0, signal: null, stdout: Buffer.from(stdout, 'utf8') };
+      return { termination: 'exit', code: 0, signal: null, stdout: Buffer.from(stdout, 'utf8'), stderr: Buffer.alloc(0) };
     },
   });
   const atLimit = '\u00e9'.repeat(36000);
@@ -614,14 +678,14 @@ async function validateClaudeFixture(): Promise<void> {
       .map(fields => JSON.stringify({ ...reply, ...fields }))];
   for (stdout of invalidReplies) {
     assert.equal(parseClaudeReply(stdout), null, stdout);
-    await assert.rejects(infer(route, prompt), /Native inference failed/);
+    await assert.rejects(infer(route, prompt), { message: 'Native inference failed: claude invalid reply' });
   }
   sourceEnv = parent;
   for (const credential of [env.ANTHROPIC_API_KEY, env.CLAUDE_CODE_OAUTH_TOKEN]) {
     const result = `Answer contains ${credential}.`;
     stdout = JSON.stringify({ ...reply, result });
     assert.equal(parseClaudeReply(stdout), result);
-    await assert.rejects(infer(route, prompt), /Native inference failed/);
+    await assert.rejects(infer(route, prompt), { message: 'Native inference failed: claude reply contained a credential' });
   }
   assert.equal(calls.length, 4 + invalidReplies.length);
   assert.deepEqual(removed, calls.map(([, options]) => options.cwd));
