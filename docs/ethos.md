@@ -1,6 +1,6 @@
 # Maxxing's ethos
 
-We want a software engine that keeps making verified progress and is easy to approach and reach. A new contributor should be able to run a small example, follow the evidence, and ask for help. The engine should keep doing useful work when a provider or another goal is waiting.
+We want a software engine that keeps making verified progress and is easy to approach and reach. [Why Maxxing](why.md) explains the goals; this page covers how we work toward them. A new contributor should be able to run a small example, follow the evidence, and ask for help. The engine should keep doing useful work when a provider or another goal is waiting.
 
 ## How we work
 
