@@ -37,6 +37,7 @@ The v1 handoffs start with C#. Each later implementation is bootstrapped by its 
 - [Follow the guide refresh](docs/guide-refresh.md). See what the updated guide asks each runner to prove and which changes have landed.
 - [Keep a repository moving](implementations/typescript/README.md#keep-a-repository-moving). Give the native TypeScript loop a queue or an objective and use `--watch` to keep it working.
 - [Watch native runs](dashboard/README.md). A read-only dashboard shows each target's goals and recent landings directly from engine state and Git.
+- [Read why Maxxing exists](docs/why.md). It explains the goals behind the design, why there are several languages, and which goals are proven today.
 - [Read the ethos](docs/ethos.md). It explains what we mean by working continuously, being approachable, and staying reachable when something fails.
 - [Open an issue](https://github.com/jonmagic/maxxing/issues/new) if you have a question or get stuck. Tell us which language you tried, the command you ran, and the output you saw. Questions and fixes to the walkthrough are welcome.
 
