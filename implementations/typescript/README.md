@@ -1,12 +1,14 @@
 # TypeScript implementation
 
-Run the entry point from the repository root on macOS with the Command Line Tools and Node's native TypeScript support. The pilot used Homebrew Node 26.
+Run the entry point from the repository root on Apple Silicon macOS with Xcode Command Line Tools, Homebrew Node 26, `sandbox-exec`, and `hdiutil`.
 
 ```sh
 node --no-addons implementations/typescript/src/Maxxing/main.ts selfcheck
 ```
 
-Look for `selfcheck passed`. Run the syntax verifier below when changing TypeScript source.
+Look for `selfcheck passed`. The selfcheck uses temporary Git repositories and local fixture providers, so it needs no AI account. It lands a one-file change through the real queue, confirms that malformed and negative reviews leave `main` in place, and replays after an abrupt shutdown and after removing local state. The queue's nested health check runs only the small Git fixture inside its sandbox.
+
+Run the syntax verifier below when changing TypeScript source.
 
 ```sh
 node --no-addons --experimental-vm-modules --input-type=module -e '
@@ -51,4 +53,4 @@ Look for one line in the form `main <commit-id>`.
 
 ## Bootstrapping history
 
-Ruby landed the [TypeScript entry point](goals/bootstrap.json) at `610fa2a` and the [native engine](goals/engine.json) at `ecbc7f8`. The native TypeScript queue landed its own [help alias](goals/self-host.json) at `9335629` with sandboxed checks, independent review, and a fresh health check. The rebuilt runner replayed the goal with the branch still at that commit. The [Go bootstrap queue](goals/go-handoff.json) records the earlier handoff. The current Go state work starts with [storage admission and locking](../go/goals/state-lock.json), then moves to [the ledger and attempt receipts](../go/goals/state-followups.json).
+Ruby landed the [TypeScript entry point](goals/bootstrap.json) at `610fa2a` and the [native engine](goals/engine.json) at `ecbc7f8`. The native TypeScript queue landed its own [help alias](goals/self-host.json) at `9335629` with sandboxed checks, independent review, and a fresh health check. The rebuilt runner replayed the goal with the branch still at that commit. The [Go bootstrap queue](goals/go-handoff.json) records the earlier handoff. TypeScript subsequently landed Go's [storage admission and locking](../go/goals/state-lock.json), then [the ledger and attempt receipts](../go/goals/state-followups.json).

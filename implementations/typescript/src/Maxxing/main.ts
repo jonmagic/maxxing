@@ -58,7 +58,7 @@ function runGit(directory: string, args: string[]): Buffer {
   return result.stdout;
 }
 
-function selfcheck(): void {
+function checkLocalGit(): void {
   const directory = mkdtempSync(join(realpathSync(tmpdir()), 'maxxing-typescript-'));
   try {
     const file = 'fixture.txt';
@@ -79,7 +79,6 @@ function selfcheck(): void {
     rmSync(directory, { recursive: true });
   }
   console.log('PASS TypeScriptGitFixture');
-  console.log('selfcheck passed');
 }
 
 async function main(args: string[]): Promise<number> {
@@ -168,9 +167,20 @@ async function main(args: string[]): Promise<number> {
           console.error(`native Git fixture failed: ${error instanceof Error ? error.message : String(error)}`);
           return 1;
         }
+      case '--fixture-trusted-health':
+        try {
+          checkLocalGit();
+          return 0;
+        } catch (error) {
+          console.error(`Git fixture failed: ${error instanceof Error ? error.message : String(error)}`);
+          return 1;
+        }
       case 'selfcheck':
         try {
-          selfcheck();
+          checkLocalGit();
+          const { verifyQueue } = await import('./queue_fixture.ts');
+          await verifyQueue();
+          console.log('selfcheck passed');
           return 0;
         } catch (error) {
           console.error(`selfcheck failed: ${error instanceof Error ? error.message : String(error)}`);
