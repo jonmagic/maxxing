@@ -63,7 +63,8 @@ export function ensureTarget(lane: Lane): [target: string, head: string] {
   });
   execFileSync('git', [
     '-C', target, '-c', 'maintenance.auto=false', 'fetch', '-q', '--no-tags', '--no-write-fetch-head',
-    lane.repo, 'refs/heads/main:refs/heads/main',
+    // Seed from the checked-out branch, which for another repository's lane is a working branch.
+    lane.repo, `${git(lane, ['rev-parse', 'HEAD'])}:refs/heads/main`,
   ], { stdio: 'inherit', maxBuffer });
   lane.status.target = target;
   lane.status.targets = number;
