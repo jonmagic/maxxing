@@ -121,13 +121,27 @@ export async function validateTargetGateFixture(): Promise<void> {
     { path: 'vendor/a', from: `${root}-sibling/sdk` },
   ];
   const nested = `${root}/vendor/nested`;
-  const links = [
-    { path: `${nested}/z`, from: dependencies[0].from },
-    { path: `${root}/vendor/a`, from: dependencies[1].from },
-  ];
-  assert.deepEqual(planTargetDependencyLinks(root, []), []);
+  const destinations = [`${nested}/z`, `${root}/vendor/a`];
+  const sourceEntries = new Map([
+    [dependencies[0].from, ['@scope', '.vite-temp', '.vite-temp-next', 'index.js', '.cache', '.cache-old', 'cache']],
+    [dependencies[1].from, ['.cache-only']],
+  ]);
+  const sourceFs = {
+    readdir: (from: string) => {
+      const names = sourceEntries.get(from);
+      assert.ok(names, `Unexpected source read: ${from}`);
+      return names;
+    },
+  };
+  const entryLinks = ['@scope', 'index.js', 'cache'].map(name => ({
+    path: `${destinations[0]}/${name}`, from: `${dependencies[0].from}${name}`,
+  }));
+  assert.deepEqual(planTargetDependencyLinks(root, [], sourceFs), []);
   assert.equal(targetDependencyPolicy([]), '');
-  assert.deepEqual(planTargetDependencyLinks(root, dependencies), links);
+  const plans = planTargetDependencyLinks(root, dependencies, sourceFs);
+  assert.deepEqual(plans.map(({ path, from }) => ({ path, from })),
+    destinations.map((path, index) => ({ path, from: dependencies[index].from })));
+  assert.deepEqual(plans.map(plan => plan.links()), [entryLinks, []]);
   for (const from of [root, `${root}/`, `${root}//sdk/lib`]) {
     assert.throws(() => planTargetDependencyLinks(root, [{ ...dependencies[0], from }]), /source is inside snapshot/);
   }
@@ -146,22 +160,29 @@ export async function validateTargetGateFixture(): Promise<void> {
   const { branch, editable, protected: protectedPaths, checks, health } = options.settings;
   const settingsWithDependencies = { branch, editable, protected: protectedPaths, checks, health,
     get landing() { return options.settings.landing; }, dependencies };
-  const expectedChanges = [
+  const firstOperations = [
     ['mkdir', nested],
-    ...links.map(({ path, from }) => ['symlink', path, from]),
+    ['readdir', dependencies[0].from],
+    ['mkdir', destinations[0]],
+    ...entryLinks.map(({ path, from }) => ['symlink', path, from]),
   ];
-  for (const [occupied, occupant, error] of [
-    [undefined, undefined, undefined],
-    [links[0].path, { kind: 'file' }, /link path is occupied/],
-    [links[0].path, directory, /link path is occupied/],
-    [links[0].path, dangling, /link path is occupied/],
-    [links[1].path, dangling, /link path is occupied/],
-    [nested, dangling, /parent is not a directory/],
+  const expectedOperations = [
+    ...firstOperations,
+    ['readdir', dependencies[1].from],
+    ['mkdir', destinations[1]],
+  ];
+  for (const [occupied, occupant, error, expected] of [
+    [undefined, undefined, undefined, expectedOperations],
+    [destinations[0], { kind: 'file' }, /link path is occupied/, []],
+    [destinations[0], directory, /link path is occupied/, []],
+    [destinations[0], dangling, /link path is occupied/, []],
+    [destinations[1], dangling, /link path is occupied/, firstOperations],
+    [nested, dangling, /parent is not a directory/, []],
   ] as const) {
     const entries = new Map<string, Entry>([[root, directory], [`${root}/vendor`, directory]]);
     if (occupied && occupant) entries.set(occupied, occupant);
-    if (occupied === links[0].path) entries.set(nested, directory);
-    const changes: string[][] = [];
+    if (occupied === destinations[0]) entries.set(nested, directory);
+    const operations: string[][] = [];
     function insert(path: string, entry: Entry): void {
       assert.equal(entries.get(posix.dirname(path)), directory);
       assert.equal(entries.has(path), false, `Attempted to replace ${path}`);
@@ -178,19 +199,23 @@ export async function validateTargetGateFixture(): Promise<void> {
         },
         mkdir: path => {
           insert(path, directory);
-          changes.push(['mkdir', path]);
+          operations.push(['mkdir', path]);
+        },
+        readdir: from => {
+          operations.push(['readdir', from]);
+          return sourceFs.readdir(from);
         },
         symlink: (from, path) => {
           insert(path, { kind: 'link', from });
-          changes.push(['symlink', path, from]);
+          operations.push(['symlink', path, from]);
         },
       },
       runner: async argv => {
         assert.equal(error, undefined, 'Command invoked despite an occupied path');
-        assert.deepEqual(changes, expectedChanges);
-        const expected = expectedArgv(started++);
-        expected[2] = `${policy}\n${addition}`;
-        assert.deepEqual(argv, expected);
+        assert.deepEqual(operations, expected);
+        const expectedInvocation = expectedArgv(started++);
+        expectedInvocation[2] = `${policy}\n${addition}`;
+        assert.deepEqual(argv, expectedInvocation);
         return { ...exited, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
       },
     });
@@ -199,8 +224,11 @@ export async function validateTargetGateFixture(): Promise<void> {
       assert.equal(started, 0);
       assert.equal(entries.get(occupied!), occupant);
     } else {
-      await pending;
+      const receipts = await pending;
+      assert.deepEqual(receipts.map(({ command, termination, code }) => [command, termination, code]),
+        commands.map(command => [command, 'exit', 0]));
       assert.equal(started, commands.length);
     }
+    assert.deepEqual(operations, expected);
   }
 }

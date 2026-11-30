@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, symlinkSync, type Stats } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, symlinkSync, type Stats } from 'node:fs';
 import { posix } from 'node:path';
 import { runCommand, type CommandOptions, type CommandResult } from './native_command.ts';
 import type { TargetDependency, TargetSettings } from './native_target.ts';
@@ -6,12 +6,14 @@ import type { TargetDependency, TargetSettings } from './native_target.ts';
 type TargetGateFilesystem = {
   lstat(path: string): Pick<Stats, 'isDirectory'> | undefined;
   mkdir(path: string): void;
+  readdir(path: string): readonly string[];
   symlink(from: string, path: string): void;
 };
 
 const filesystem: TargetGateFilesystem = {
   lstat: path => lstatSync(path, { throwIfNoEntry: false }),
   mkdir: mkdirSync,
+  readdir: readdirSync,
   symlink: symlinkSync,
 };
 
@@ -39,7 +41,13 @@ function quote(dir: string): string {
   return `"${dir.replace(/[\\"]/g, '\\$&')}"`;
 }
 
-export function planTargetDependencyLinks(snapshot: string, dependencies: readonly TargetDependency[]): readonly TargetDependency[] {
+type TargetDependencyPlan = TargetDependency & { links(): readonly TargetDependency[] };
+
+export function planTargetDependencyLinks(
+  snapshot: string,
+  dependencies: readonly TargetDependency[],
+  fs: Pick<TargetGateFilesystem, 'readdir'> = filesystem,
+): readonly TargetDependencyPlan[] {
   const root = posix.resolve(snapshot);
   return dependencies.map(({ path, from }) => {
     if (posix.relative(root, from).split('/')[0] !== '..') {
@@ -50,7 +58,14 @@ export function planTargetDependencyLinks(snapshot: string, dependencies: readon
     if (relative === '' || relative.split('/')[0] === '..') {
       throw new Error(`Target dependency link is not below snapshot: ${path}`);
     }
-    return { path: destination, from };
+    return {
+      path: destination,
+      from,
+      // Read the source only after the destination has been checked.
+      links: () => fs.readdir(from)
+        .filter(name => !name.startsWith('.vite-temp') && !name.startsWith('.cache'))
+        .map(name => ({ path: posix.join(destination, name), from: posix.join(from, name) })),
+    };
   });
 }
 
@@ -60,7 +75,7 @@ export function targetDependencyPolicy(dependencies: readonly TargetDependency[]
 
 function linkTargetDependencies(options: TargetGateOptions): void {
   const { snapshotDir, filesystem: fs = filesystem } = options;
-  for (const { path, from } of planTargetDependencyLinks(snapshotDir, options.settings.dependencies ?? [])) {
+  for (const { path, links } of planTargetDependencyLinks(snapshotDir, options.settings.dependencies ?? [], fs)) {
     const parents = posix.relative(snapshotDir, path).split('/').slice(0, -1);
     let parent = posix.resolve(snapshotDir);
     for (const segment of parents) {
@@ -70,7 +85,9 @@ function linkTargetDependencies(options: TargetGateOptions): void {
       else if (!entry.isDirectory()) throw new Error(`Target dependency parent is not a directory: ${parent}`);
     }
     if (fs.lstat(path)) throw new Error(`Target dependency link path is occupied: ${path}`);
-    fs.symlink(from, path);
+    const entries = links();
+    fs.mkdir(path);
+    for (const entry of entries) fs.symlink(entry.from, entry.path);
   }
 }
 
