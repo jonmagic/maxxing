@@ -45,12 +45,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			return writeOutput(stdout, stderr, "PASS GoReviewFixture\n")
-		case "--fixture-go-planner":
-			if err := goPlannerFixture(); err != nil {
-				fmt.Fprintf(stderr, "GoPlannerFixture: %v\n", err)
-				return 1
-			}
-			return writeOutput(stdout, stderr, "PASS GoPlannerFixture\n")
 		case "--fixture-go-inference":
 			if err := goInferenceFixture(); err != nil {
 				fmt.Fprintf(stderr, "GoInferenceFixture: %v\n", err)
@@ -69,6 +63,24 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			return writeOutput(stdout, stderr, "PASS GoContractsFixture\n")
+		case "--fixture-go-planner":
+			if err := goPlannerFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoPlannerFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoPlannerFixture\n")
+		case "--fixture-go-gate":
+			if err := goGateFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoGateFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoGateFixture\n")
+		case gateHealthArg:
+			if err := goHealthFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoHealthFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, gateHealthLine)
 		case "--fixture-go-gate-policy":
 			if err := goGatePolicyFixture(); err != nil {
 				fmt.Fprintf(stderr, "GoGatePolicyFixture: %v\n", err)
