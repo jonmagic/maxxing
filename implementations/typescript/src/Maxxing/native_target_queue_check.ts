@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
-import { reviewPrompt } from './native_review.ts';
 import { parseTargetSettings } from './native_target.ts';
 import type { TargetGoal } from './native_target_manifest.ts';
 import { checkoutTargetTree, runTargetQueue } from './native_target_queue.ts';
@@ -30,7 +29,8 @@ export async function validateTargetQueueFixture(): Promise<void> {
   const openAiBuilder = { provider: 'openai', model: 'openai-builder', effort: 'low' } as const;
   const copilotBuilder = { provider: 'copilot', model: 'copilot-builder', effort: 'low' } as const;
   const copilotReviewer = { provider: 'copilot', model: 'copilot-reviewer', effort: 'low' } as const;
-  const diff = Buffer.from('pinned target diff\n');
+  const textDiff = Buffer.from('pinned target diff\n');
+  const binaryDiff = Buffer.from('pinned target diff\xff\n', 'latin1');
   const prefix = ['read:settings', 'parse:settings', 'read:manifest', 'parse:manifest', 'storage', 'state'];
   const blobs = [
     [Buffer.from('unrelated\\file.txt'), '5'.repeat(40), Buffer.from('backslash\n'), 1],
@@ -53,17 +53,36 @@ export async function validateTargetQueueFixture(): Promise<void> {
     ...linkBlobs.flatMap(([name, oid]) => [Buffer.from(`120000 blob ${oid}\t`), name, nul]),
   ]);
   const unsafeLink = /Unsafe staged target symlink/;
+  const padding = 'p'.repeat(24 * 1024);
+  const exactTail = '\ufeff' + '\u00e9'.repeat(2046) + '!';
+  const splitTail = 'z'.repeat(4094);
+  const asciiTail = 'y'.repeat(4096);
+  const aligned = [Buffer.from(padding + exactTail), exactTail, true] as const;
+  const split = [Buffer.from(padding + '\u{1f642}' + splitTail), splitTail, true] as const;
+  const outputCases = [
+    ['land', 'checks', 0, 'stdout', aligned],
+    ['land', 'checks', 1, 'stderr', split],
+    ['land', 'health', 0, 'stderr', split],
+    ['fallback', 'checks', 1, 'stderr', split],
+    ['moved', 'checks', 0, 'stdout', [Buffer.from(padding + asciiTail), asciiTail, true]],
+    ['health', 'checks', 1, 'stderr', [Buffer.from(asciiTail), asciiTail, false]],
+  ] as const;
+  const largeStream = [Buffer.alloc(4096, 1), '\x01'.repeat(4096), false] as const;
 
   for (const [scenario, error, refusedTarget] of [
     ['land', null], ['replay', null], ['pr', /landing mode pr/],
     ['gate', /Target checks/], ['reject', /Review rejected.*fixture defect/], ['health', /Target health/],
     ['moved', /stale main/], ['stage-race', /differs from pinned base/], ['fallback', null],
+    ['oversized', { message: 'Review evidence exceeds the reviewer limit' }],
+    ['oversized-diff', { message: 'Review evidence exceeds the reviewer limit' }],
     ['empty-link', unsafeLink, ''], ['absolute-link', unsafeLink, '/unrelated-asset.bin'],
     ['nul-link', unsafeLink, '../unrelated\0file.txt'], ['escaping-link', unsafeLink, '.././../tree-sibling/file'],
     ['escaping-through-link', unsafeLink, 'alias/../tree-sibling/file'],
     ['escaping-through-case-alias', unsafeLink, 'ALIAS/../tree-sibling/file'],
   ] as const) {
     const didLand = scenario === 'land' || scenario === 'fallback';
+    const diff = scenario === 'land' ? binaryDiff : scenario === 'oversized-diff' ?
+      Buffer.concat([binaryDiff, Buffer.alloc(54_000, 0x61)]) : textDiff;
     const calls: string[] = [];
     const receipts = new Map<string, Buffer>();
     const settingsBytes = Buffer.from(JSON.stringify({
@@ -80,6 +99,15 @@ export async function validateTargetQueueFixture(): Promise<void> {
     let attempts = 0;
     let scratchCount = 0;
     let pins = 0;
+    function outputs(phase: 'checks' | 'health', i: number) {
+      if (phase === 'checks' && scenario === 'oversized') return [largeStream, largeStream] as const;
+      const sample = outputCases.find(([name, kind, index]) => name === scenario && kind === phase && index === i);
+      return [
+        sample?.[3] === 'stdout' ? sample[4] : [Buffer.from([0, 255]), '\0\ufffd', false],
+        sample?.[3] === 'stderr' ? sample[4] : [Buffer.from(`stderr-${i}`), `stderr-${i}`, false],
+      ] as const;
+    }
+
     const run = () => runTargetQueue('bare', 'state', 'manifest', 'settings', {
       read(path) {
         calls.push(`read:${path}`);
@@ -256,7 +284,20 @@ export async function validateTargetQueueFixture(): Promise<void> {
       async infer(route, prompt) {
         if (route === copilotReviewer) {
           calls.push('reviewer');
-          assert.equal(prompt, reviewPrompt(JSON.stringify(goal), base, tree, diff, receipt('gate.json')));
+          const evidence = {
+            results: settings.checks.map((args, i) => {
+              const [[stdout, stdoutText, stdoutTruncated], [stderr, stderrText, stderrTruncated]] = outputs('checks', i);
+              return {
+                kind: 'check', args, passed: true, termination: 'exit', exitCode: 0, signal: null,
+                stdout: stdoutText, stdoutTruncated, stdoutOriginalBytes: stdout.length,
+                stderr: stderrText, stderrTruncated, stderrOriginalBytes: stderr.length,
+              };
+            }),
+          };
+          const diffEncoding = scenario === 'land' ? 'base64' : 'utf8';
+          assert.deepEqual(JSON.parse(prompt.slice(prompt.indexOf('\n') + 1)), {
+            goal, base, tree, diffEncoding, diff: diff.toString(diffEncoding), gate: evidence,
+          });
           return rawReview;
         }
         calls.push(`builder:${route.provider}`);
@@ -291,10 +332,10 @@ export async function validateTargetQueueFixture(): Promise<void> {
         assert.equal(options.tempDir, join(options.snapshotDir, '..', 'tmp'));
         if (scenario === 'moved' && phase === 'health') branch = external;
         const fail = scenario === (phase === 'checks' ? 'gate' : 'health');
-        return options.settings[phase].map((command, i) => ({
-          command, termination: 'exit', code: fail && i === 1 ? 7 : 0,
-          stdout: Buffer.from([0, 255]), stderr: Buffer.from(`stderr-${i}`),
-        }));
+        return options.settings[phase].map((command, i) => {
+          const [[stdout], [stderr]] = outputs(phase, i);
+          return { command, termination: 'exit', code: fail && i === 1 ? 7 : 0, stdout, stderr };
+        });
       },
     });
 
@@ -314,7 +355,8 @@ export async function validateTargetQueueFixture(): Promise<void> {
     }
     const reachedCheckout = scenario !== 'stage-race';
     const reachedChecks = reachedCheckout && refusedTarget === undefined;
-    const reachedReview = reachedChecks && scenario !== 'gate';
+    const reachedDiff = reachedChecks && scenario !== 'gate';
+    const reachedReview = reachedDiff && scenario !== 'oversized' && scenario !== 'oversized-diff';
     const reachedHealth = reachedReview && scenario !== 'reject';
     assert.deepEqual(calls, [
       ...prefix, ...(scenario === 'land' ? ['pin', `trailers:${earlier.id}`] : []),
@@ -323,12 +365,13 @@ export async function validateTargetQueueFixture(): Promise<void> {
       scenario === 'land' ? 'builder:openai' : 'builder:copilot', 'stage', 'pin-stage',
       ...(reachedCheckout ? ['checkout'] : []),
       ...(reachedChecks ? ['temp', 'checks', 'gate.json'] : []),
-      ...(reachedReview ? ['diff', 'candidate.diff', 'reviewer', 'review.json'] : []),
+      ...(reachedDiff ? ['diff', 'candidate.diff'] : []),
+      ...(reachedReview ? ['reviewer', 'review.json'] : []),
       ...(reachedHealth ? ['checkout', 'temp', 'health', 'health.json'] : []),
       ...(didLand || scenario === 'moved' ? ['commit', 'cas:main'] : []),
       ...(didLand ? ['pin', `trailers:${later.id}`] : []),
     ]);
-    assert.equal(receipts.size, Number(reachedChecks) + 2 * Number(reachedReview) + Number(reachedHealth));
+    assert.equal(receipts.size, Number(reachedChecks) + Number(reachedDiff) + Number(reachedReview) + Number(reachedHealth));
     for (const [reached, phase, kind, name] of [
       [reachedChecks, 'checks', 'check', 'gate.json'],
       [reachedHealth, 'health', 'health', 'health.json'],
@@ -337,16 +380,15 @@ export async function validateTargetQueueFixture(): Promise<void> {
       assert.deepEqual(JSON.parse(receipt(name)), {
         results: settings[phase].map((args, i) => {
           const passed = i !== 1 || scenario !== (phase === 'checks' ? 'gate' : 'health');
+          const [[stdout], [stderr]] = outputs(phase, i);
           return {
             kind, args, passed, termination: 'exit', exitCode: passed ? 0 : 7, signal: null,
-            stdout: 'AP8=', stderr: Buffer.from(`stderr-${i}`).toString('base64'),
+            stdout: stdout.toString('base64'), stderr: stderr.toString('base64'),
           };
         }),
       });
     }
-    if (reachedReview) {
-      assert.equal(receipt('candidate.diff'), diff.toString('utf8'));
-      assert.equal(receipt('review.json'), rawReview);
-    }
+    if (reachedDiff) assert.deepEqual(receipts.get(`attempt-${attempts}/candidate.diff`), diff);
+    if (reachedReview) assert.equal(receipt('review.json'), rawReview);
   }
 }
