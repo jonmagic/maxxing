@@ -33,6 +33,7 @@ type PlannerIO = StateIO & {
   ambitionId?: string;
   reviewer: Parameters<typeof runInference>[0];
   manifestGoals: readonly GoalContract[];
+  regressionChecks?: GoalContract['checks'];
   readTip(): string | Promise<string>;
   readTree(request: ReturnType<typeof plannerTreeRequest>): PlannerTreeResult | Promise<PlannerTreeResult>;
   readObjective(): string | undefined;
@@ -94,11 +95,36 @@ export function parkedFriction(state: FailureState): ReadonlyArray<Readonly<{ id
   return Object.entries(state).filter(([, { count }]) => count >= 2).map(([id, { reason }]) => ({ id, reason }));
 }
 
+function readRegressionChecks(value: unknown): GoalContract['checks'] {
+  const invalid = (): never => { throw new Error('Invalid loop manifest regressionChecks'); };
+  if (!Array.isArray(value)) return invalid();
+  const checks = Array.from(value, (entry: unknown) => {
+    if (!isRecord(entry) || Reflect.ownKeys(entry).length !== 2 ||
+        !Object.hasOwn(entry, 'args') || !Object.hasOwn(entry, 'expectedOutput') ||
+        !Array.isArray(entry.args) || typeof entry.expectedOutput !== 'string') return invalid();
+    const args = Array.from(entry.args, (arg: unknown) => typeof arg === 'string' ? arg : invalid());
+    return { args, expectedOutput: entry.expectedOutput };
+  });
+  // Use the queue parser as the authority for goal-check limits.
+  return parseQueue(Buffer.from(JSON.stringify({
+    openAiCallsPerDay: 2,
+    openAiBuilder: { provider: 'openai', model: 'gpt-5.3-codex', effort: 'medium' },
+    copilotBuilder: { provider: 'copilot', model: 'gpt-5.2-codex', effort: 'medium' },
+    copilotReviewer: { provider: 'copilot', model: 'gpt-5.3-codex', effort: 'medium' },
+    goals: [{
+      id: 'loop-regression-checks', ambitionId: 'guide-refresh', title: 'Regression checks',
+      body: 'Validate regression checks', language: 'typescript',
+      editableFiles: [sourceProfiles.typescript.root + 'native_loop.ts'], contextFiles: [], checks,
+    }],
+  }))).goals[0].checks;
+}
+
 export function splitLoopManifest(input: unknown) {
   if (!isRecord(input) || !Array.isArray(input.goals)) {
     throw new Error('Loop manifest requires a goals array');
   }
-  const { objective: value, ...queue } = input;
+  const { objective: value, regressionChecks: rawChecks, ...queue } = input;
+  const regressionChecks = Object.hasOwn(input, 'regressionChecks') ? readRegressionChecks(rawChecks) : undefined;
   let objective: string | undefined;
   if (Object.hasOwn(input, 'objective')) {
     if (typeof value !== 'string' || value.trim() === '') {
@@ -130,7 +156,10 @@ export function splitLoopManifest(input: unknown) {
       if (!ids.has(dependency)) throw new Error(`Unknown dependency ${dependency} for ${goal.id}`);
     }
   }
-  return { goals, objective, queue: { ...queue, goals: queueGoals } };
+  return {
+    goals, objective, queue: { ...queue, goals: queueGoals },
+    ...(regressionChecks === undefined ? {} : { regressionChecks }),
+  };
 }
 
 export function singleGoalManifest(queue: { goals: readonly Fields[] }, id: string): string {
@@ -183,10 +212,26 @@ export function hasInvalidExpectedOutput(checks: GoalContract['checks']): boolea
   return checks.some(({ expectedOutput }) => expectedOutput === '' || Buffer.byteLength(expectedOutput, 'utf8') > 200);
 }
 
-function admittedContract(proposal: ProposedGoal, ambitionId: string): GoalContract {
+export function mergeRegressionChecks(
+  checks: GoalContract['checks'], regressionChecks: GoalContract['checks'],
+): GoalContract['checks'] {
+  const merged = [...checks];
+  for (const check of regressionChecks) {
+    if (!merged.some(({ args, expectedOutput }) => expectedOutput === check.expectedOutput &&
+        args.length === check.args.length && args.every((arg, i) => arg === check.args[i]))) merged.push(check);
+  }
+  return merged;
+}
+
+function admittedContract(
+  proposal: ProposedGoal, ambitionId: string, regressionChecks: GoalContract['checks'],
+): GoalContract {
   const { id, title, acceptance, nonGoals, whyNow, editableFiles, checks } = proposal;
   const body = `Acceptance: ${acceptance}\n\nNon-goals:\n${nonGoals.map(item => `- ${item}`).join('\n')}\n\nWhy now: ${whyNow}`;
-  return { id, ambitionId, title, body, language: 'typescript', editableFiles, contextFiles: [], checks };
+  return {
+    id, ambitionId, title, body, language: 'typescript', editableFiles, contextFiles: [],
+    checks: mergeRegressionChecks(checks, regressionChecks),
+  };
 }
 
 const hashObjective = (objective: string) => createHash('sha256').update(objective).digest('hex');
@@ -203,9 +248,12 @@ async function runPlan(
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: 10 * 60 * 1000, emptyPassLimit: 3 });
   if (!decision.allowed) return { line: `plan skipped: ${decision.reason}` };
   const { paths, sizes } = await readTree();
+  const data = plannerPromptData(paths, planner.manifestGoals);
+  const regressionChecks = planner.regressionChecks ?? [];
   const raw = await planner.infer(planner.reviewer, planPrompt({
     objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction,
-    ...plannerPromptData(paths, planner.manifestGoals),
+    ...data,
+    ...(regressionChecks.length ? { exampleChecks: [...(data.exampleChecks ?? []), ...regressionChecks] } : {}),
   }, sizes));
   const after = {
     landingTip: await planner.readTip(),
@@ -287,7 +335,7 @@ export async function runLoop(
         continue;
       }
       const { id, dependsOn } = proposal;
-      const contract = admittedContract(proposal, planner.ambitionId ?? 'guide-refresh');
+      const contract = admittedContract(proposal, planner.ambitionId ?? 'guide-refresh', planner.regressionChecks ?? []);
       stored.push({ ...contract, dependsOn });
       admitted.set(id, contract);
       scheduled.push({ id, dependsOn });
@@ -430,7 +478,7 @@ function readJsonFile(path: string): unknown {
 
 export async function runRepositoryLoop(bareRepo: string, state: string, manifest: string, launch: () => object): Promise<number> {
   const repository = resolve(bareRepo);
-  const { goals, objective, queue } = splitLoopManifest(readJsonFile(manifest));
+  const { goals, objective, queue, regressionChecks } = splitLoopManifest(readJsonFile(manifest));
   const parsedQueue = parseQueue(Buffer.from(JSON.stringify(queue)));
   function readStateFile<T>(file: StateFile, read: (path: string) => T): T | undefined {
     try {
@@ -454,6 +502,7 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
     ambitionId: parsedQueue.goals[0]?.ambitionId ?? 'guide-refresh',
     reviewer: plannerReviewer(parsedQueue),
     manifestGoals: parsedQueue.goals,
+    regressionChecks,
     readTip: async () => (await pinGit(repository)).commit,
     readTree: request => readPlannerTree(repository, request),
     readObjective: () => splitLoopManifest(readJsonFile(manifest)).objective,

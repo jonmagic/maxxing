@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { parseQueue } from './native_contracts.ts';
-import { hasInvalidExpectedOutput, loopSnapshot, readLandedTrailers, runLoop, singleGoalManifest, splitLoopManifest } from './native_loop.ts';
+import {
+  hasInvalidExpectedOutput, loopSnapshot, mergeRegressionChecks, readLandedTrailers, runLoop, singleGoalManifest,
+  splitLoopManifest,
+} from './native_loop.ts';
 import { planPrompt, type ProposedGoal } from './native_planner.ts';
 import type { PassRecord } from './native_planner_pass.ts';
 
@@ -95,6 +98,67 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     writeState() {},
   }), /Planner pass became stale/);
   assert.deepEqual(events, [view.landingTip, { tree: view.landingTip, prefix: root }, 'infer', movedTip]);
+
+  const base = { args: ['--version', '--fixture-native-loop'], expectedOutput: 'Original' };
+  const reversed = { ...base, args: [...base.args].reverse() };
+  const alternate = { ...base, expectedOutput: 'Alternate' };
+  const regressionChecks = Object.freeze([
+    { ...base, args: [...base.args] }, reversed, { ...reversed, args: [...reversed.args] }, alternate,
+  ]);
+  const proposals = [first, second].map(item => ({ ...item, checks: [item.checks[0], base] }));
+  const repeated = Object.freeze([base, proposals[0].checks[0], base]);
+  assert.deepEqual(mergeRegressionChecks(repeated, regressionChecks), [...repeated, reversed, alternate]);
+
+  const long = '\u00e9'.repeat(128 * 1024);
+  for (const [label, invalid] of [
+    ['non-array', {}], ['null', null], ['present undefined', undefined], ['non-object entry', [null]],
+    ['missing args', [{ expectedOutput: 'Original' }]], ['missing output', [{ args: [] }]],
+    ['extra member', [{ ...base, extra: true }]], ['non-array args', [{ ...base, args: '--version' }]],
+    ['non-string argument', [{ ...base, args: [1] }]], ['non-string output', [{ ...base, expectedOutput: 1 }]],
+    ['too many checks', Array(1024).fill(base)], ['too many arguments', [{ ...base, args: Array(1024).fill('x') }]],
+    ['argument too long', [{ ...base, args: [long] }]], ['output too long', [{ ...base, expectedOutput: long }]],
+  ] as const) {
+    assert.throws(() => splitLoopManifest({ ...grounding.queue, objective, regressionChecks: invalid }), undefined, label);
+  }
+
+  for (const configured of [false, true]) {
+    const split = splitLoopManifest({ ...grounding.queue, objective, ...(configured ? { regressionChecks } : {}) });
+    assert.deepEqual(split.regressionChecks, configured ? regressionChecks : undefined);
+    assert.deepEqual(split.queue, grounding.queue);
+    const manifestGoals = parseQueue(Buffer.from(JSON.stringify(split.queue))).goals;
+    const state = new Map<string, unknown>();
+    const landed = new Set<string>();
+    const dispatches: string[] = [];
+    await runLoop(split.goals, {
+      readLanded: () => landed,
+      runGoal(id, admitted) {
+        const item = proposals.find(proposal => proposal.id === id);
+        const expected = item ? [...item.checks, ...(configured ? [reversed, alternate] : [])] : first.checks;
+        if (item) assert.deepEqual(admitted?.checks, expected);
+        else assert.equal(admitted, undefined);
+        const queue = admitted === undefined ? split.queue : { ...split.queue, goals: [admitted] };
+        const dispatch = parseQueue(Buffer.from(singleGoalManifest(queue, id)));
+        assert.deepEqual(dispatch.goals[0].checks, expected);
+        dispatches.push(id);
+        landed.add(id);
+      },
+      reportFailure(_id, error) { throw error; },
+    }, {
+      objective, reviewer, manifestGoals, regressionChecks: split.regressionChecks,
+      readTip: () => view.landingTip,
+      readTree: () => [],
+      readObjective: () => objective,
+      async infer(_route, prompt) {
+        assert.deepEqual(JSON.parse(prompt).exampleChecks, [...first.checks, ...(configured ? regressionChecks : [])]);
+        return JSON.stringify({ goals: proposals });
+      },
+      now: () => 1000,
+      readFailures: () => null,
+      readState: file => state.get(file),
+      writeState(file, value) { state.set(file, value); },
+    });
+    assert.deepEqual(dispatches, ['done', first.id, second.id]);
+  }
 
   const budgetFiles = [root + 'a-budget.ts', root + 'z-budget.ts'];
   const readOnly = root + 'b-read-only.ts';
