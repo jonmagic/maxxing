@@ -1,4 +1,15 @@
-const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | status BARE_REPO';
+const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | run-target BARE_REPO STATE MANIFEST SETTINGS | status BARE_REPO';
+
+async function runTarget(args: readonly string[]): Promise<number> {
+  try {
+    const { runTargetQueue } = await import('./native_target_queue.ts');
+    await runTargetQueue(args[1], args[2], args[3], args[4]);
+    return 0;
+  } catch (error) {
+    console.error(`Target queue failed: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+}
 
 async function status(repository: string): Promise<number> {
   try {
@@ -62,6 +73,16 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       console.log('PASS TypeScriptNativeTargetManifest');
       return 0;
     });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-target-queue') {
+    return import('./native_target_queue_check.ts').then(async ({ validateTargetQueueFixture }) => {
+      await validateTargetQueueFixture();
+      console.log('PASS TypeScriptNativeTargetQueue');
+      return 0;
+    });
+  }
+  if (args.length === 5 && args[0] === 'run-target') {
+    return runTarget(args);
   }
   if (args.length === 2 && args[0] === 'status') {
     return status(args[1]);
