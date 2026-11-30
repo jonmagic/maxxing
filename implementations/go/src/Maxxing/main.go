@@ -33,6 +33,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			return writeOutput(stdout, stderr, "PASS GoStateLedgerFixture\n")
+		case "--fixture-go-state-receipts":
+			if err := goStateReceiptsFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoStateReceiptsFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoStateReceiptsFixture\n")
 		case "--fixture-go-command":
 			if err := goCommandFixture(); err != nil {
 				fmt.Fprintf(stderr, "GoCommandFixture: %v\n", err)

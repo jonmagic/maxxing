@@ -23,10 +23,11 @@ var (
 )
 
 type queueState struct {
-	mu   sync.Mutex
-	path string
-	root *os.Root
-	lock *os.File
+	mu       sync.Mutex
+	path     string
+	root     *os.Root
+	lock     *os.File
+	attempts map[*queueAttempt]struct{}
 }
 
 func withQueueState(path string, run func(*queueState) error) (err error) {
@@ -73,10 +74,13 @@ func withQueueState(path string, run func(*queueState) error) (err error) {
 	if err != nil {
 		return err
 	}
-	state := &queueState{path: path, root: root, lock: lock}
+	state := &queueState{path: path, root: root, lock: lock, attempts: make(map[*queueAttempt]struct{})}
 	defer func() {
 		state.mu.Lock()
 		defer state.mu.Unlock()
+		for attempt := range state.attempts {
+			err = errors.Join(err, attempt.closeLocked())
+		}
 		state.lock = nil
 		err = errors.Join(err, lock.Close())
 	}()
@@ -227,6 +231,8 @@ func checkPrivateHandle(file *os.File, path string, mode os.FileMode, dir bool) 
 	if err := confirmNamedStateEntry(path, current, mode, dir); err != nil {
 		return err
 	}
+	// Case-insensitive lookup can return the same inode under the wrong name.
+	// F_GETPATH on the held descriptor also checks the exact spelling.
 	return confirmHeldFilePath(file, path)
 }
 
