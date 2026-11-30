@@ -1,9 +1,9 @@
 {
   "openAiCallsPerDay": 0,
   "retryFailedCandidate": false,
-  "openAiBuilder": { "provider": "openai", "model": "gpt-6.2-sol", "effort": "low" },
-  "copilotBuilder": { "provider": "copilot", "model": "gpt-6.2-sol", "effort": "low" },
-  "copilotReviewer": { "provider": "copilot", "model": "gpt-6.2-astra", "effort": "low" },
+  "openAiBuilder": { "provider": "openai", "model": "gpt-5.3-codex", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "claude-sonnet-5.5", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-5.3-codex", "effort": "low" },
   "goals": [
     {
       "id": "guide-review-typescript",

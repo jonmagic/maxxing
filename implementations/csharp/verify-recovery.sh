@@ -44,11 +44,11 @@ set -eu
 while [ "$#" -gt 1 ] && [ "$1" != --model ]; do shift; done
 test "$1" = --model
 case "$2" in
-    gpt-6.2-sol)
-        printf '%s\n' '{"type":"assistant.message","data":{"model":"gpt-6.2-sol","toolRequests":[],"content":"{\"edits\":[{\"path\":\"implementations/csharp/src/Maxxing/Program.cs\",\"old\":\"if (args is [\\\"--version\\\"])\",\"new\":\"if (args is [\\\"about\\\"])\\n{\\n    Console.WriteLine(\\\"Maxxing runs verified goals.\\\");\\n    return 0;\\n}\\n\\nif (args is [\\\"--version\\\"])\"}]}"}}'
+    claude-sonnet-5.5)
+        printf '%s\n' '{"type":"assistant.message","data":{"model":"claude-sonnet-5.5","toolRequests":[],"content":"{\"edits\":[{\"path\":\"implementations/csharp/src/Maxxing/Program.cs\",\"old\":\"if (args is [\\\"--version\\\"])\",\"new\":\"if (args is [\\\"about\\\"])\\n{\\n    Console.WriteLine(\\\"Maxxing runs verified goals.\\\");\\n    return 0;\\n}\\n\\nif (args is [\\\"--version\\\"])\"}]}"}}'
         ;;
-    gpt-6.2-astra)
-        printf '%s\n' '{"type":"assistant.message","data":{"model":"gpt-6.2-astra","toolRequests":[],"content":"{\"accept\":true,\"reason\":\"The fixture check passed.\"}"}}'
+    gpt-5.3-codex)
+        printf '%s\n' '{"type":"assistant.message","data":{"model":"gpt-5.3-codex","toolRequests":[],"content":"{\"accept\":true,\"reason\":\"The fixture check passed.\"}"}}'
         ;;
     *) exit 2 ;;
 esac

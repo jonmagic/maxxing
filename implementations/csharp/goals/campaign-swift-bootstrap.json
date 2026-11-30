@@ -2,17 +2,17 @@
   "openAiCallsPerDay": 1,
   "openAiBuilder": {
     "provider": "openai",
-    "model": "gpt-6.2-sol",
+    "model": "gpt-5.3-codex",
     "effort": "low"
   },
   "copilotBuilder": {
     "provider": "copilot",
-    "model": "gpt-6.2-sol",
+    "model": "claude-sonnet-5.5",
     "effort": "low"
   },
   "copilotReviewer": {
     "provider": "copilot",
-    "model": "gpt-6.2-astra",
+    "model": "gpt-5.3-codex",
     "effort": "low"
   },
   "goals": [
