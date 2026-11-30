@@ -56,7 +56,7 @@ function failureCategory(value: unknown): string {
   if (reason.startsWith('Repair stalled: candidate repeats an earlier rejection')) return 'Repair stalled: candidate repeats an earlier rejection';
   if (reason.startsWith('Repair stalled: a different candidate has the same failure')) return 'Repair stalled: a different candidate has the same failure';
   if (/^Invalid independent (verdict|rejection reason)/.test(reason)) return 'Independent reviewer returned an invalid verdict';
-  if (/^(Target checks rejected|Candidate rejected: "Deterministic gate rejected)/.test(reason)) return 'Deterministic checks rejected the candidate';
+  if (/^(Target checks rejected|Deterministic gate rejected|Candidate rejected: "Deterministic gate rejected)/.test(reason)) return 'Deterministic checks rejected the candidate';
   if (/^(Target health|Fresh health check|Replay gate) rejected/.test(reason)) return 'Health checks rejected the candidate';
   if (reason.startsWith('Review rejected:') || reason.startsWith('Candidate rejected:')) return 'Independent review rejected the candidate';
   if (reason.startsWith('Native inference failed:')) return 'Provider inference failed';

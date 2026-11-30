@@ -74,6 +74,7 @@ test('engine rollback reopens a goal; human revert leaves it landed', async () =
     for (const [reason, category] of [
       ['Review rejected: ' + JSON.stringify('private review '.repeat(80)), 'Independent review rejected the candidate'],
       ['Target checks rejected the candidate: ' + JSON.stringify({ stderr: 'private check '.repeat(100) }), 'Deterministic checks rejected the candidate'],
+      ['Deterministic gate rejected the candidate: ' + JSON.stringify({ kind: 'check', stderr: 'private gate '.repeat(100) }), 'Deterministic checks rejected the candidate'],
     ]) {
       writeFileSync(join(state, 'failures.json'), JSON.stringify(recordFailure({}, 'example', reason, false)));
       const failed = (await status()).runs[0].goals[0];
