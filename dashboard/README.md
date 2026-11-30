@@ -52,7 +52,7 @@ The server only reads. It answers `GET` and `HEAD` for `/`, `/app.js` and `/stat
   | `status.json` | `calls` so far, and per goal `state` (`landed` or `parked`), `rounds` and `commit` |
   | `drive.log` | The last 14 lines are shown |
 
-  A lane counts as running while a `campaign/drive.ts` process is working on it. Its first unfinished goal is shown as running.
+  A lane counts as running while the process recorded in its `driver.pid` is a live `drive.ts`. Its first unfinished goal is shown as running.
 
 Before anything leaves the machine, the server shortens your home directory to `~` and cuts each line to 320 characters. It does not read evidence, diffs, review text, provider output or credentials. Each snapshot is reused for one second, so extra viewers do not add Git reads.
 

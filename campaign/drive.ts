@@ -202,15 +202,22 @@ function main(directory: string | undefined): number {
   if (directory === 'selfcheck') return selfcheck();
   const lane = openLane(directory);
   const backlog = readJson(join(lane.dir, 'backlog.json')) as Brief[];
-  ensureProviders(lane);
-  for (const brief of backlog) {
-    if (!drive(brief, lane)) {
-      lane.log('stopping at the first parked goal so later goals keep their order');
-      return 1;
+  // The dashboard reads this file to tell a running lane from an idle one.
+  const pidPath = join(lane.dir, 'driver.pid');
+  writeFileSync(pidPath, `${process.pid}\n`);
+  try {
+    ensureProviders(lane);
+    for (const brief of backlog) {
+      if (!drive(brief, lane)) {
+        lane.log('stopping at the first parked goal so later goals keep their order');
+        return 1;
+      }
     }
+    lane.log('backlog complete');
+    return 0;
+  } finally {
+    rmSync(pidPath, { force: true });
   }
-  lane.log('backlog complete');
-  return 0;
 }
 
 if (import.meta.main) {

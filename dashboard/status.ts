@@ -123,7 +123,7 @@ async function landings(repo: string): Promise<Landing[]> {
 
 // A lane is a directory under implementations/<language>/bin that holds lane.json.
 // The campaign driver reads backlog.json there and writes status.json and drive.log.
-async function laneStatus(directory: string, name: string, processes: string[]): Promise<LaneStatus | undefined> {
+async function laneStatus(directory: string, name: string, drivers: Set<string>): Promise<LaneStatus | undefined> {
   const config = await readJson(join(directory, 'lane.json'));
   if (config === undefined) return undefined;
   const settings = record(config);
@@ -131,8 +131,9 @@ async function laneStatus(directory: string, name: string, processes: string[]):
   const recorded = record(state.goals);
   const backlog = await readJson(join(directory, 'backlog.json'));
   const briefs = Array.isArray(backlog) ? backlog.map(record) : [];
-  // The driver may be started with a relative lane path, so match the lane's name.
-  const running = processes.some(line => line.includes('campaign/drive.ts') && line.includes(name));
+  // A killed driver leaves its file behind, so the recorded process must still be a driver.
+  const pid = await readFile(join(directory, 'driver.pid'), 'utf8').then(text => text.trim(), () => '');
+  const running = pid !== '' && drivers.has(pid);
   const builder = record(settings.builder);
   const runner = (Array.isArray(settings.runner) ? settings.runner : []).map(part => text(part))
     .map(part => /implementations\/([a-z]+)\//.exec(part)?.[1]).find(Boolean) ?? 'unknown';
@@ -160,14 +161,14 @@ async function laneStatus(directory: string, name: string, processes: string[]):
 }
 
 async function lanes(repo: string): Promise<LaneStatus[]> {
-  const { stdout } = await run('/bin/ps', ['-axo', 'command'], { maxBuffer: 4 * 1024 * 1024 });
-  const processes = stdout.split('\n');
+  const { stdout } = await run('/bin/ps', ['-axo', 'pid=,command='], { maxBuffer: 4 * 1024 * 1024 });
+  const drivers = new Set(stdout.split('\n').map(line => /^\s*(\d+) .*\bdrive\.ts\b/.exec(line)?.[1] ?? '').filter(Boolean));
   const root = join(repo, 'implementations');
   const found: LaneStatus[] = [];
   for (const language of await list(root)) {
     const bin = join(root, language, 'bin');
     for (const name of await list(bin)) {
-      const lane = await laneStatus(join(bin, name), name, processes);
+      const lane = await laneStatus(join(bin, name), name, drivers);
       if (lane) found.push(lane);
     }
   }
