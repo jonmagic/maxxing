@@ -1,0 +1,224 @@
+import { deepStrictEqual } from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { CampaignExit, git, openLane, readJson, readText, show } from './lane.ts';
+import type { Brief, Files, Goal, Lane } from './lane.ts';
+import { builderPrompt, draftPrompt } from './prompts.ts';
+import { askCopilot } from './provider.ts';
+import { applyReply } from './reply.ts';
+import { attempt, diagnose, ensureProviders, ensureTarget, integrate, precheck } from './runner.ts';
+import type { DiagnosticKind } from './runner.ts';
+
+function drive(brief: Brief, lane: Lane): boolean {
+  const { cfg, status } = lane;
+  const record = status.goals[brief.id] ??= { rounds: 0, state: 'ready' };
+  if (git(lane, ['log', '--format=%(trailers:key=Goal-Id,valueonly)']).match(/\S+/g)?.includes(brief.id)) {
+    record.state = 'landed';
+    return true;
+  }
+  const directory = join(lane.dir, 'goals', brief.id);
+  mkdirSync(directory, { recursive: true });
+  const bodyPath = join(directory, 'body.txt');
+  let body = brief.body;
+  if (existsSync(bodyPath)) {
+    body = readText(bodyPath);
+  } else if (body === undefined) {
+    const draft = askCopilot(lane, draftPrompt(lane, brief), 'contract draft');
+    if (!draft) {
+      lane.log(`goal ${brief.id}: could not draft a contract body`);
+      return false;
+    }
+    body = draft.trim();
+    writeFileSync(bodyPath, body);
+    lane.log(`goal ${brief.id}: drafted a ${body.length}-character contract body`);
+  }
+
+  const goal: Goal = {
+    id: brief.id, ambitionId: brief.ambitionId, title: brief.title, language: brief.language, body,
+    editableFiles: brief.editableFiles, contextFiles: brief.contextFiles, checks: brief.checks,
+  };
+  const [target, head] = ensureTarget(lane);
+  const baseFiles: Files = new Map([...goal.editableFiles, ...goal.contextFiles].map(path => [path, show(lane, path, head)]));
+  const candidateDir = join(directory, 'candidate');
+  let candidate: Files = new Map();
+  for (const path of goal.editableFiles) {
+    const saved = resolve(candidateDir, path);
+    if (existsSync(saved)) candidate.set(path, readText(saved));
+  }
+  const diagnosticPath = join(directory, 'diagnostic.txt');
+  let diagnostic = existsSync(diagnosticPath) ? readText(diagnosticPath) : null;
+  let kind: DiagnosticKind | null = diagnostic ? 'review' : null;
+  lane.log(`goal ${goal.id}: starting at round ${record.rounds + 1}${candidate.size ? ' with a saved candidate' : ''}`);
+
+  while (record.rounds < cfg.maxRounds) {
+    const round = ++record.rounds;
+    lane.save();
+    if (!candidate.size || diagnostic) {
+      const prompt = builderPrompt(lane, goal, brief, baseFiles, candidate, diagnostic, kind);
+      const reply = askCopilot(lane, prompt, `round ${round} builder`);
+      if (reply === null) continue;
+      writeFileSync(join(directory, `reply.${round}.txt`), reply);
+      const applied = applyReply(goal, reply, candidate, baseFiles);
+      candidate = applied.candidate;
+      if (applied.problem) {
+        diagnostic = applied.problem;
+        kind = 'driver';
+        lane.log(`  round ${round}: ${applied.problem.slice(0, 160)}`);
+        continue;
+      }
+      if (applied.body && applied.body !== goal.body) {
+        writeFileSync(join(directory, `body.${round}.before.txt`), goal.body);
+        goal.body = applied.body;
+        writeFileSync(bodyPath, goal.body);
+        lane.log(`  round ${round}: builder amended the contract body (saved for review)`);
+      }
+    }
+
+    let problem: string | null;
+    [candidate, problem] = precheck(lane, candidate);
+    for (const [path, content] of candidate) {
+      if (content === null) throw new TypeError(`Candidate has no content for ${path}`);
+      const saved = resolve(candidateDir, path);
+      mkdirSync(dirname(saved), { recursive: true });
+      writeFileSync(saved, content);
+    }
+    if (problem) {
+      diagnostic = problem;
+      kind = 'gate';
+      writeFileSync(diagnosticPath, diagnostic);
+      lane.log(`  round ${round}: type check failed`);
+      continue;
+    }
+
+    let size = 0;
+    for (const [path, content] of candidate) {
+      if (content !== null && content !== baseFiles.get(path)) size += Buffer.byteLength(content);
+    }
+    const limit = cfg.maxCandidateBytes ?? 48000;
+    if (size > limit) {
+      diagnostic = `The candidate is too large for independent review. Its changed files total ${size} bytes and the reviewer accepts about ${limit}. ` +
+        `Remove at least ${size - limit} bytes while keeping every stated requirement: shorten the fixture with table-driven cases and shared ` +
+        'helpers, drop comments that restate code, and do not repeat coverage that other fixtures already provide.';
+      kind = 'driver';
+      writeFileSync(diagnosticPath, diagnostic);
+      lane.log(`  round ${round}: candidate is ${size} bytes, over the ${limit}-byte review limit`);
+      continue;
+    }
+
+    const result = attempt(lane, goal, target, head, candidate, round);
+    if (result[0] !== null) {
+      const tip = result[0];
+      lane.log(`  round ${round}: LANDED ${tip.slice(0, 7)}`);
+      integrate(lane, goal, target, tip, round);
+      record.state = 'landed';
+      record.commit = tip;
+      writeFileSync(join(directory, 'goal.json'), `${JSON.stringify(goal, null, 2)}\n`);
+      rmSync(diagnosticPath, { force: true });
+      lane.save();
+      return true;
+    }
+    [, kind, diagnostic] = result;
+    writeFileSync(diagnosticPath, diagnostic);
+    lane.log(`  round ${round}: ${kind} rejected: ${diagnostic.slice(0, 300).replaceAll('\n', ' ')}`);
+  }
+  record.state = 'parked';
+  lane.save();
+  lane.log(`goal ${goal.id}: PARKED after ${record.rounds} rounds`);
+  return false;
+}
+
+function selfcheck(): number {
+  const goal: Goal = {
+    id: 'check', ambitionId: 'check', title: 'Check', language: 'TypeScript',
+    body: 'Check', editableFiles: ['a.ts', 'b.ts'], contextFiles: [], checks: [],
+  };
+  const candidate: Files = new Map([['a.ts', 'candidate\n']]);
+  const base: Files = new Map([['a.ts', 'base\n'], ['b.ts', 'base\n']]);
+  const edit = (path: string, old: string, replacement: string) =>
+    `@@@ EDIT ${path} @@@\n<<<<<<< OLD\n${old}\n=======\n${replacement}\n>>>>>>> NEW\n@@@ END @@@`;
+  const cases: [string, string, Files, string | null, string | null][] = [
+    ['whole file', '@@@ FILE a.ts @@@\nwhole\n@@@ END @@@', new Map([['a.ts', 'whole\n']]), null, null],
+    ['candidate edit', edit('a.ts', 'candidate', '$&'), new Map([['a.ts', '$&\n']]), null, null],
+    ['base edit', edit('b.ts', 'base', 'edited'), new Map([...candidate, ['b.ts', 'edited\n']]), null, null],
+    ['unmatched edit', edit('a.ts', 'base', 'edited'), candidate, null,
+      'EDIT block for a.ts did not match exactly once. OLD began: "base\\n"'],
+    ['outside editableFiles', '@@@ FILE other.ts @@@\nwhole\n@@@ END @@@', candidate, null,
+      'FILE block for a path outside editableFiles: other.ts'],
+    ['body block', '@@@ BODY @@@\n  changed  \n@@@ END @@@', candidate, 'changed', null],
+    ['no blocks', 'plain text', candidate, null, 'The reply contained no FILE, EDIT or BODY block in the required format.'],
+  ];
+  let name = 'applyReply';
+  try {
+    for (const [label, reply, expected, body, problem] of cases) {
+      name = label;
+      deepStrictEqual(applyReply(goal, reply, candidate, base), { candidate: expected, body, problem });
+      deepStrictEqual(candidate, new Map([['a.ts', 'candidate\n']]));
+    }
+
+    name = 'create evidence directory';
+    const root = mkdtempSync(join(tmpdir(), 'maxxing-selfcheck-'));
+    try {
+      const receipt = JSON.stringify({ results: [{
+        passed: false, kind: 'command', args: ['fixture', 'a', 'b', 'c', 'd', 'e', 'omit'],
+        termination: 'exited', exitCode: 2,
+        stdout: Buffer.from('out\n').toString('base64'), stderr: Buffer.from('err\n').toString('base64'),
+      }] });
+      const failure = 'command fixture a b c d e -> exited exit 2\nout\nerr\n';
+      const evidenceCases: [string, Record<string, string>, [DiagnosticKind, string]][] = [
+        ['review rejection', { 'review.json': JSON.stringify({ accept: false, reason: 'wrong output' }) },
+          ['review', 'Independent reviewer rejected the candidate: wrong output']],
+        ['invalid verdict', { 'review.json': '{"reason":"missing accept"}' },
+          ['review', 'Independent reviewer reply was not a valid verdict: {"reason":"missing accept"}']],
+        ['failed gate', { 'gate.json': receipt }, ['gate', `Sandboxed gate failed:\n${failure}`]],
+        ['accepted review with failed health', { 'review.json': JSON.stringify({ accept: true }), 'health.json': receipt },
+          ['gate', `Sandboxed health failed:\n${failure}`]],
+      ];
+      for (const [label, files, expected] of evidenceCases) {
+        name = label;
+        const evidence = join(root, label);
+        mkdirSync(evidence);
+        for (const [file, text] of Object.entries(files)) writeFileSync(join(evidence, file), text);
+        deepStrictEqual(diagnose(7, 'runner output', evidence), expected);
+      }
+      name = 'no evidence';
+      deepStrictEqual(diagnose(7, 'runner output', null), ['runner', 'Runner stopped with exit 7:\nrunner output']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  } catch (error) {
+    console.error(`${name}: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  console.log('selfcheck passed');
+  return 0;
+}
+
+function main(directory: string | undefined): number {
+  if (directory === undefined) {
+    console.error('Usage: node campaign/drive.ts LANE_DIRECTORY | selfcheck');
+    return 2;
+  }
+  if (directory === 'selfcheck') return selfcheck();
+  const lane = openLane(directory);
+  const backlog = readJson(join(lane.dir, 'backlog.json')) as Brief[];
+  ensureProviders(lane);
+  for (const brief of backlog) {
+    if (!drive(brief, lane)) {
+      lane.log('stopping at the first parked goal so later goals keep their order');
+      return 1;
+    }
+  }
+  lane.log('backlog complete');
+  return 0;
+}
+
+if (import.meta.main) {
+  try {
+    process.exitCode = main(process.argv[2]);
+  } catch (error) {
+    if (!(error instanceof CampaignExit)) throw error;
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+}

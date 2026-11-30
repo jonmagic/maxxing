@@ -43,7 +43,7 @@ The server only reads. It answers `GET` and `HEAD` for `/`, `/app.js` and `/stat
 
 - **Repository.** The branch, the tip commit, how far it is ahead of its upstream, and the count of uncommitted changes, from Git with optional locks off.
 - **Landings.** The twelve most recent commits on the current branch that carry a `Goal-Id` trailer.
-- **Lanes.** Every directory under `implementations/<language>/bin/` that contains `lane.json`. A campaign driver writes these files beside it:
+- **Lanes.** Every directory under `implementations/<language>/bin/` that contains `lane.json`. The [campaign driver](../campaign/README.md) keeps these files there:
 
   | File | Used for |
   | --- | --- |
@@ -52,7 +52,7 @@ The server only reads. It answers `GET` and `HEAD` for `/`, `/app.js` and `/stat
   | `status.json` | `calls` so far, and per goal `state` (`landed` or `parked`), `rounds` and `commit` |
   | `drive.log` | The last 14 lines are shown |
 
-  A lane counts as running while a `drive.py` process is working on that directory. Its first unfinished goal is shown as running.
+  A lane counts as running while a `campaign/drive.ts` process is working on it. Its first unfinished goal is shown as running.
 
 Before anything leaves the machine, the server shortens your home directory to `~` and cuts each line to 320 characters. It does not read evidence, diffs, review text, provider output or credentials. Each snapshot is reused for one second, so extra viewers do not add Git reads.
 

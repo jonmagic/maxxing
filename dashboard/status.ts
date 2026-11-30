@@ -122,7 +122,7 @@ async function landings(repo: string): Promise<Landing[]> {
 }
 
 // A lane is a directory under implementations/<language>/bin that holds lane.json.
-// The campaign driver writes status.json, backlog.json and drive.log beside it.
+// The campaign driver reads backlog.json there and writes status.json and drive.log.
 async function laneStatus(directory: string, name: string, processes: string[]): Promise<LaneStatus | undefined> {
   const config = await readJson(join(directory, 'lane.json'));
   if (config === undefined) return undefined;
@@ -131,7 +131,8 @@ async function laneStatus(directory: string, name: string, processes: string[]):
   const recorded = record(state.goals);
   const backlog = await readJson(join(directory, 'backlog.json'));
   const briefs = Array.isArray(backlog) ? backlog.map(record) : [];
-  const running = processes.some(line => line.includes('drive.py') && line.includes(directory));
+  // The driver may be started with a relative lane path, so match the lane's name.
+  const running = processes.some(line => line.includes('campaign/drive.ts') && line.includes(name));
   const builder = record(settings.builder);
   const runner = (Array.isArray(settings.runner) ? settings.runner : []).map(part => text(part))
     .map(part => /implementations\/([a-z]+)\//.exec(part)?.[1]).find(Boolean) ?? 'unknown';
