@@ -42,6 +42,39 @@
           "expectedOutput": "maxxing-typescript 0.1.0"
         }
       ]
+    },
+    {
+      "id": "typescript-planner-pass",
+      "ambitionId": "guide-refresh",
+      "title": "Decide when a planner pass may run and whether its reply still counts",
+      "language": "typescript",
+      "body": "Add native_planner_pass.ts for the pure rules of the native TypeScript planner pass. Export PassView as { ambitionHash: string; landingTip: string }, PassSettings as { cooldownMs: number; emptyPassLimit: number }, and PassRecord as { ambitionHash: string; landingTip: string; finishedAt: number; emptyPasses: number }. A PassRecord describes the last finished pass, with finishedAt in milliseconds on the caller's clock. Export PassDecision as { allowed: true } | { allowed: false; reason: 'empty-pass-limit' } | { allowed: false; reason: 'cooldown'; wakeAt: number }. Export PassOutcome as { kind: 'stale' } | { kind: 'invalid' } | { kind: 'empty'; reason: string } | { kind: 'proposed'; goals: [ProposedGoal] | [ProposedGoal, ProposedGoal] }, using ProposedGoal from native_planner.ts. Two views match exactly when both their ambitionHash and landingTip are equal. The caller supplies both settings; the module defines no default for either. Implement passAllowed(last: PassRecord | null, view: PassView, now: number, settings: PassSettings): PassDecision. Before deciding, throw an Error with the exact message Invalid planner pass input unless cooldownMs and now are nonnegative safe integers, emptyPassLimit is a positive safe integer, and, when last is not null, last.finishedAt and last.emptyPasses are nonnegative safe integers. If last is null, return { allowed: true }. If last matches view and last.emptyPasses is at least emptyPassLimit, return { allowed: false, reason: 'empty-pass-limit' } before checking cooldown. Otherwise, if now is less than last.finishedAt + cooldownMs, return { allowed: false, reason: 'cooldown', wakeAt: last.finishedAt + cooldownMs }, including when the view changed. Otherwise return { allowed: true }. Implement settlePass(before: PassView, after: PassView, raw: string, existingIds: ReadonlySet<string>): PassOutcome. The before view is taken before the planner is invoked and the after view when the reply arrives. If the views differ, return { kind: 'stale' } without calling planProposals, whatever raw contains. Otherwise call planProposals(raw, existingIds) from native_planner.ts. If it throws, return { kind: 'invalid' }; if it returns no goals, return { kind: 'empty', reason } with its reason unchanged; if it returns one or two goals, return { kind: 'proposed', goals } with those goals in their returned order. Implement recordPass(last: PassRecord | null, before: PassView, outcome: PassOutcome, now: number): PassRecord. Throw an Error with the exact message Invalid planner pass input unless now and, when last is not null, last.emptyPasses are nonnegative safe integers. Return a record with the ambitionHash and landingTip from before and finishedAt equal to now. Carry last.emptyPasses if last is not null and matches before; otherwise carry zero. Set emptyPasses to zero for a proposed outcome, to the carried count for a stale outcome, and to the carried count plus one for an empty or invalid outcome. The three functions do not mutate their arguments or read a clock, files, or environment variables, start subprocesses, or make network or provider calls. Export validatePlannerPassFixture(): void from native_planner_pass_check.ts. In cli.ts, dispatch the single argument --fixture-native-planner-pass to that fixture and on success print exactly the line PASS TypeScriptNativePlannerPass. The fixture runs in memory with frozen object arguments and checks that inputs, including the contents of existingIds, remain unchanged. It does not fork, read or write files, or use the network. The fixture checks passAllowed with no record, during cooldown with the exact wakeAt, at exactly wakeAt, with zero cooldown, at and above the limit for the same view, and at the limit with only the ambition hash changed or only the landing tip changed. It checks that a same-view limit takes precedence when cooldown also applies and that a changed view lifts the limit but does not bypass an active cooldown. It asserts the exact Error type and message for each of cooldownMs, now, last.finishedAt, and last.emptyPasses with a negative integer, a fractional value, NaN, infinity, a non-number, and a number above Number.MAX_SAFE_INTEGER, and for emptyPassLimit with the same cases plus zero. It checks settlePass with only the ambition hash changed and with only the landing tip changed, each with a reply that otherwise produces a proposal and one that otherwise is invalid. With matching views it checks an invalid reply, an empty reply with its exact reason, and replies with one and two goals with their exact contents and order. It checks recordPass for every outcome with no prior record, a matching prior record with a nonzero count, and a prior record with a nonzero count that differs in only one view field, exercising each field independently. It asserts the full returned record and checks the exact Error type and message for each of now and last.emptyPasses with a negative integer, a fractional value, NaN, infinity, a non-number, and a number above Number.MAX_SAFE_INTEGER. Change only native_planner_pass.ts, native_planner_pass_check.ts, and cli.ts under implementations/typescript/src/Maxxing/. Keep all existing commands, fixtures, and the usage line unchanged, including the exact output lines PASS TypeScriptNativePlanner for --fixture-native-planner and maxxing-typescript 0.1.0 for --version. This goal adds no real process or file operations; any such calls in later integration go through injectable seams. The planner-pass lease, provider invocation, saving the proposal and decision as evidence, admission, and any bound on proposals that do not land are deferred to later goals. Unspecified details follow the reference adapter and are not part of this contract.",
+      "editableFiles": [
+        "implementations/typescript/src/Maxxing/native_planner_pass.ts",
+        "implementations/typescript/src/Maxxing/native_planner_pass_check.ts",
+        "implementations/typescript/src/Maxxing/cli.ts"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-planner-pass"
+          ],
+          "expectedOutput": "PASS TypeScriptNativePlannerPass"
+        },
+        {
+          "args": [
+            "--fixture-native-planner"
+          ],
+          "expectedOutput": "PASS TypeScriptNativePlanner"
+        },
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-typescript 0.1.0"
+        }
+      ]
     }
   ]
 }
