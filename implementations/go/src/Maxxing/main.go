@@ -81,6 +81,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			return writeOutput(stdout, stderr, "PASS GoGitPinFixture\n")
+		case "--fixture-go-git-land":
+			if err := goGitLandFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoGitLandFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoGitLandFixture\n")
 		}
 	}
 	fmt.Fprint(stderr, usage)
