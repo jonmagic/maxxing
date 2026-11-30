@@ -178,6 +178,9 @@ async function main(args: string[]): Promise<number> {
       case 'selfcheck':
         try {
           checkLocalGit();
+          const { validateWorkspaceBuilderFixture } = await import('./native_workspace_builder_check.ts');
+          await validateWorkspaceBuilderFixture();
+          console.log('PASS TypeScriptWorkspaceBuilderIsolation');
           const { verifyQueue } = await import('./queue_fixture.ts');
           await verifyQueue();
           console.log('selfcheck passed');

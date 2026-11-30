@@ -10,6 +10,7 @@ export type TargetSettings = Readonly<{
   checks: readonly (readonly string[])[];
   health: readonly (readonly string[])[];
   landing: 'local' | 'pr';
+  builderMode?: 'patch' | 'workspace';
   dependencies?: readonly TargetDependency[];
 }>;
 
@@ -87,10 +88,12 @@ export function parseTargetSettings(raw: Buffer): TargetSettings {
   }
   if (typeof input !== 'object' || input === null || Array.isArray(input)) invalid();
   const hasDependencies = Object.hasOwn(input, 'dependencies');
-  if (Object.keys(input).length !== members.length + Number(hasDependencies) ||
+  const hasBuilderMode = Object.hasOwn(input, 'builderMode');
+  if (Object.keys(input).length !== members.length + Number(hasDependencies) + Number(hasBuilderMode) ||
       !members.every(member => Object.hasOwn(input, member))) invalid();
-  const { branch, editable, protected: protectedPaths, checks, health, landing, dependencies } = input as Record<string, unknown>;
+  const { branch, editable, protected: protectedPaths, checks, health, landing, dependencies, builderMode } = input as Record<string, unknown>;
   if (typeof branch !== 'string' || !validBranch(branch) || (landing !== 'local' && landing !== 'pr')) invalid();
+  if (hasBuilderMode && builderMode !== 'patch' && builderMode !== 'workspace') invalid();
   const editablePatterns = patterns(editable, 1);
   return Object.freeze({
     branch,
@@ -99,6 +102,7 @@ export function parseTargetSettings(raw: Buffer): TargetSettings {
     checks: commands(checks),
     health: commands(health),
     landing,
+    ...(builderMode ? { builderMode } : {}),
     ...(hasDependencies ? { dependencies: parseDependencies(dependencies, editablePatterns) } : {}),
   });
 }

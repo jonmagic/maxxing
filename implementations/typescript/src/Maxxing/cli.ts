@@ -108,6 +108,13 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       return 0;
     });
   }
+  if (args.length === 1 && args[0] === '--fixture-native-workspace-builder') {
+    return import('./native_workspace_builder_check.ts').then(async ({ validateWorkspaceBuilderFixture }) => {
+      await validateWorkspaceBuilderFixture();
+      console.log('PASS TypeScriptWorkspaceBuilderIsolation');
+      return 0;
+    });
+  }
   if (args.length === 4 && args[0] === 'run') {
     return run(args);
   }

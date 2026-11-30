@@ -69,6 +69,14 @@ Each check runs in a sandbox with the network denied, reads limited to the snaps
 
 Use a private state directory for each dedicated target. To inspect multiple runs without sharing provider evidence, pass their bare repository, state directory, and queue manifest to the [dashboard](../../dashboard/README.md).
 
+### Let the builder use workspace tools
+
+Set `"builderMode": "workspace"` in the target settings to use `copilotBuilder` with file tools instead of sending source files in a patch prompt. The default is `"patch"`. Workspace mode can read the disposable checkout, so only use it for repositories you're authorized to send to Copilot. It doesn't give the agent shell, Git, web, or MCP tools. Maxxing collects the changed files, rejects edits outside the goal's `editableFiles`, and runs the same checks, independent review, health check, and ref update as patch mode. Large files don't need to fit in the builder prompt; the resulting diff still needs to fit the review prompt.
+
+The workspace builder runs Linux Copilot in a local Docker container without mounting the host home, keychain, target store, or engine state. Use a trusted local Linux image with CA certificates, `/bin/sh`, and GNU `timeout`. Configure `MAXXING_WORKSPACE_IMAGE` with its full `sha256:` image ID, `MAXXING_WORKSPACE_DOCKER_SOCKET` with the canonical absolute path of the local Docker socket, and `MAXXING_WORKSPACE_COPILOT` with the canonical absolute path to the matching trusted Linux Copilot executable. Supply `COPILOT_GITHUB_TOKEN` in the environment. Maxxing does not pull the image or install the CLI. Run the same `run-target` command shown above.
+
+The offline selfcheck covers workspace isolation and protected-path rejection. The live proof landed a one-line edit inside a 213 KB disposable target file with an unchanged protected file, then replayed at the same commit without credentials. `run` and `run-queue` continue to use patch builders.
+
 ## Check the local target
 
 Pass the absolute path of your dedicated bare target to see its full `main` commit ID. This works without provider credentials or a state directory. If you need a target, copy the committed `main` branch into a disposable bare repository.
