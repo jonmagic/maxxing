@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runCommand } from './native_command.ts';
 import type { CommandResult } from './native_command.ts';
+import { activeContract, keys, landingGoal, rollbackBlobs, trailerMatch, trailerValue, type HistoryCommit, type Trailers } from './native_git_history.ts';
 import { isEditableSourcePath, isSourceGuidePath, isSourcePath, sourceProfiles } from './native_profile.ts';
 import type { SourceLanguage } from './native_profile.ts';
 
@@ -19,10 +20,7 @@ const cap = 8 * 1024 * 1024;
 const aggregate = 4 * cap;
 const zero = '0'.repeat(40);
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-const keys = ['Goal-Id', 'Ambition-Id', 'Contract-Hash'] as const;
 const trailerArgs = ['interpret-trailers', '--parse', '--no-divider'] as const;
-type Key = typeof keys[number];
-type Trailers = Readonly<Record<Key, string>>;
 export type Edit = Readonly<{ path: string; content: Buffer | null }>;
 type Mode = '40000' | '100644' | '100755' | '120000';
 type Entry = { mode: Mode; id: string };
@@ -167,28 +165,6 @@ async function verifyTreeLeaves(entries: ReadonlyMap<string, Entry>, read: (id: 
     chargeBytes(budget, blob.length);
     verified.add(id);
   }
-}
-
-function trailerValue(key: Key, value: string): boolean {
-  return key === 'Contract-Hash' ? hex(value, 64) : value.length <= 256 && /^[A-Za-z0-9]/.test(value) && !/[^A-Za-z0-9._-]/.test(value);
-}
-
-function trailerMatch(block: Buffer, expected: Trailers): boolean {
-  if (!block.length) return false;
-  check(block[block.length - 1] === 10 && !block.includes(0), 'invalid canonical trailer framing');
-  const found = new Set<Key>();
-  let matches = true;
-  for (const line of utf8.decode(block).slice(0, -1).split('\n')) {
-    const colon = line.indexOf(':');
-    check(colon > 0 && line[colon + 1] === ' ', 'invalid canonical trailer line');
-    const name = line.slice(0, colon);
-    const key = keys.find(k => fold(k) === fold(name));
-    if (key === undefined) continue;
-    const value = line.slice(colon + 2);
-    if (name !== key || found.has(key) || !trailerValue(key, value) || value !== expected[key]) matches = false;
-    found.add(key);
-  }
-  return matches && found.size === keys.length;
 }
 
 async function parseTrailers(invoke: Invoke, message: Buffer, expected: Trailers): Promise<boolean> {
@@ -431,8 +407,28 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
     let bytes = 0;
     for (const id of ids) check((bytes += (await verified('blob', id)).length) <= aggregate, 'changed blob byte limit');
   }
+  async function landing(snapshot: string) {
+    if (pinned.parents.length !== 1) return null;
+    const goal = landingGoal(await git(trailerArgs, pinned.message));
+    await unchanged(snapshot);
+    return goal === undefined ? null : { goal, tree: pinned.tree, parent: pinned.parents[0] };
+  }
   return Object.freeze({
     commit,
+    async landing() {
+      return transaction(landing);
+    },
+    async stageRollback(): Promise<string> {
+      return transaction(async snapshot => {
+        const culprit = await landing(snapshot);
+        check(culprit && (await gate()).tip === commit, 'rollback requires the current native landing');
+        const { tree } = commitBody(await verified('commit', culprit.parent));
+        const blobs = rollbackBlobs(original, await verifiedTree(tree), authorize);
+        await unchanged(snapshot);
+        staged.set(tree, blobs);
+        return tree;
+      });
+    },
     async regularPaths(): Promise<string[]> {
       return transaction(async () => [...original].filter(([, entry]) => entry.mode === '100644' || entry.mode === '100755').map(([path]) => path));
     },
@@ -449,25 +445,23 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
       const expected = { ...trailers };
       check(keys.every(key => typeof expected[key] === 'string' && trailerValue(key, expected[key])), 'invalid contract trailers');
       return transaction(async snapshot => {
-        const seen = new Set([commit]);
-        const queue = [commit];
         let bytes = 0;
-        for (let i = 0; i < queue.length; i++) {
-          const body = await verified('commit', queue[i]);
+        const cache = new Map<string, HistoryCommit>();
+        async function read(id: string): Promise<HistoryCommit> {
+          const cached = cache.get(id);
+          if (cached) return cached;
+          const body = await verified('commit', id);
           check((bytes += body.length) <= aggregate, 'history byte limit');
           const parsed = commitBody(body);
           await unchanged(snapshot);
-          const matched = await parseTrailers(invoke, parsed.message, expected);
+          const result = { ...parsed, trailers: await git(trailerArgs, parsed.message) };
           await unchanged(snapshot);
-          if (matched) return true;
-          for (const parent of parsed.parents) {
-            if (seen.has(parent)) continue;
-            check(queue.length < 4096, 'history commit limit');
-            seen.add(parent);
-            queue.push(parent);
-          }
+          cache.set(id, result);
+          return result;
         }
-        return false;
+        const completed = await activeContract(commit, expected, read);
+        await unchanged(snapshot);
+        return completed;
       });
     },
     async stage(edits: readonly Edit[], indexPath: string): Promise<string> {

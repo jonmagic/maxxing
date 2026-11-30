@@ -3,13 +3,22 @@ import { resolve } from 'node:path';
 import { parseJson } from './native_contracts.ts';
 import { pinTargetGit } from './native_git.ts';
 import { runInference } from './native_inference.ts';
-import { readPlannerTree, repositoryLoopState, runLoop, singleGoalManifest, splitLoopManifest, type PlannerIO } from './native_loop.ts';
+import { parseFailures, readPlannerTree, recordFailure, repositoryLoopState, runLoop, singleGoalManifest, splitLoopManifest, type PlannerIO } from './native_loop.ts';
+import { recoverBrokenLanding } from './native_rollback.ts';
 import { withQueueState } from './native_state.ts';
 import { parseTargetSettings, pathAllowed } from './native_target.ts';
 import { checkTargetStoragePaths, parseTargetQueue } from './native_target_manifest.ts';
-import { readTargetDocument, runTargetQueue, targetTrailers } from './native_target_queue.ts';
+import { checkTargetTipHealth, readTargetDocument, runTargetQueue, targetTrailers } from './native_target_queue.ts';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+class RollbackApplied extends Error {
+  readonly recovery: NonNullable<Awaited<ReturnType<typeof recoverBrokenLanding>>>;
+  constructor(recovery: RollbackApplied['recovery']) {
+    super(`Rolled back unhealthy landing ${recovery.landing} as ${recovery.commit}`);
+    this.recovery = recovery;
+  }
+}
 
 export async function runTargetLoop(repository: string, state: string, manifest: string, settingsPath: string): Promise<number> {
   const store = realpathSync.native(resolve(repository));
@@ -44,29 +53,47 @@ export async function runTargetLoop(repository: string, state: string, manifest:
   const manifestFor = (id: string, admitted?: Record<string, unknown>) =>
     Buffer.from(singleGoalManifest(admitted === undefined ? queue : { ...queue, goals: [admitted] }, id));
 
-  const result = await withQueueState(stateDir, lease => runLoop(goals, {
-    async readLanded(landingTip, ids, admitted) {
-      if (ids.size === 0) return new Set();
-      const git = await pin();
-      if (landingTip !== undefined && git.commit !== landingTip) throw new Error('Target changed while reading landed goals');
-      const landed = new Set<string>();
-      for (const id of ids) {
-        const [goal] = parseTargetQueue(manifestFor(id, admitted.get(id)), settings).goals;
-        if (await git.completed(targetTrailers(goal))) landed.add(id);
-      }
-      return landed;
-    },
-    async runGoal(id, admitted) {
-      const goalManifest = manifestFor(id, admitted);
-      await runTargetQueue(store, stateDir, manifest, settingsPath, {
-        read: path => path === settingsPath ? settingsBytes : goalManifest,
-        state: (_directory, use) => use(lease),
-      });
-    },
-    reportFailure(id, error) {
-      console.error(`Goal ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
-    },
-  }, planner, files));
+  const result = await withQueueState(stateDir, async lease => {
+    let healthyTip: string | undefined;
+    try {
+      return await runLoop(goals, {
+        async readLanded(landingTip, ids, admitted) {
+          const git = await pin();
+          if (landingTip !== undefined && git.commit !== landingTip) throw new Error('Target changed while reading landed goals');
+          if (git.commit !== healthyTip) {
+            let attempt: ReturnType<typeof lease.newAttempt> | undefined;
+            const recovered = await recoverBrokenLanding(git, (tree, phase) => {
+              attempt ??= lease.newAttempt();
+              return checkTargetTipHealth(store, stateDir, settings, tree, attempt, phase);
+            });
+            if (recovered) throw new RollbackApplied(recovered);
+            healthyTip = git.commit;
+          }
+          const landed = new Set<string>();
+          for (const id of ids) {
+            const [goal] = parseTargetQueue(manifestFor(id, admitted.get(id)), settings).goals;
+            if (await git.completed(targetTrailers(goal))) landed.add(id);
+          }
+          return landed;
+        },
+        async runGoal(id, admitted) {
+          const goalManifest = manifestFor(id, admitted);
+          await runTargetQueue(store, stateDir, manifest, settingsPath, {
+            read: path => path === settingsPath ? settingsBytes : goalManifest,
+            state: (_directory, use) => use(lease),
+          });
+        },
+        reportFailure(id, error) {
+          console.error(`Goal ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
+        },
+      }, planner, files);
+    } catch (error) {
+      if (!(error instanceof RollbackApplied)) throw error;
+      console.error(error.message);
+      files.writeState('failures.json', recordFailure(parseFailures(files.readFailures()), error.recovery.goal, error.message, false));
+      return { line: `wait rollback ${error.recovery.goal}`, status: 1 };
+    }
+  });
   console.log(result.line);
   return result.status;
 }

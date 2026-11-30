@@ -115,6 +115,13 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       return 0;
     });
   }
+  if (args.length === 1 && args[0] === '--fixture-native-rollback') {
+    return import('./native_rollback_check.ts').then(async ({ validateRollbackFixture }) => {
+      await validateRollbackFixture();
+      console.log('PASS TypeScriptRollbackAndReplay');
+      return 0;
+    });
+  }
   if (args.length === 4 && args[0] === 'run') {
     return run(args);
   }

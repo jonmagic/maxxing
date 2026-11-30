@@ -67,6 +67,8 @@ node --no-addons implementations/typescript/src/Maxxing/main.ts run-target BARE_
 
 Each check runs in a sandbox with the network denied, reads limited to the snapshot, temporary directory and runtime files, and writes limited to the snapshot and temporary directory. Dependencies are copied with APFS copy-on-write, so build tools can write inside them without touching the originals. Goals in a target queue have no `language` member. `run-target` shares the scheduler, planner cooldown, parking rules, and `--watch` mode with `run`. Its planner may only use existing files allowed by the target settings and cannot choose commands: the settings file supplies checks and health. Only `local` landing on `main` is supported right now.
 
+`run-target` also checks an existing Maxxing landing at startup and after it lands a goal. If health fails, it can restore that landing's exact parent tree, but only if the restoration respects the current path rules and passes health before `main` advances. It records both results and stops that pass. Git records the undo as `Rollback-Of: <landing-sha>`, so a later run can retry the same contract even if the state directory is gone. Repeated rollbacks count toward parking. A plain human `git revert` does not reopen a completed contract. Maxxing does not roll back a human tip or promote a restoration that fails health.
+
 Use a private state directory for each dedicated target. To inspect multiple runs without sharing provider evidence, pass their bare repository, state directory, and queue manifest to the [dashboard](../../dashboard/README.md).
 
 ### Let the builder use workspace tools

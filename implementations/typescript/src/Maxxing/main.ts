@@ -181,6 +181,9 @@ async function main(args: string[]): Promise<number> {
           const { validateWorkspaceBuilderFixture } = await import('./native_workspace_builder_check.ts');
           await validateWorkspaceBuilderFixture();
           console.log('PASS TypeScriptWorkspaceBuilderIsolation');
+          const { validateRollbackFixture } = await import('./native_rollback_check.ts');
+          await validateRollbackFixture();
+          console.log('PASS TypeScriptRollbackAndReplay');
           const { verifyQueue } = await import('./queue_fixture.ts');
           await verifyQueue();
           console.log('selfcheck passed');

@@ -4,17 +4,19 @@ import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseJson, parseQueue, type Goal as GoalContract } from './native_contracts.ts';
 import { executable, pinGit } from './native_git.ts';
 import { NativeInferenceError, runInference } from './native_inference.ts';
+import { readMainLanded } from './native_loop_git.ts';
 import { boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, planTargetProposals, proposalsForHumanReview, targetProposal, type ProposedGoal, type TargetPlannerScope } from './native_planner.ts';
 import { passAllowed, recordPass, settlePass, type PassRecord, type PassView } from './native_planner_pass.ts';
 import { sourceProfiles } from './native_profile.ts';
 import { runQueue } from './native_queue.ts';
 import { nextAction, reconcile } from './native_scheduler.ts';
 import type { Action, Snapshot } from './native_scheduler.ts';
+
+export { readLandedTrailers } from './native_loop_git.ts';
 
 type Goal = { id: string; dependsOn: readonly string[] };
 type Fields = Record<string, unknown>;
@@ -444,41 +446,6 @@ export async function runLoop(
   }
 }
 
-export async function readLandedTrailers(chunks: AsyncIterable<Buffer>, goalIds: ReadonlySet<string>) {
-  const landed = new Set<string>();
-  const decoder = new StringDecoder('utf8');
-  let pending = '';
-  function record(value: string) {
-    const id = value.trim();
-    if (goalIds.has(id)) landed.add(id);
-  }
-  for await (const chunk of chunks) {
-    const fields = (pending + decoder.write(chunk)).split('\0');
-    pending = fields.pop() ?? '';
-    for (const field of fields) record(field);
-  }
-  record(pending + decoder.end());
-  return landed;
-}
-
-async function readMainLanded(
-  repository: string, goalIds: ReadonlySet<string>, landingTip?: string,
-): Promise<ReadonlySet<string>> {
-  const commit = landingTip ?? (await pinGit(repository)).commit;
-  const git = spawn(executable, [
-    `--git-dir=${repository}`, 'log', '--no-notes', '--no-show-signature', '-z',
-    '--format=%(trailers:key=Goal-Id,valueonly,separator=%x00)', commit, '--',
-  ], {
-    stdio: ['ignore', 'pipe', 'inherit'],
-    env: { LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' },
-  });
-  const exited = once(git, 'close').then(([code, signal]) => {
-    if (code !== 0) throw new Error(`git log failed (${signal ?? code})`);
-  });
-  const [landed] = await Promise.all([readLandedTrailers(git.stdout, goalIds), exited]);
-  return landed;
-}
-
 export async function readPlannerTree(repository: string, { tree, prefix }: ReturnType<typeof plannerTreeRequest>): Promise<PlannerTree> {
   const git = spawn(executable, [
     `--git-dir=${repository}`, 'ls-tree', '--full-tree', '-r', '-z', '--long', tree, '--', prefix,
@@ -569,6 +536,7 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
   const repository = resolve(bareRepo);
   const { goals, objective, queue, regressionChecks } = splitLoopManifest(readJsonFile(manifest));
   const parsedQueue = parseQueue(Buffer.from(JSON.stringify(queue)), objective !== undefined);
+  const manifestGoals = new Map(parsedQueue.goals.map(goal => [goal.id, goal]));
   const files = repositoryLoopState(state);
   const planner: PlannerIO | undefined = objective === undefined ? undefined : {
     ...files,
@@ -587,7 +555,13 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
   try {
     const path = join(directory, 'manifest.json');
     const result = await runLoop(goals, {
-      readLanded: (landingTip, goalIds) => readMainLanded(repository, goalIds, landingTip),
+      readLanded: (landingTip, goalIds, admitted) => readMainLanded(repository, goalIds, id => {
+        const goal = manifestGoals.get(id);
+        if (goal !== undefined) return goal;
+        const contract = admitted.get(id);
+        if (contract === undefined) throw new Error(`Missing goal contract ${id}`);
+        return parseQueue(Buffer.from(singleGoalManifest({ ...queue, goals: [contract] }, id))).goals[0];
+      }, landingTip),
       async runGoal(id, admitted) {
         const dispatchQueue = admitted === undefined ? queue : { ...queue, goals: [admitted] };
         writeFileSync(path, singleGoalManifest(dispatchQueue, id), { mode: 0o600 });

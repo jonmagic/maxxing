@@ -318,6 +318,33 @@ const defaults: Steps = {
   reviewPrompt, verdict: reviewVerdict, report: message => console.error(message),
 };
 
+async function verifyTargetPhase(store: string, stateDir: string, settings: TargetSettings, phase: Phase,
+  tree: string, attempt: Attempt, receipt: string, steps = defaults): Promise<TargetGateReceipt[]> {
+  const commands = settings[phase];
+  const results = await steps.scratch(store, stateDir, async root => {
+    const snapshotDir = join(root, 'tree');
+    const tempDir = join(root, 'tmp');
+    await steps.checkout(store, tree, snapshotDir);
+    steps.makeTemp(tempDir);
+    return steps.gate({
+      settings: { ...settings, checks: phase === 'checks' ? commands : [], health: phase === 'health' ? commands : [] },
+      snapshotDir, tempDir, storeDir: store, stateDir, timeoutMs: 30_000, maxOutputBytes: 32 * 1024,
+    });
+  });
+  await attempt.write(receipt, Buffer.from(evidence(phase, results)));
+  requireThat(results.length > 0 && results.length <= commands.length &&
+    (results.length === commands.length || !commandPassed(results.at(-1)!)), `Missing target ${phase} results`);
+  return results;
+}
+
+export async function checkTargetTipHealth(store: string, state: string, settings: TargetSettings,
+  tree: string, attempt: Attempt, phase: 'baseline' | 'rollback'): Promise<boolean> {
+  const results = await verifyTargetPhase(store, state, settings, 'health', tree, attempt, `${phase}.json`);
+  requireThat(results.every(result => result.termination === 'exit' && Number.isInteger(result.code)),
+    `Uncertain target ${phase} health; main was not changed`);
+  return results.every(commandPassed);
+}
+
 export function targetTrailers(goal: TargetGoal): Trailers {
   return {
     'Goal-Id': goal.id,
@@ -386,24 +413,8 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         if (editable.has(path)) originals.set(path, bytes);
         files.push([path, decoder.decode(bytes)]);
       }
-      const verify = async (phase: Phase, tree: string, attempt: Attempt): Promise<TargetGateReceipt[]> => {
-        const commands = settings[phase];
-        const results = await steps.scratch(store, stateDir, async root => {
-          const snapshotDir = join(root, 'tree');
-          const tempDir = join(root, 'tmp');
-          await steps.checkout(store, tree, snapshotDir);
-          steps.makeTemp(tempDir);
-          return steps.gate({
-            settings: { ...settings, checks: phase === 'checks' ? commands : [], health: phase === 'health' ? commands : [] },
-            snapshotDir, tempDir, storeDir: store, stateDir, timeoutMs: 30_000, maxOutputBytes: 32 * 1024,
-          });
-        });
-        const json = evidence(phase, results);
-        await attempt.write(phase === 'checks' ? 'gate.json' : 'health.json', Buffer.from(json));
-        requireThat(results.length > 0 && results.length <= commands.length &&
-          (results.length === commands.length || !commandPassed(results.at(-1)!)), `Missing target ${phase} results`);
-        return results;
-      };
+      const verify = (phase: Phase, tree: string, attempt: Attempt) =>
+        verifyTargetPhase(store, stateDir, settings, phase, tree, attempt, phase === 'checks' ? 'gate.json' : 'health.json', steps);
 
       let diagnostic: { check: object } | { review: string } | undefined;
       for (let round = 0; ; round++) {
