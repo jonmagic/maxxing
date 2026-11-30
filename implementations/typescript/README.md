@@ -37,7 +37,7 @@ Replace the three placeholders with your paths. For the basic queue and evidence
 node --no-addons implementations/typescript/src/Maxxing/main.ts run BARE_TARGET STATE_DIRECTORY QUEUE_JSON
 ```
 
-It prints one line when it stops, such as `wait idle new-goal`, and exits 0 only when every goal has landed. Running it again does no new work for goals that already landed. The planner reader and planner pass exist, but `run` does not yet ask the planner for new goals when the queue drains.
+It prints one line when it stops, such as `wait idle new-goal`, and exits 0 only when every goal has landed. Running it again does no new work for goals that already landed. When the manifest has an `objective` and the queue drains, `run` asks the planner for up to two new goals. The planner sees the TypeScript source paths it may edit, example checks, recent landings, and goals that failed with their reasons. A proposal is admitted only when its editable files are TypeScript source paths outside `main.ts` and fixtures, and its checks are short enough to compare against a command's whole output. Anything else is kept in `proposals.json` for a person to review. A goal that fails in two runs is parked in `failures.json` until an operator removes its entry. A planning pass waits ten minutes after the last one, and the loop stops planning after three passes in a row that propose nothing. On November 30, 2026 a planner goal written from an objective landed in a disposable repository: the planner steered around a goal the reviewer had rejected twice, and the new goal passed the gate and the review.
 
 ## Work on another repository
 
