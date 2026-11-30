@@ -45,6 +45,60 @@ export async function validateRepairFixture(): Promise<void> {
     writeFileSync(settings, JSON.stringify({
       branch: 'main', editable: ['fixture.txt'], protected: [], checks: [['true']], health: [['true']], landing: 'local',
     }));
+    for (const scenario of ['oversized-review', 'whitespace-review', 'malformed-once', 'malformed-twice', 'oversized-approval'] as const) {
+      const target = join(root, `${scenario}.git`);
+      const storage = join(root, `${scenario}-state`);
+      await git('init', '--bare', '-q', '--template=', '--initial-branch=main', target);
+      await git(`--git-dir=${target}`, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', join(root, 'seed'), 'main:main');
+      writeFileSync(manifest, queue(scenario));
+      let builds = 0;
+      let reviews = 0;
+      let feedback: string | undefined;
+      const repairing = scenario.endsWith('-review');
+      const reason = (scenario === 'whitespace-review' ? ' '.repeat(2000) : '') +
+        'Production defect: ' + '\u{1f642}'.repeat(380);
+      const execute = () => runTargetQueue(target, storage, manifest, settings, {
+        async infer(route, prompt) {
+          if (route.model === 'offline-builder') {
+            ++builds;
+            const request = JSON.parse(prompt.slice(prompt.indexOf('\n') + 1));
+            if (builds === 2) {
+              assert.equal(request.diagnostic.review, feedback);
+              assert.ok(Buffer.byteLength(request.diagnostic.review) < 1024);
+            }
+            return JSON.stringify({ edits: [{ path: 'fixture.txt', old: 'original', new: builds === 1 ? 'A' : 'B' }] });
+          }
+          ++reviews;
+          if (scenario === 'oversized-approval') return JSON.stringify({ accept: true, reason });
+          if (scenario.startsWith('malformed')) {
+            assert.equal(prompt.includes('previous reply was malformed'), reviews === 2);
+            if (scenario === 'malformed-twice' || reviews === 1) return '{"accept":true}';
+          } else if (reviews === 1) {
+            feedback = 'Production defect: ' + '\u{1f642}'.repeat(248) + '[truncated]';
+            return JSON.stringify({ accept: false, reason });
+          }
+          return '{"accept":true,"reason":"Verified repaired candidate"}';
+        },
+        report() {},
+      });
+      if (scenario === 'malformed-twice' || scenario === 'oversized-approval') {
+        await assert.rejects(execute, /Invalid independent verdict after reviewer retry/);
+        assert.equal(await git(`--git-dir=${target}`, 'rev-parse', 'main'), base);
+      } else {
+        await execute();
+        assert.equal((await git(`--git-dir=${target}`, 'show', 'main:fixture.txt')).trim(),
+          repairing ? 'B' : 'A');
+      }
+      assert.equal(builds, repairing ? 2 : 1);
+      assert.equal(reviews, 2);
+      const attempts = readdirSync(join(storage, 'evidence'));
+      assert.equal(attempts.length, builds);
+      if (scenario.startsWith('malformed')) {
+        const evidence = join(storage, 'evidence', attempts[0]);
+        assert.equal(readFileSync(join(evidence, 'review.json'), 'utf8'), '{"accept":true}');
+        assert.ok(readFileSync(join(evidence, 'review-retry.json'), 'utf8'));
+      }
+    }
     writeFileSync(manifest, queue('Alternation'));
     let builds = 0;
     let reviews = 0;

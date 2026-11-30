@@ -49,9 +49,9 @@ The server only reads. It answers `GET` and `HEAD` for `/`, `/app.js`, and `/sta
 
 - **Repository.** The branch, the tip commit, how far it is ahead of its upstream, and the count of uncommitted changes, from Git with optional locks off.
 - **Landings.** Up to twelve recent commits on the checkout's current branch and on each configured bare target's `main` that carry a `Goal-Id` trailer. An engine `Rollback-Of` removes that landing from the view. A plain human revert does not.
-- **Goals.** The queue manifest and the native state's `admitted.json` supply goal IDs, titles, and dependencies. `failures.json` supplies failure counts. A goal waiting on a prerequisite is marked waiting; two failed runs park it. This is a view of durable state, not a live inference monitor.
+- **Goals.** The queue manifest and the native state's `admitted.json` supply goal IDs, titles, and dependencies. `failures.json` supplies failure counts and an engine-owned failure category, such as failed checks, rejected review, or stalled repair. Unknown failures direct the operator to private engine state rather than copying arbitrary output into the snapshot. A goal waiting on a prerequisite is marked waiting; two failed runs park it, including a stalled repair parked immediately by the engine. Landed goals do not show stale failure reasons. This is a view of durable state, not a live inference monitor.
 
-The server shortens your home directory to `~`, bounds displayed strings, and only returns the fields listed above. It does not read evidence, diffs, review files, provider output, or credentials. The dashboard can still show goal titles and the checkout tip's subject, so share it only with people allowed to see them. Each snapshot is reused for one second.
+The server shortens your home directory to `~`, bounds displayed strings, and only returns the fields listed above. Failure categories come from a fixed list, not raw saved check, reviewer, or provider text, and the browser renders them as text rather than HTML. It does not read evidence, diffs, review files, provider output, or credentials. The dashboard can still show goal titles and the checkout tip's subject, so share it only with people allowed to see them. Each snapshot is reused for one second.
 
 ## Files
 

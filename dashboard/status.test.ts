@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { recordFailure } from '../implementations/typescript/src/Maxxing/native_loop.ts';
 import { collectStatus } from './status.ts';
 
 test('engine rollback reopens a goal; human revert leaves it landed', async () => {
@@ -42,7 +45,80 @@ test('engine rollback reopens a goal; human revert leaves it landed', async () =
     const snapshot = await status();
     assert.equal(snapshot.runs[0].goals[0].state, 'ready');
     assert.deepEqual(snapshot.runs[0].landings, []);
+
+    mkdirSync(state);
+    const reason = `Repair stalled: candidate repeats an earlier rejection at ${homedir()}\n<script>alert(1)</script> ` + 'x'.repeat(500);
+    writeFileSync(join(state, 'failures.json'), JSON.stringify({ example: { count: 2, reason } }));
+    const parked = (await status()).runs[0].goals[0];
+    assert.equal(parked.state, 'parked');
+    assert.equal(parked.reason, 'Repair stalled: candidate repeats an earlier rejection');
+    assert.ok(!parked.reason.includes(homedir()));
+    assert.ok(!parked.reason.includes('\n'));
+    assert.ok(parked.reason.length <= 320);
+
+    writeFileSync(join(state, 'failures.json'), JSON.stringify({ example: { count: 1, reason: 'Target checks rejected the candidate (exit 7)' } }));
+    assert.equal((await status()).runs[0].goals[0].reason, 'Deterministic checks rejected the candidate');
+    writeFileSync(join(state, 'failures.json'), JSON.stringify({ example: { count: 1, reason: 'Review rejected: "private reviewer output"' } }));
+    assert.equal((await status()).runs[0].goals[0].reason, 'Independent review rejected the candidate');
+    for (const reason of [
+      'Candidate rejected: "private reviewer output"',
+      'Native inference failed: private provider output',
+      'arbitrary output with credentials',
+      'Invalid independent verdict after reviewer retry',
+    ]) {
+      writeFileSync(join(state, 'failures.json'), JSON.stringify({ example: { count: 2, reason } }));
+      const snapshot = await status();
+      assert.ok(!JSON.stringify(snapshot).includes(reason));
+      assert.ok(snapshot.runs[0].goals[0].reason);
+    }
+    for (const [reason, category] of [
+      ['Review rejected: ' + JSON.stringify('private review '.repeat(80)), 'Independent review rejected the candidate'],
+      ['Target checks rejected the candidate: ' + JSON.stringify({ stderr: 'private check '.repeat(100) }), 'Deterministic checks rejected the candidate'],
+      ['Deterministic gate rejected the candidate: ' + JSON.stringify({ kind: 'check', stderr: 'private gate '.repeat(100) }), 'Deterministic checks rejected the candidate'],
+    ]) {
+      writeFileSync(join(state, 'failures.json'), JSON.stringify(recordFailure({}, 'example', reason, false)));
+      const failed = (await status()).runs[0].goals[0];
+      assert.equal(failed.reason, category);
+      assert.ok(!JSON.stringify(failed).includes('private'));
+    }
+
+    await assert.rejects(collectStatus(repo, [{ store, state: manifest, manifest }]));
   } finally {
     rmSync(root, { recursive: true });
   }
+});
+
+test('browser renders failure reasons as text, not markup', async () => {
+  class Element {
+    className = '';
+    textContent = '';
+    children: Element[] = [];
+    set innerHTML(_value: string) { assert.fail('Status must never become HTML'); }
+    append(...children: Element[]) { this.children.push(...children); }
+    replaceChildren(...children: Element[]) { this.children = children; }
+  }
+  const main = new Element();
+  const reason = '<img src=x onerror=alert(1)>';
+  const status = {
+    host: 'fixture', time: 0, load: [0], landings: [],
+    repo: { branch: 'fixture', commit: 'abc', time: 0, ahead: 0, changes: 0, subject: 'fixture' },
+    runs: [{ name: 'fixture', landings: [], goals: [
+      { id: 'failed', title: 'Fixture', state: 'failed', failures: 1, commit: null, reason },
+    ] }],
+  };
+  const source = stripTypeScriptTypes(readFileSync(new URL('./app.ts', import.meta.url), 'utf8'))
+    .replace('import.meta.url', '"https://example.invalid/app.js"');
+  runInNewContext(source, {
+    URL, setInterval() {},
+    document: {
+      hidden: false, addEventListener() {},
+      querySelector: (selector: string) => selector === 'main' ? main : new Element(),
+      createElement: () => new Element(),
+    },
+    fetch: async () => ({ ok: true, json: async () => status }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const row = main.children[1].children[2].children[0];
+  assert.equal(row.children.at(-1)?.className, 'reason');
+  assert.equal(row.children.at(-1)?.textContent, reason);
 });

@@ -144,6 +144,31 @@ async function scenario(live: boolean): Promise<void> {
       if (error === changedGroup) assert.equal(scratch, '');
       else assert.ok(scratch && !git.exists(scratch));
     }
+    if (live) {
+      const run = async (...args: string[]) => {
+        const result = await git.runCommand([executable, `--git-dir=${store}`, ...args], {
+          cwd: dir, timeoutMs: 10000, maxOutputBytes: 65536,
+          env: { LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+        });
+        assert.equal(result.code, 0, result.stderr.toString());
+        return result.stdout.toString().trim();
+      };
+      const updated = await run('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+        'commit-tree', tree, '-p', commit, '-m', 'File to delete');
+      await run('update-ref', ref, updated, commit);
+      const temporary = {
+        create: () => mkdtempSync(join(dir, 'delete-')),
+        remove: rmdirSync,
+      };
+      for (const forbidden of ['private.txt', 'outside.txt']) {
+        await assert.rejects(stageTargetWith(store, settings, [{ path: forbidden, content: null }], temporary), denied);
+      }
+      const deleted = await stageTargetWith(store, settings, [{ path, content: null }], temporary);
+      assert.equal(deleted.tree, base);
+      assert.match(deleted.diff.toString(), /deleted file mode 100644/);
+      assert.match(deleted.diff.toString(), /\+\+\+ \/dev\/null/);
+      assert.equal(await run('rev-parse', ref), updated);
+    }
   } finally {
     remove(cleanupPath);
     assert.ok(!git.exists(dir));

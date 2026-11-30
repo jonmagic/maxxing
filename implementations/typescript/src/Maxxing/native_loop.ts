@@ -82,18 +82,16 @@ export function recordFailure(state: FailureState, id: string, reason: string, a
   const previous = Object.hasOwn(state, id) ? state[id] : undefined;
   const count = previous ? previous.count + (alreadyFailedThisRun ? 0 : 1) : 1;
   if (!Number.isSafeInteger(count)) throw new Error(`Failure count exceeds safe integer range for ${id}`);
-  let start = reason.length;
-  let bytes = 0;
-  while (start > 0) {
-    let next = start - 1;
-    const last = reason.charCodeAt(next);
-    const before = reason.charCodeAt(next - 1);
-    if (last >= 0xdc00 && last <= 0xdfff && before >= 0xd800 && before <= 0xdbff) next--;
-    bytes += Buffer.byteLength(reason.slice(next, start), 'utf8');
-    if (bytes > reasonByteLimit) break;
-    start = next;
+  const bytes = Buffer.from(reason, 'utf8');
+  if (bytes.length > reasonByteLimit) {
+    const marker = '[truncated]';
+    let end = 256;
+    while ((bytes[end] & 0xc0) === 0x80) end--;
+    let start = bytes.length - (reasonByteLimit - end - Buffer.byteLength(marker));
+    while ((bytes[start] & 0xc0) === 0x80) start++;
+    reason = bytes.toString('utf8', 0, end) + marker + bytes.toString('utf8', start);
   }
-  return { ...state, [id]: { count, reason: reason.slice(start) } };
+  return { ...state, [id]: { count, reason } };
 }
 
 export function parkedFriction(state: FailureState): ReadonlyArray<Readonly<{ id: string; reason: string }>> {

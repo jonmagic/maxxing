@@ -10,7 +10,12 @@ export async function validateLoopFailuresFixture(): Promise<void> {
   const once = Object.freeze(recordFailure(absent, '__proto__', 'original', false));
   const short = 'x'.repeat(999);
   assert.deepEqual(recordFailure(once, '__proto__', '\u{1f600}' + short, true),
-    { ['__proto__']: { count: 1, reason: short } });
+    { ['__proto__']: { count: 1, reason: '\u{1f600}' + 'x'.repeat(252) + '[truncated]' + 'x'.repeat(733) } });
+  const diagnostic = recordFailure({}, 'checks',
+    'Deterministic checks failed: stdout=' + 'x'.repeat(4000) + '; stderr=missing required export', false).checks.reason;
+  assert.ok(diagnostic.startsWith('Deterministic checks failed: stdout='));
+  assert.ok(diagnostic.endsWith('; stderr=missing required export'));
+  assert.ok(Buffer.byteLength(diagnostic) <= 1000);
   assert.deepEqual(once, { ['__proto__']: { count: 1, reason: 'original' } });
   assert.deepEqual(parseFailures(JSON.stringify(once)), once);
   assert.deepEqual(parseFailures('{"max":{"count":9007199254740991,"reason":""}}'),
@@ -22,10 +27,11 @@ export async function validateLoopFailuresFixture(): Promise<void> {
   assert.equal(Buffer.byteLength(suffix, 'utf8'), 1000);
   const missing = 'goal did not land on main';
   const first = { retry: { count: 1, reason: 'first' }, miss: { count: 1, reason: missing } };
-  const second = { retry: { count: 2, reason: suffix }, miss: { count: 2, reason: missing } };
+  const boundedReason = 'prefix\u{1f600}' + '\u00e9'.repeat(123) + '[truncated]' + '\u00e9'.repeat(364) + '\u{1f600}';
+  const second = { retry: { count: 2, reason: boundedReason }, miss: { count: 2, reason: missing } };
   const withoutRetry = { miss: second.miss };
   const missFriction = { id: 'miss', reason: missing };
-  const both = [{ id: 'retry', reason: suffix }, missFriction];
+  const both = [{ id: 'retry', reason: boundedReason }, missFriction];
   const files = new Map<string, string>();
   const readFailures = () => files.get('failures.json') ?? null;
   const cases = [
