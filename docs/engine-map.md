@@ -21,3 +21,5 @@ The TypeScript [native loop](../implementations/typescript/src/Maxxing/native_lo
 The [multilingual ambition](../AMBITION.md) tracks the next handoffs. The [guide refresh](guide-refresh.md) tracks the work and acceptance checks for the latest guide changes, including continuous discovery, resumable events, and fleet supervision.
 
 The TypeScript [repair guard](../implementations/typescript/src/Maxxing/native_repair.ts) detects recurring rejected trees or failure signatures across runs and links back to bounded private attempt evidence. The [watchdog fault fixture](../implementations/typescript/src/Maxxing/native_watchdog_check.ts) proves that a timed-out grandchild releases its lock before the command runner returns.
+
+The [explicit Git sync commands](../implementations/typescript/src/Maxxing/native_remote_sync.ts) verify a prospective fast-forward and its health before moving a ref. [Issue intake](../implementations/typescript/src/Maxxing/native_issue_intake.ts) reads a labeled issue and drafts a contract for a person to review; it never schedules the draft.

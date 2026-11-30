@@ -89,19 +89,23 @@ async function repoStatus(repo: string): Promise<Status['repo']> {
   };
 }
 
-const landingFormat = '%h%x1f%ct%x1f%(trailers:key=Goal-Id,valueonly,separator=%x2c)%x1e';
+const landingFormat = '%h%x1f%H%x1f%P%x1f%ct%x1f%(trailers:key=Goal-Id,valueonly,separator=%x2c)%x1f%(trailers:key=Rollback-Of,valueonly,separator=%x2c)%x1e';
 
 function readLandings(log: string): Landing[] {
-  return log.split('\x1e').map(entry => entry.trim().split('\x1f'))
-    .filter(fields => fields.length === 3 && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(fields[2]))
-    .map(([commit, time, goal]) => ({ commit, goal: tidy(goal), time: Number(time) * 1000 }));
+  const rows = log.split('\x1e').map(entry => entry.replace(/^\n/, '').split('\x1f'))
+    .filter(fields => fields.length === 6);
+  const rolledBack = new Set(rows.filter(([, , parents, , goal, rollback]) =>
+    goal === '' && /^[a-f0-9]{40}$/.test(rollback) && parents === rollback).map(([, , , , , rollback]) => rollback));
+  return rows.filter(([, full, , , goal, rollback]) =>
+    rollback === '' && !rolledBack.has(full) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(goal))
+    .map(([commit, , , time, goal]) => ({ commit, goal: tidy(goal), time: Number(time) * 1000 }));
 }
 
 async function runStatus({ store, state, manifest }: TargetRun): Promise<RunStatus> {
   const [queue, admitted, failureState, { stdout }] = await Promise.all([
     readJson(manifest), readJson(join(state, 'admitted.json'), true), readJson(join(state, 'failures.json'), true),
     run('/usr/bin/git', [`--git-dir=${store}`, 'log', '--no-notes', '--no-show-signature',
-      '--grep=^Goal-Id:', `--format=${landingFormat}`, 'refs/heads/main', '--'], {
+      '--grep=^Goal-Id:', '--grep=^Rollback-Of:', `--format=${landingFormat}`, 'refs/heads/main', '--'], {
       env: { GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
         GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
       maxBuffer: documentCap, timeout: 5000,

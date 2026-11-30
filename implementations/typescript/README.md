@@ -45,7 +45,7 @@ When the manifest has an `objective` and the queue drains, `run` asks the planne
 
 A goal that fails in two runs is parked in `failures.json` until an operator removes its entry. Provider failures don't count toward that limit. A planning pass waits ten minutes after the last one, and the planner stops asking after three empty passes against the same objective and tip. Add `--watch` after the arguments to keep re-reading the manifest and resuming work every ten minutes. Run one loop per target and keep it in a terminal or run the same command under your process manager. SIGINT or SIGTERM lets the current pass finish and then stops the watch.
 
-The worker and check runner owns a separate process group for each command. A timeout kills the group, not only its leader. The repair guard also stops a goal when a builder proposes a previously rejected tree or a different tree hits the same deterministic check or review failure. It keeps bounded signatures in private `repairs.json` and links to the original diff and failure evidence in `stall.json`. Signatures apply only to the same pinned base and contract (and target settings, for `run-target`). Stop the loop before clearing a goal's failure and repair state to retry the same revision.
+The worker and check runner owns a separate process group for each command. A timeout kills the group, not only its leader. The repair guard also stops a goal when a builder proposes a previously rejected tree or a different tree hits the same deterministic check or review failure. It keeps bounded signatures in private `repairs.json` and links to the original diff and failure evidence in `stall.json`. Signatures apply only to the same pinned base and contract (and target settings, for `run-target`). To retry the same revision from scratch, stop the loop before clearing the signature ledger and the goal's failure record.
 
 ## Work on another repository
 
@@ -80,6 +80,18 @@ Set `"builderMode": "workspace"` in the target settings to use `copilotBuilder` 
 The workspace builder runs Linux Copilot in a local Docker container without mounting the host home, keychain, target store, or engine state. Use a trusted local Linux image with CA certificates, `/bin/sh`, and GNU `timeout`. Configure `MAXXING_WORKSPACE_IMAGE` with its full `sha256:` image ID, `MAXXING_WORKSPACE_DOCKER_SOCKET` with the canonical absolute path of the local Docker socket, and `MAXXING_WORKSPACE_COPILOT` with the canonical absolute path to the matching trusted Linux Copilot executable. Supply `COPILOT_GITHUB_TOKEN` in the environment. Maxxing does not pull the image or install the CLI. Run the same `run-target` command shown above.
 
 The offline selfcheck covers workspace isolation and protected-path rejection. The live proof landed a one-line edit inside a 213 KB disposable target file with an unchanged protected file, then replayed at the same commit without credentials. `run` and `run-queue` continue to use patch builders.
+
+### Sync or draft a goal explicitly
+
+The loop stays local unless you run `pull` or `push`. Sync accepts a canonical local bare repository path or a GitHub HTTPS repository URL. It fetches into a disposable repository, checks the paths touched by incoming commits (even edits later undone), and verifies the new tip's health before moving a ref. Both commands refuse divergence or a change to the destination tip during verification. Push uses normal Git fast-forward rules, never force. For authenticated GitHub sync, use `MAXXING_SYNC_GITHUB_TOKEN` and make `gh` available to Git's credential helper.
+
+```sh
+node --no-addons implementations/typescript/src/Maxxing/main.ts pull BARE_TARGET STATE_DIRECTORY SETTINGS_JSON REMOTE
+node --no-addons implementations/typescript/src/Maxxing/main.ts push BARE_TARGET STATE_DIRECTORY SETTINGS_JSON REMOTE
+node --no-addons implementations/typescript/src/Maxxing/main.ts intake OWNER/REPO ISSUE_NUMBER SETTINGS_JSON EDITABLE_PATH
+```
+
+`intake` reads an open GitHub issue with the `maxxing-goal` label and prints a `needs-human` goal proposal. You supply one or more editable paths and the target settings supply the checks. The issue's title and body are proposal text, not permission to change paths or run commands. Review the printed goal before adding it to a queue. Intake never edits the issue, writes a queue, opens a PR, or starts implementation. It also accepts `MAXXING_SYNC_GITHUB_TOKEN` to read private issues.
 
 ## Check the local target
 

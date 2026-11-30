@@ -63,7 +63,8 @@ function route<P extends 'openai' | 'copilot'>(input: unknown, provider: P): Rou
   return Object.freeze({ provider, model: text(fields.model, 128, 'model'), effort: text(fields.effort, 64, 'effort') });
 }
 
-function readGoal(input: unknown, settings: TargetSettings, pathRules: TargetSettings): TargetGoal {
+export function parseTargetGoal(input: unknown, settings: TargetSettings,
+  pathRules: TargetSettings = { ...settings, editable: ['**'], protected: [] }): TargetGoal {
   const fields = object(input, ['id', 'ambitionId', 'title', 'body', 'editableFiles', 'contextFiles', 'checks']);
   const seen = new Set<string>();
 
@@ -112,7 +113,7 @@ export function parseTargetQueue(raw: Buffer, settings: TargetSettings, allowEmp
   const ids = new Set<string>();
   const spellings = new Map<string, string>();
   const goals = Object.freeze(array(fields.goals, allowEmpty ? 0 : 1, 128, 'goal').map(input => {
-    const goal = readGoal(input, settings, pathRules);
+    const goal = parseTargetGoal(input, settings, pathRules);
     const id = goal.id.toLowerCase();
     if (ids.has(id)) invalid(`duplicate goal ${goal.id}`);
     ids.add(id);

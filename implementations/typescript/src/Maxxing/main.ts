@@ -190,6 +190,9 @@ async function main(args: string[]): Promise<number> {
           const { validateRepairFixture } = await import('./native_repair_check.ts');
           await validateRepairFixture();
           console.log('PASS TypeScriptRepairStallAndOscillation');
+          const { validateExchangeFixture } = await import('./native_exchange_check.ts');
+          await validateExchangeFixture();
+          console.log('PASS TypeScriptSafeSyncAndIssueIntake');
           const { verifyQueue } = await import('./queue_fixture.ts');
           await verifyQueue();
           console.log('selfcheck passed');

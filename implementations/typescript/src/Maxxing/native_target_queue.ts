@@ -339,7 +339,7 @@ async function verifyTargetPhase(store: string, stateDir: string, settings: Targ
 }
 
 export async function checkTargetTipHealth(store: string, state: string, settings: TargetSettings,
-  tree: string, attempt: Attempt, phase: 'baseline' | 'rollback'): Promise<boolean> {
+  tree: string, attempt: Attempt, phase: 'baseline' | 'rollback' | 'pull' | 'push'): Promise<boolean> {
   const results = await verifyTargetPhase(store, state, settings, 'health', tree, attempt, `${phase}.json`);
   requireThat(results.every(result => result.termination === 'exit' && Number.isInteger(result.code)),
     `Uncertain target ${phase} health; main was not changed`);

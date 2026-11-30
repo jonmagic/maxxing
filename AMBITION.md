@@ -16,7 +16,16 @@ After verifying its own landing and replay, each implementation bootstraps an ex
 
 ## Lead with one implementation
 
-One implementation at a time leads the guide's next milestone, and the others port only what it has proven. Building every feature in every language before moving on slows down learning what actually works. As of November 29, 2026, TypeScript leads, and its next milestone is working on a repository other than Maxxing.
+One implementation at a time leads the guide's next milestone, and the others port only what it has proven. TypeScript now runs its own queue and external targets without a separate driver. It leads the next port queue: workspace file-tool builders, verified rollback and replay, watchdog and repair guards, and explicit Git sync and issue intake.
+
+Port the capabilities in that order. Each port needs a sandboxed tool-driven landing and protected-path rejection, an exact engine rollback and plain human revert after state loss, a hung grandchild and A→B→A fault, and an offline fast-forward/divergence and intake proof before it can take unattended targets.
+
+| Port goal | Starting point |
+| --- | --- |
+| C#: port target lifecycle and fault checks | Extend the [verified landing and recovery path](implementations/csharp/README.md). |
+| Swift: port target lifecycle and fault checks | Build from the [native queue and process cleanup checks](implementations/swift/README.md). |
+| Ruby: port target lifecycle and fault checks | Build from the [native queue and state-loss replay checks](implementations/ruby/README.md). |
+| Go: port target lifecycle and fault checks | Finish the [native queue landing and replay](implementations/go/README.md) first, then port the verified behavior. |
 
 ## Apply the findings from the running engine
 

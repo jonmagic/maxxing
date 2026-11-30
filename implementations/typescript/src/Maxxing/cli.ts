@@ -1,4 +1,4 @@
-const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | run BARE_REPO STATE MANIFEST [--watch] | run-target BARE_REPO STATE MANIFEST SETTINGS [--watch] | status BARE_REPO';
+const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | run BARE_REPO STATE MANIFEST [--watch] | run-target BARE_REPO STATE MANIFEST SETTINGS [--watch] | status BARE_REPO | pull BARE_REPO STATE SETTINGS REMOTE | push BARE_REPO STATE SETTINGS REMOTE | intake OWNER/REPO ISSUE SETTINGS EDITABLE_PATH...';
 
 async function run(args: readonly string[]): Promise<number> {
   try {
@@ -136,11 +136,32 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       return 0;
     });
   }
+  if (args.length === 1 && args[0] === '--fixture-native-exchange') {
+    return import('./native_exchange_check.ts').then(async ({ validateExchangeFixture }) => {
+      await validateExchangeFixture();
+      console.log('PASS TypeScriptSafeSyncAndIssueIntake');
+      return 0;
+    });
+  }
   if (args.length === 4 && args[0] === 'run') {
     return run(args);
   }
   if ((args.length === 5 || args.length === 6 && args[5] === '--watch') && args[0] === 'run-target') {
     return runTarget(args);
+  }
+  const [command, first, second, third, fourth] = args;
+  if (args.length === 5 && (command === 'pull' || command === 'push')) {
+    return import('./native_remote_sync.ts').then(async ({ syncTarget }) => {
+      const result = await syncTarget(command, first, second, third, fourth);
+      console.log(`${result.moved ? command : 'already in sync'} ${result.commit}`);
+      return 0;
+    });
+  }
+  if (args.length >= 5 && command === 'intake') {
+    return import('./native_issue_intake.ts').then(async ({ intakeIssue }) => {
+      console.log(JSON.stringify(await intakeIssue(first, second, third, args.slice(4)), null, 2));
+      return 0;
+    });
   }
   if (args.length === 2 && args[0] === 'status') {
     return status(args[1]);

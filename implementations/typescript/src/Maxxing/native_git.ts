@@ -415,6 +415,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   }
   return Object.freeze({
     commit,
+    tree: pinned.tree,
     async landing() {
       return transaction(landing);
     },
@@ -604,6 +605,17 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
         const current = await gate();
         check(current.snapshot === snapshot && current.tip === oldTip, 'repository or main changed before CAS');
         await git(['update-ref', '--no-deref', ref, oid(newTip), oid(oldTip)]);
+      });
+    },
+    async fastForward(newTip: string, checkedTree: string): Promise<void> {
+      return transaction(async snapshot => {
+        const body = commitBody(await verified('commit', newTip));
+        check(newTip !== commit && body.tree === checkedTree, 'sync target was not health checked');
+        await verifiedTree(body.tree);
+        await git(['merge-base', '--is-ancestor', commit, oid(newTip)]);
+        const current = await gate();
+        check(current.snapshot === snapshot && current.tip === commit, 'repository or main changed before sync');
+        await git(['update-ref', '--no-deref', ref, oid(newTip), commit]);
       });
     },
   });
