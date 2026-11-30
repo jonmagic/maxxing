@@ -196,7 +196,18 @@ def selfcheck
   ensure
     remove_tree(directory)
   end
-  puts 'PASS RubyGitFixture', 'selfcheck passed'
+  puts 'PASS RubyGitFixture'
+end
+
+def selfcheck_queue
+  require_relative 'queue_fixture'
+  directory = File.join(File.realpath(ENV.fetch('TMPDIR', '/tmp')), unique_name('maxxing-ruby-queue-'))
+  Dir.mkdir(directory, 0700)
+  begin
+    RubyQueueFixture.new(directory).verify
+  ensure
+    remove_tree(directory)
+  end
 end
 
 case ARGV
@@ -209,9 +220,13 @@ when ['--fixture-native-gate']
 when ['--fixture-native-contracts']
   require_relative 'native_contracts'
   NativeContracts.fixture
-when ['selfcheck']
+when ['selfcheck'], ['--fixture-trusted-health']
   begin
     selfcheck
+    if ARGV == ['selfcheck']
+      selfcheck_queue
+      puts 'selfcheck passed'
+    end
   rescue StandardError => error
     warn "selfcheck failed: #{error.message}"
     exit 1
@@ -237,9 +252,12 @@ else
       warn "run-queue failed: #{error.message}"
       exit 1
     end
+  elsif ARGV.first == 'status' && ARGV.length == 2
+    require_relative 'cli_actions'
+    exit CliActions.status(ARGV.fetch(1))
   else
     require_relative 'cli_actions'
-    reserved = %w[selfcheck --help --version run-queue --fixture-native-queue --fixture-native-gate --fixture-native-contracts --fixture-native-state --fixture-native-inference]
+    reserved = %w[selfcheck --help --version run-queue status --fixture-trusted-health --fixture-native-queue --fixture-native-gate --fixture-native-contracts --fixture-native-state --fixture-native-inference]
     if ARGV.length == 1 && !reserved.include?(ARGV.first) && CliActions::HELP_ALIASES.include?(ARGV.first)
       puts CliActions::USAGE
     else

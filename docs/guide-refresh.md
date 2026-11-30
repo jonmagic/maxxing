@@ -35,10 +35,13 @@ The first pass verifies the verdict format. Durable outage parking belongs to th
 
 - C# runs accepted and incomplete verdicts through the normal queue path in a [credential-free selfcheck](../implementations/csharp/src/Maxxing/SelfCheckQueue.cs) at `500d31b`. Separate cases interrupt the run after the ref advances but before the attempt receipt, and wipe all local state after a successful landing. Both replay without another model call or ref update. The normal sandbox gate and health check run this fixture with its own inner checks.
 - TypeScript landed and replayed the [offline status contract](../implementations/typescript/goals/guide-status.json) at `06ca10d`. Its [credential-free selfcheck](../implementations/typescript/src/Maxxing/queue_fixture.ts) now uses `run-queue` and `status` with real Git and sandboxed gates. It verifies an accepted change, a malformed approval, and an explicit rejection. Separate recovery cases kill the queue after `main` advances and remove the full local state directory after a clean landing. Both restart at the same commit with a fresh replay receipt and without calling either provider. The fixture uses only engine-owned history.
+- Ruby's [credential-free selfcheck](../implementations/ruby/src/Maxxing/queue_fixture.rb) exercises real Git, sandboxed gates, the local `status` command, and separate accepted, malformed and negative verdicts. It kills the queue after ref advance in one target and removes local state after a clean landing in another. Both recover at the landed commit without inference or a new attempt. Ruby's replay currently uses matching Git trailers and leaves any existing evidence in place.
 
 The C# fixture controls all writes to its target. Run `sh implementations/csharp/verify-recovery.sh` on macOS to kill the real queue process after Git advances the ref. The restart replayed without inference or a ref update. The abandoned worktree was still present, so restart cleanup remains open.
 
-C# and TypeScript recognize previous landings from Git trailers. A disposable C# test confirmed that matching trailers alone can also be recognized as a landing. Recovery from mixed-trust history needs authenticated landing records.
+C#, Ruby, and TypeScript recognize previous landings from Git trailers. A disposable C# test confirmed that matching trailers alone can also be recognized as a landing. Recovery from mixed-trust history needs authenticated landing records.
+
+Ruby's native queue landed [TypeScript health compatibility](../implementations/ruby/goals/guide-typescript-health.json) at `fa3db70` with live Copilot build and independent review, then replayed it without provider commands. Its sandboxed verifier passed against both the older TypeScript entry point and the current one. The committed base chooses the matching health command.
 
 ## Go state handoff
 

@@ -114,12 +114,12 @@ module NativeGate
       [:check, [main, *args.map(&:b)], expected.b]
     end
     syntax = indexed.map { |source| [:syntax, ['-c', '--', source], nil] }
-    sequence(syntax, [:selfcheck, [], nil], explicit) do |kind, arguments, expected|
+    sequence(syntax, [:selfcheck, [], 'PASS RubyGitFixture'], explicit) do |kind, arguments, expected|
       with_scratch do |scratch, directory|
         params = { 'SNAPSHOT' => root, 'SCRATCH' => scratch, 'STORE' => store, 'STATE' => state }
         if kind == :selfcheck
           with_trusted_sources(trusted, selfcheck_digests, directory) do |trusted_params|
-            argv = command(kind, params.merge(trusted_params), [trusted_params.fetch('SELFCHECK'), 'selfcheck'])
+            argv = command(kind, params.merge(trusted_params), [trusted_params.fetch('SELFCHECK'), '--fixture-trusted-health'])
             execute(kind, argv, scratch, scratch, expected)
           end
         else
@@ -232,7 +232,7 @@ module NativeGate
     trusted_params = { 'SELFCHECK' => '/trusted/main.rb', 'TRUSTED_GIT' => '/trusted/native_git.rb',
                        'TRUSTED_COMMAND' => '/trusted/native_command.rb',
                        'TRUSTED_CONTRACTS' => '/trusted/native_contracts.rb' }
-    trusted = command(:selfcheck, params.merge(trusted_params), ['/trusted/main.rb', 'selfcheck'])
+    trusted = command(:selfcheck, params.merge(trusted_params), ['/trusted/main.rb', '--fixture-trusted-health'])
     prefix = ['/usr/bin/sandbox-exec', '-p', PROFILE + DENIALS, '-D', 'SNAPSHOT=/snapshot with spaces',
               '-D', 'SCRATCH=/scratch/work', '-D', 'STORE=/store', '-D', 'STATE=/state']
     trusted_prefix = prefix.dup
@@ -245,7 +245,7 @@ module NativeGate
                                         '-D', 'TRUSTED_GIT=/trusted/native_git.rb',
                                         '-D', 'TRUSTED_COMMAND=/trusted/native_command.rb',
                                         '-D', 'TRUSTED_CONTRACTS=/trusted/native_contracts.rb'] +
-                      ruby + ['/trusted/main.rb', 'selfcheck'] &&
+                      ruby + ['/trusted/main.rb', '--fixture-trusted-health'] &&
            [syntax, explicit].all? { |argv| argv[2].scan(exec_literals).flatten == ['/usr/bin/ruby'] &&
                                            !argv[2].include?('process-fork') &&
                                            !argv[2].include?('TRUSTED_CONTRACTS') } &&
