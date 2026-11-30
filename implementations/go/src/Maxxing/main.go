@@ -63,6 +63,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			return writeOutput(stdout, stderr, "PASS GoContractsFixture\n")
+		case "--fixture-go-gate-policy":
+			if err := goGatePolicyFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoGatePolicyFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoGatePolicyFixture\n")
 		case "--fixture-go-git-objects":
 			if err := goGitObjectsFixture(); err != nil {
 				fmt.Fprintf(stderr, "GoGitObjectsFixture: %v\n", err)
