@@ -19,9 +19,12 @@ type Goal = { id: string; dependsOn: readonly string[] };
 type Fields = Record<string, unknown>;
 type Result = { line: string; status: 0 | 1 };
 type PlannerFile = 'planner.json' | 'proposals.json' | 'admitted.json';
+type StateFile = PlannerFile | 'failures.json';
+export type FailureState = Readonly<Record<string, Readonly<{ count: number; reason: string }>>>;
 type StateIO = {
+  readFailures(): string | null;
   readState(file: PlannerFile): unknown;
-  writeState(file: PlannerFile, value: PassRecord | readonly unknown[]): void;
+  writeState(file: StateFile, value: PassRecord | readonly unknown[] | FailureState): void;
 };
 type PlannerIO = StateIO & {
   objective: string;
@@ -42,6 +45,51 @@ type LoopIO = {
 
 function isRecord(value: unknown): value is Fields {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+const reasonByteLimit = 1000;
+const failureReason = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+export function parseFailures(raw: string | null): FailureState {
+  if (raw === null) return {};
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch (error) {
+    throw new Error('Invalid failures.json', { cause: error });
+  }
+  if (!isRecord(value)) throw new Error('Invalid failures.json');
+  return Object.fromEntries(Object.entries(value).map(([id, entry]) => {
+    if (!isRecord(entry)) throw new Error('Invalid failures.json');
+    const { count, reason } = entry;
+    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1 ||
+        typeof reason !== 'string' || Buffer.byteLength(reason, 'utf8') > reasonByteLimit) {
+      throw new Error('Invalid failures.json');
+    }
+    return [id, { count, reason }] as const;
+  }));
+}
+
+export function recordFailure(state: FailureState, id: string, reason: string, alreadyFailedThisRun: boolean): FailureState {
+  const previous = Object.hasOwn(state, id) ? state[id] : undefined;
+  const count = previous ? previous.count + (alreadyFailedThisRun ? 0 : 1) : 1;
+  if (!Number.isSafeInteger(count)) throw new Error(`Failure count exceeds safe integer range for ${id}`);
+  let start = reason.length;
+  let bytes = 0;
+  while (start > 0) {
+    let next = start - 1;
+    const last = reason.charCodeAt(next);
+    const before = reason.charCodeAt(next - 1);
+    if (last >= 0xdc00 && last <= 0xdfff && before >= 0xd800 && before <= 0xdbff) next--;
+    bytes += Buffer.byteLength(reason.slice(next, start), 'utf8');
+    if (bytes > reasonByteLimit) break;
+    start = next;
+  }
+  return { ...state, [id]: { count, reason: reason.slice(start) } };
+}
+
+export function parkedFriction(state: FailureState): ReadonlyArray<Readonly<{ id: string; reason: string }>> {
+  return Object.entries(state).filter(([, { count }]) => count >= 2).map(([id, { reason }]) => ({ id, reason }));
 }
 
 export function splitLoopManifest(input: unknown) {
@@ -147,13 +195,13 @@ export function plannerTreeRequest(landingTip: string): Readonly<{ tree: string;
 
 async function runPlan(
   planner: PlannerIO, before: PassView, last: PassRecord | null, known: ReadonlySet<string>,
-  landed: ReadonlySet<string>, parked: ReadonlySet<string>, pending: readonly unknown[],
+  landed: ReadonlySet<string>, friction: ReturnType<typeof parkedFriction>, pending: readonly unknown[],
 ): Promise<{ line: string; proposals?: readonly unknown[] }> {
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: 10 * 60 * 1000, emptyPassLimit: 3 });
   if (!decision.allowed) return { line: `plan skipped: ${decision.reason}` };
   const landingPaths = await planner.readTree(plannerTreeRequest(before.landingTip));
   const raw = await planner.infer(planner.reviewer, planPrompt({
-    objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction: [...parked],
+    objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction,
     ...plannerPromptData(landingPaths, planner.manifestGoals),
   }));
   const after = {
@@ -181,6 +229,16 @@ async function runPlan(
 export async function runLoop(
   goals: readonly Goal[], io: LoopIO, planner?: PlannerIO, state: StateIO | undefined = planner,
 ): Promise<Result> {
+  let failures = parseFailures(state?.readFailures() ?? null);
+  const parked = new Set(parkedFriction(failures).map(({ id }) => id));
+  const failedThisRun = new Set<string>();
+  function failGoal(id: string, error: unknown) {
+    failures = recordFailure(failures, id, failureReason(error), failedThisRun.has(id));
+    state?.writeState('failures.json', failures);
+    failedThisRun.add(id);
+    parked.add(id);
+    io.reportFailure(id, error);
+  }
   const stored = [...readList(state?.readState('admitted.json'), 'admitted.json')];
   const restored = splitLoopManifest({ goals: [...goals, ...stored] });
   const scheduled = restored.goals;
@@ -226,14 +284,12 @@ export async function runLoop(
     return { pending, added, reserved };
   }
 
-  const parked = new Set<string>();
   let dispatched: string | undefined;
   for (;;) {
     const landingTip = planner === undefined ? undefined : await planner.readTip();
     const landed = await io.readLanded(landingTip, known);
     if (dispatched !== undefined && !landed.has(dispatched)) {
-      parked.add(dispatched);
-      io.reportFailure(dispatched, new Error('goal did not land on main'));
+      failGoal(dispatched, new Error('goal did not land on main'));
     }
     dispatched = undefined;
     const snapshot = loopSnapshot(scheduled, landed, parked, planner?.objective);
@@ -249,7 +305,7 @@ export async function runLoop(
       const { pending, added, reserved } = admitProposals(planner, saved, current);
       if (added) continue;
       const existing = new Set([...known, ...reserved]);
-      const { line, proposals } = await runPlan(planner, before, last, existing, landed, parked, pending);
+      const { line, proposals } = await runPlan(planner, before, last, existing, landed, parkedFriction(failures), pending);
       if (proposals && admitProposals(planner, proposals, true).added) continue;
       return { ...finishLoop(action, snapshot), line };
     }
@@ -258,8 +314,7 @@ export async function runLoop(
       await io.runGoal(action.taskId, admitted.get(action.taskId));
       dispatched = action.taskId;
     } catch (error) {
-      parked.add(action.taskId);
-      io.reportFailure(action.taskId, error);
+      failGoal(action.taskId, error);
     }
   }
 }
@@ -331,24 +386,29 @@ function plannerReviewer(queue: unknown): PlannerIO['reviewer'] {
   throw new Error('Queue has no copilotReviewer route');
 }
 
+function readTextFile(path: string): string {
+  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(path));
+}
+
 function readJsonFile(path: string): unknown {
-  const source = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(path));
-  return parseJson(source);
+  return parseJson(readTextFile(path));
 }
 
 export async function runRepositoryLoop(bareRepo: string, state: string, manifest: string, launch: () => object): Promise<number> {
   const repository = resolve(bareRepo);
   const { goals, objective, queue } = splitLoopManifest(readJsonFile(manifest));
   const parsedQueue = parseQueue(Buffer.from(JSON.stringify(queue)));
+  function readStateFile<T>(file: StateFile, read: (path: string) => T): T | undefined {
+    try {
+      return read(join(state, file));
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
   const files: StateIO = {
-    readState(file) {
-      try {
-        return readJsonFile(join(state, file));
-      } catch (error) {
-        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
-        throw error;
-      }
-    },
+    readFailures: () => readStateFile('failures.json', readTextFile) ?? null,
+    readState: file => readStateFile(file, readJsonFile),
     writeState(file, value) {
       mkdirSync(state, { recursive: true, mode: 0o700 });
       writeFileSync(join(state, file), JSON.stringify(value) + '\n', { mode: 0o600 });
@@ -377,7 +437,7 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
         await runQueue(bareRepo, state, path, launch());
       },
       reportFailure(id, error) {
-        console.error(`Goal ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
+        console.error(`Goal ${id} failed: ${failureReason(error)}`);
       },
     }, planner, files);
     console.log(result.line);

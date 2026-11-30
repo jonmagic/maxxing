@@ -25,7 +25,7 @@ export type PlanInput = {
   objective: string;
   existingIds: readonly string[];
   recentLandings: readonly string[];
-  friction: readonly string[];
+  friction: ReadonlyArray<Readonly<{ id: string; reason: string }>>;
   sourcePaths?: readonly string[];
   exampleChecks?: Goal['checks'];
 };
@@ -65,7 +65,8 @@ export function plannerPromptData(
 export function planPrompt(input: PlanInput): string {
   const { objective, existingIds, recentLandings, friction, sourcePaths = [], exampleChecks = [] } = input;
   const data = {
-    instruction: instruction + ' Choose editableFiles only from sourcePaths and model checks on exampleChecks.' +
+    instruction: instruction + ' Avoid re-proposing work that failed for a reason the new proposal does not address.' +
+      ' Choose editableFiles only from sourcePaths and model checks on exampleChecks.' +
       ' expectedOutput must equal the command’s entire standard output byte for byte; the gate allows one trailing newline. Use a command whose entire output is short and fully known, such as an existing fixture check that prints a single PASS line or a new fixture flag that the goal itself adds to its editable files.',
     objective, existingIds, recentLandings, friction,
   };
@@ -181,7 +182,10 @@ export function validatePlannerFixture(): void {
     objective: ' Keep the approved text\n"quoted" \\ caf\u00e9 ',
     existingIds: Object.freeze(['second\\id', 'first"id']),
     recentLandings: Object.freeze(['z\nlast', 'a\tfirst']),
-    friction: Object.freeze(['\u00e9\0', '\r"\\']),
+    friction: Object.freeze([
+      Object.freeze({ id: 'second', reason: '\u00e9\0' }),
+      Object.freeze({ id: 'first', reason: '\r"\\' }),
+    ]),
     sourcePaths: Object.freeze([]),
     exampleChecks: Object.freeze([]),
   });
@@ -191,6 +195,8 @@ export function validatePlannerFixture(): void {
     ['instruction', 'objective', 'existingIds', 'recentLandings', 'friction', 'sourcePaths', 'exampleChecks']);
   const { instruction: requested, ...data } = decoded;
   assert.deepEqual(data, input);
+  assert.deepEqual(JSON.parse(planPrompt({ ...input, friction: [] })).friction, []);
+  assert.ok(requested.includes('Avoid re-proposing work that failed for a reason the new proposal does not address.'));
   assert.match(requested, /with exactly "id", "title", "acceptance", "nonGoals", "dependsOn", "whyNow", "editableFiles", and "checks"/);
   assert.match(requested, /one to four distinct editable TypeScript repository source paths for editableFiles/);
   assert.match(requested, /one to four manifest checks, each with exactly "args" \(an array of strings\) and "expectedOutput" \(a string\)/);
@@ -199,10 +205,11 @@ export function validatePlannerFixture(): void {
     'expectedOutput must equal the command’s entire standard output byte for byte; the gate allows one trailing newline. Use a command whose entire output is short and fully known, such as an existing fixture check that prints a single PASS line or a new fixture flag that the goal itself adds to its editable files.',
   ));
   const remaining = 72000 - Buffer.byteLength(prompt, 'utf8');
-  const tail = input.friction[1] + '\u00e9'.repeat(Math.floor(remaining / 2)) + 'x'.repeat(remaining % 2);
-  const atLimit = { ...input, friction: [input.friction[0], tail] };
+  const [head, secondFriction] = input.friction;
+  const tail = secondFriction.reason + '\u00e9'.repeat(Math.floor(remaining / 2)) + 'x'.repeat(remaining % 2);
+  const atLimit = { ...input, friction: [head, { ...secondFriction, reason: tail }] };
   assert.equal(Buffer.byteLength(planPrompt(atLimit), 'utf8'), 72000);
-  const overLimit = { ...atLimit, friction: [input.friction[0], tail + 'x'] };
+  const overLimit = { ...atLimit, friction: [head, { ...secondFriction, reason: tail + 'x' }] };
   assert.equal(Buffer.byteLength(JSON.stringify({ ...decoded, ...overLimit }), 'utf8'), 72001);
   assert.throws(() => planPrompt(overLimit), Error);
 

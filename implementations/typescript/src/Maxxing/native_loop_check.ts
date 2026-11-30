@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { parseQueue } from './native_contracts.ts';
 import {
-  finishLoop, hasInvalidExpectedOutput, loopSnapshot, readLandedTrailers, runLoop, singleGoalManifest, splitLoopManifest,
+  finishLoop, hasInvalidExpectedOutput, loopSnapshot, parseFailures, readLandedTrailers, recordFailure,
+  runLoop, singleGoalManifest, splitLoopManifest,
 } from './native_loop.ts';
 import { planPrompt, type ProposedGoal } from './native_planner.ts';
 import type { PassRecord } from './native_planner_pass.ts';
@@ -120,7 +121,103 @@ export async function validateLoopFixture(): Promise<void> {
       throw error;
     },
   }), { line: 'wait idle new-goal', status: 0 });
+  await validateFailures();
   await validatePlannerLoop();
+}
+
+async function validateFailures(): Promise<void> {
+  const absent = Object.freeze(parseFailures(null));
+  assert.deepEqual(absent, {});
+  const once = Object.freeze(recordFailure(absent, '__proto__', 'original', false));
+  const short = 'x'.repeat(999);
+  assert.deepEqual(recordFailure(once, '__proto__', '\u{1f600}' + short, true),
+    { ['__proto__']: { count: 1, reason: short } });
+  assert.deepEqual(once, { ['__proto__']: { count: 1, reason: 'original' } });
+  assert.deepEqual(parseFailures(JSON.stringify(once)), once);
+  assert.deepEqual(parseFailures('{"max":{"count":9007199254740991,"reason":""}}'),
+    { max: { count: Number.MAX_SAFE_INTEGER, reason: '' } });
+
+  const ids = ['retry', 'miss'];
+  const goals = ids.map(id => goal(id));
+  const suffix = '\u00e9'.repeat(498) + '\u{1f600}';
+  assert.equal(Buffer.byteLength(suffix, 'utf8'), 1000);
+  const missing = 'goal did not land on main';
+  const first = { retry: { count: 1, reason: 'first' }, miss: { count: 1, reason: missing } };
+  const second = { retry: { count: 2, reason: suffix }, miss: { count: 2, reason: missing } };
+  const withoutRetry = { miss: second.miss };
+  const missFriction = { id: 'miss', reason: missing };
+  const both = [{ id: 'retry', reason: suffix }, missFriction];
+  const files = new Map<string, string>();
+  const readFailures = () => files.get('failures.json') ?? null;
+  const cases = [
+    ['first', ids, first, [{ retry: first.retry }, first], []],
+    ['prefix\u{1f600}' + suffix, ids, second, [{ retry: second.retry, miss: first.miss }, second], both],
+    ['must not dispatch', [], second, [], both],
+    [null, ['retry'], withoutRetry, [], [missFriction]],
+  ] as const;
+  for (const [index, [reason, expectedDispatches, saved, expectedWrites, friction]] of cases.entries()) {
+    if (reason === null) files.set('failures.json', JSON.stringify(withoutRetry));
+    const landed = new Set<string>();
+    const dispatches: string[] = [];
+    const writes: unknown[] = [];
+    let calls = 0;
+    assert.deepEqual(await runLoop(goals, {
+      readLanded: () => landed,
+      runGoal(id) {
+        dispatches.push(id);
+        if (id === 'retry') {
+          if (reason !== null) throw new Error(reason);
+          landed.add(id);
+        }
+      },
+      reportFailure() {},
+    }, {
+      objective: 'Refresh the guide',
+      reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'medium' },
+      manifestGoals: [],
+      readTip: () => String(index).repeat(40),
+      readTree: () => [],
+      readObjective: () => 'Refresh the guide',
+      async infer(_route, prompt) {
+        calls++;
+        assert.deepEqual(JSON.parse(prompt).friction, friction);
+        return '{"goals":[],"reason":"fixture"}';
+      },
+      now: () => 1000 + index * 600000,
+      readFailures,
+      readState(file) {
+        const raw = files.get(file);
+        return raw === undefined ? undefined : JSON.parse(raw);
+      },
+      writeState(file, value) {
+        const raw = JSON.stringify(value);
+        files.set(file, raw);
+        if (file === 'failures.json') writes.push(JSON.parse(raw));
+      },
+    }), { line: 'planned none: fixture', status: 1 });
+    assert.equal(calls, 1);
+    assert.deepEqual(dispatches, expectedDispatches);
+    assert.deepEqual(writes, expectedWrites);
+    assert.deepEqual(parseFailures(readFailures()), saved);
+  }
+
+  for (const raw of [
+    '{', 'null', '[]', '1', 'true', '"text"',
+    ...[null, [], 1, {}, { count: 1 }, { reason: '' }, { count: 1, reason: 7 }, { count: 1, reason: suffix + 'x' },
+      ...[0, -1, 1.5, '2', Number.MAX_SAFE_INTEGER + 1].map(count => ({ count, reason: '' })),
+    ].map(entry => JSON.stringify({ retry: entry })),
+  ]) {
+    files.set('failures.json', raw);
+    await assert.rejects(runLoop(goals, {
+      readLanded() { assert.fail('Read landing state after damaged failure state'); },
+      runGoal() { assert.fail('Dispatched after damaged failure state'); },
+      reportFailure() { assert.fail('Reported a goal failure without dispatch'); },
+    }, undefined, {
+      readFailures,
+      readState() { assert.fail('Read other state after damaged failure state'); },
+      writeState() { assert.fail('Wrote state after damaged failure state'); },
+    }), /Invalid failures\.json/);
+  }
 }
 
 async function validatePlannerLoop(): Promise<void> {
@@ -202,6 +299,7 @@ async function validatePlannerLoop(): Promise<void> {
       return empty;
     },
     now: () => 1000,
+    readFailures: () => null,
     readState: () => undefined,
     writeState() {},
   }), /Planner pass became stale/);
@@ -396,13 +494,17 @@ async function validatePlannerLoop(): Promise<void> {
         assert.deepEqual(route, reviewer, test.name);
         assert.equal(prompt, planPrompt({
           objective, existingIds: [...existingIds, ...restored.map(item => item.id), ...(retained ?? []).map(item => item.id)],
-          recentLandings: ['done', ...restored.map(item => item.id), 'free'], friction: ['bad', 'miss'],
+          recentLandings: ['done', ...restored.map(item => item.id), 'free'], friction: [],
         }), test.name);
         assert.notEqual(test.raw, undefined, test.name);
         now += 10;
         return test.raw ?? assert.fail('Unexpected inference');
       },
       now: () => now,
+      readFailures() {
+        reads.push('failures.json');
+        return state.has('failures.json') ? JSON.stringify(state.get('failures.json')) : null;
+      },
       readState(file) {
         reads.push(file);
         return state.get(file);
@@ -451,7 +553,7 @@ async function validatePlannerLoop(): Promise<void> {
     }, planner);
     if (test.interruptRecord) {
       await assert.rejects(result, /Interrupted planner record write/, test.name);
-      assert.deepEqual(writes, ['proposals.json'], test.name);
+      assert.deepEqual(writes, ['failures.json', 'failures.json', 'proposals.json'], test.name);
       assert.deepEqual(state.get('proposals.json'), [first, outsidePath], test.name);
       assert.equal(state.has('planner.json'), false, test.name);
       assert.equal(state.has('admitted.json'), false, test.name);
@@ -467,7 +569,7 @@ async function validatePlannerLoop(): Promise<void> {
           return empty;
         },
       }), { line: 'planned none:  Nothing timely ', status: 0 }, test.name);
-      assert.deepEqual(writes, ['proposals.json', 'proposals.json', 'planner.json'], test.name);
+      assert.deepEqual(writes, ['failures.json', 'failures.json', 'proposals.json', 'proposals.json', 'planner.json'], test.name);
       assert.equal(state.has('admitted.json'), false, test.name);
       continue;
     }
@@ -482,10 +584,11 @@ async function validatePlannerLoop(): Promise<void> {
     assert.equal(objectiveReads, calls + (recovered || newAdmission ? 2 : 1), test.name);
     const proposed = newAdmission || test.pending !== undefined;
     assert.deepEqual(reads, [
-      'admitted.json', 'proposals.json', 'planner.json',
+      'failures.json', 'admitted.json', 'proposals.json', 'planner.json',
       ...(recovered || newAdmission ? ['proposals.json', 'planner.json'] : []),
     ], test.name);
     assert.deepEqual(writes, [
+      'failures.json', 'failures.json',
       ...(recovered ? ['admitted.json', 'proposals.json'] : test.recovery ? ['proposals.json'] : []),
       ...(proposed
         ? ['proposals.json', 'planner.json', ...(newAdmission ? ['admitted.json'] : []), 'proposals.json']
