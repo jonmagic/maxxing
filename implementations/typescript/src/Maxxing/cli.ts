@@ -42,6 +42,13 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       return 0;
     });
   }
+  if (args.length === 1 && args[0] === '--fixture-native-target-gate') {
+    return import('./native_target_gate_check.ts').then(async ({ validateTargetGateFixture }) => {
+      await validateTargetGateFixture();
+      console.log('PASS TypeScriptNativeTargetGate');
+      return 0;
+    });
+  }
   if (args.length === 2 && args[0] === 'status') {
     return status(args[1]);
   }
