@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runCommand } from './native_command.ts';
 import type { CommandResult } from './native_command.ts';
@@ -23,7 +24,7 @@ const trailerArgs = ['interpret-trailers', '--parse', '--no-divider'] as const;
 type Key = typeof keys[number];
 type Trailers = Readonly<Record<Key, string>>;
 export type Edit = Readonly<{ path: string; content: Buffer | null }>;
-type Mode = '40000' | '100644' | '100755';
+type Mode = '40000' | '100644' | '100755' | '120000';
 type Entry = { mode: Mode; id: string };
 type Kind = 'blob' | 'tree' | 'commit';
 type StorageKind = 'directory' | 'file';
@@ -94,7 +95,7 @@ function checkPath(path: string, mode: Mode, source = true): void {
       check(actual === expected && (parts.length !== i + 1 || mode === '40000'), 'aliased or non-tree source root');
     }
     if (path.startsWith(root)) {
-      check(mode !== '40000' && (isSourcePath(language, path) || isSourceGuidePath(language, path)), `invalid ${language} source entry`);
+      check(mode !== '40000' && mode !== '120000' && (isSourcePath(language, path) || isSourceGuidePath(language, path)), `invalid ${language} source entry`);
     }
   }
 }
@@ -127,7 +128,7 @@ async function treeEntries(root: string, read: (id: string) => Promise<Buffer>, 
       const space = bytes.indexOf(32, start);
       check(space === start + 5 || space === start + 6, 'invalid tree mode framing');
       const mode = bytes.subarray(start, space).toString('latin1');
-      check(mode === '40000' || mode === '100644' || mode === '100755', 'unsupported tree entry');
+      check(mode === '40000' || mode === '100644' || mode === '100755' || mode === '120000', 'unsupported tree entry');
       const end = bytes.indexOf(0, space + 1);
       const length = end - space - 1;
       check(length > 0 && length <= 255 && end + 21 <= bytes.length, 'invalid or truncated tree record');
@@ -433,7 +434,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   return Object.freeze({
     commit,
     async regularPaths(): Promise<string[]> {
-      return transaction(async () => [...original].filter(([, entry]) => entry.mode !== '40000').map(([path]) => path));
+      return transaction(async () => [...original].filter(([, entry]) => entry.mode === '100644' || entry.mode === '100755').map(([path]) => path));
     },
     async readBlob(path: string): Promise<Buffer> {
       return transaction(async snapshot => {
@@ -472,7 +473,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
     async stage(edits: readonly Edit[], indexPath: string): Promise<string> {
       check(edits.length > 0 && edits.length <= 256, 'invalid edit count');
       const authorized = new Map<string, { content: Buffer | null; mode: Mode }>();
-      const spellings = new Set([...original.keys()].map(fold));
+      const spellings = new Map([...original].map(([path, entry]) => [fold(path), entry.mode]));
       const edited = new Set<string>();
       let size = 0;
       for (const { path, content } of edits) {
@@ -480,6 +481,9 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
         const key = fold(path);
         const old = original.get(path);
         check(!edited.has(key) && (!spellings.has(key) || old) && old?.mode !== '40000', 'aliased or duplicate edit');
+        for (let end = key.length; end > 0; end = key.lastIndexOf('/', end - 1)) {
+          check(spellings.get(key.slice(0, end)) !== '120000', 'aliased or duplicate edit');
+        }
         check(content === null ? old : Buffer.isBuffer(content) && (size += content.length) <= cap / 2, 'invalid edit content');
         edited.add(key);
         authorized.set(path, { content: content === null ? null : Buffer.from(content), mode: old?.mode ?? '100644' });
@@ -676,46 +680,61 @@ export async function validateGitFixture(): Promise<void> {
   const record = (mode: string, name: string, child: string) => Buffer.concat([Buffer.from(`${mode} ${name}\0`), Buffer.from(child, 'hex')]);
   const child = record('100755', 'adapter.ts', id);
   const childId = digest('tree', child);
-  const root = record('40000', 'nested', childId);
+  const linkTarget = Buffer.from('nested/adapter.ts');
+  const linkId = digest('blob', linkTarget);
+  const root = Buffer.concat([record('120000', 'alias', linkId), record('40000', 'nested', childId)]);
   const rootId = digest('tree', root);
-  const objects = new Map([[rootId, root], [childId, child]]);
+  const objects = new Map([[rootId, root], [childId, child], [id, blob], [linkId, linkTarget]]);
   const read = async (requested: string) => {
     const object = objects.get(requested);
     assert.ok(object);
     return object;
   };
-  assert.deepEqual([...(await treeEntries(rootId, read))], [['nested', { mode: '40000', id: childId }], ['nested/adapter.ts', { mode: '100755', id }]]);
-  const objectBytes = root.length + child.length + blob.length;
+  const objectBytes = root.length + child.length + blob.length + linkTarget.length;
   const exactBudget = { remaining: objectBytes };
   const entries = await treeEntries(rootId, read, exactBudget);
-  await verifyTreeLeaves(entries, async () => blob, exactBudget);
+  assert.deepEqual([...entries], [
+    ['alias', { mode: '120000', id: linkId }], ['nested', { mode: '40000', id: childId }],
+    ['nested/adapter.ts', { mode: '100755', id }],
+  ]);
+  await verifyTreeLeaves(entries, read, exactBudget);
   assert.equal(exactBudget.remaining, 0);
+  await assert.rejects(verifyTreeLeaves(entries, requested => requested === linkId ? Promise.resolve(blob) : read(requested), { remaining: aggregate }), /blob object hash mismatch/);
   const shortBudget = { remaining: objectBytes - 1 };
   const shortEntries = await treeEntries(rootId, read, shortBudget);
-  await assert.rejects(verifyTreeLeaves(shortEntries, async () => blob, shortBudget), /object-byte budget/);
+  await assert.rejects(verifyTreeLeaves(shortEntries, read, shortBudget), /object-byte budget/);
   const wrongLeaf = new Map([['mislabelled.ts', { mode: '100644', id: childId }]] as const);
   await assert.rejects(verifyTreeLeaves(wrongLeaf, async () => child, { remaining: aggregate }), /blob object hash mismatch/);
   await assert.rejects(treeEntries(rootId, async () => child), /tree object hash mismatch/);
   objects.set(childId, record('100755', 'other.ts', id));
   await assert.rejects(treeEntries(rootId, read), /tree object hash mismatch/);
+  objects.set(childId, child);
   const aliases = Buffer.concat([record('100755', 'e\u0301.ts', id), record('100755', '\u00e9.ts', id)]);
   for (const [malformed, error] of [
     [child.subarray(0, -1), /truncated/], [record('100644', 'a/b', id), /slash/],
-    [record('120000', 'alias', id), /unsupported/], [record('160000', 'gitlink', id), /unsupported/],
+    [record('160000', 'gitlink', id), /unsupported/],
     [record('040000', 'nested', childId), /unsupported/], [Buffer.concat([child, child]), /duplicate/],
     [Buffer.concat([record('100644', 'A', id), record('100644', 'a', id)]), /collision/], [aliases, /non-ASCII/],
   ] as const) await assert.rejects(treeEntries(digest('tree', malformed), async () => malformed), error);
   for (const name of ['\u00e9.ts', 'e\u0301.ts']) assert.throws(() => checkPath(prefix + name, '100644'), /non-ASCII/);
   assert.throws(() => checkPath('implementations/type\u200cscript/src/Maxxing/a.ts', '100644'), /non-ASCII/);
-  let scoped = aliases;
-  for (const name of [...scope].reverse()) {
-    const subtree = digest('tree', scoped);
-    objects.set(subtree, scoped);
-    scoped = record('40000', name, subtree);
+  function scopedTree(tree: Buffer, components: readonly string[]): string {
+    for (const name of [...components].reverse()) {
+      const subtree = digest('tree', tree);
+      objects.set(subtree, tree);
+      tree = record('40000', name, subtree);
+    }
+    const scopedId = digest('tree', tree);
+    objects.set(scopedId, tree);
+    return scopedId;
   }
-  const scopedId = digest('tree', scoped);
-  objects.set(scopedId, scoped);
-  await assert.rejects(treeEntries(scopedId, read), /non-ASCII/);
+  await assert.rejects(treeEntries(scopedTree(aliases, scope), read), /non-ASCII/);
+  for (const { language, components } of sourceRoots) {
+    for (const name of ['AGENTS.md', language === 'typescript' ? 'adapter.ts' : 'adapter.go']) {
+      const scopedId = scopedTree(record('120000', name, linkId), components);
+      await assert.rejects(treeEntries(scopedId, read), new RegExp(`invalid ${language} source entry`));
+    }
+  }
   const expected = { 'Goal-Id': 'g', 'Ambition-Id': 'a', 'Contract-Hash': 'b'.repeat(64) };
   const block = `Goal-Id: g\nAmbition-Id: a\nContract-Hash: ${expected['Contract-Hash']}\n`;
   const signed = `${block}Signed-off-by: Jane Doe <jane@example.org>\n`;
@@ -750,4 +769,33 @@ export async function validateGitFixture(): Promise<void> {
     await assert.rejects(parseTrailers(stub(result), parsed.message, expected), /interpret-trailers failed/);
   }
   await assert.rejects(parseTrailers(stub({ ...success, stdout: success.stdout.subarray(0, -1) }), parsed.message, expected), /trailer framing/);
+
+  const store = mkdtempSync(join(realpathSync.native(tmpdir()), 'maxxing-native-git-'));
+  try {
+    mkdirSync(join(store, 'refs', 'heads'), { recursive: true, mode: 0o700 });
+    mkdirSync(join(store, 'objects'), { mode: 0o700 });
+    writeFileSync(join(store, 'HEAD'), `ref: ${ref}\n`, { mode: 0o600 });
+    writeFileSync(join(store, ref), `${commit}\n`, { mode: 0o600 });
+    writeFileSync(join(store, 'config'), '[core]\nrepositoryformatversion = 0\nbare = true\n', { mode: 0o600 });
+    objects.set(commit, raw);
+    const target = await pinTargetGit(store, () => true, {
+      ...gitIO,
+      runCommand: async argv => {
+        if (argv[2] === 'config') return { ...success, stdout: Buffer.from('core.repositoryformatversion\n0\0core.bare\ntrue\0') };
+        const [command, kind, requested] = argv.slice(-3);
+        assert.equal(command, 'cat-file');
+        assert.ok(kind === 'commit' || kind === 'tree' || kind === 'blob');
+        return { ...success, stdout: await read(requested) };
+      },
+    });
+    assert.deepEqual(await target.regularPaths(), ['nested/adapter.ts']);
+    assert.deepEqual(await target.readBlob('alias'), linkTarget);
+    for (const path of ['alias', 'ALIAS', 'alias/file', 'ALIAS/nested/file']) {
+      for (const content of [blob, null]) {
+        await assert.rejects(target.stage([{ path, content }], join(store, 'index')), /aliased or duplicate edit/);
+      }
+    }
+  } finally {
+    rmSync(store, { recursive: true });
+  }
 }
