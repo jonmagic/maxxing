@@ -76,10 +76,14 @@ export function validatePlannerPassFixture(): void {
   const first: ProposedGoal = freeze({
     id: 'first', title: ' First ', acceptance: 'Accept\nfirst',
     nonGoals: freeze(['Leave this alone']), dependsOn: freeze([existing]), whyNow: 'Start here',
+    editableFiles: freeze(['implementations/typescript/src/Maxxing/native_planner.ts']),
+    checks: freeze([freeze({ args: freeze(['--fixture-native-planner']), expectedOutput: 'PASS TypeScriptNativePlanner' })]),
   });
   const second: ProposedGoal = freeze({
     id: 'second', title: 'Second', acceptance: 'Accept second',
     nonGoals: freeze([]), dependsOn: freeze([first.id, existing]), whyNow: 'After first',
+    editableFiles: freeze(['implementations/typescript/src/Maxxing/native_planner_pass.ts']),
+    checks: freeze([freeze({ args: freeze(['--version']), expectedOutput: 'maxxing-typescript 0.1.0' })]),
   });
   const one = freeze<[ProposedGoal]>([first]);
   const two = freeze<[ProposedGoal, ProposedGoal]>([first, second]);
