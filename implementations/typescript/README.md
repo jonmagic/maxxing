@@ -27,7 +27,7 @@ For live queues, use a dedicated local bare repository with committed TypeScript
 node --no-addons implementations/typescript/src/Maxxing/main.ts run-queue BARE_TARGET STATE_DIRECTORY QUEUE_JSON
 ```
 
-Replace the three placeholders with your paths. For the basic queue and evidence workflow, follow the [first queue walkthrough](../../docs/first-queue.md). Use the [engine map](../../docs/engine-map.md) to find the TypeScript adapters and the [TypeScript agent guide](AGENTS.md) for source layout and fixture boundaries.
+Replace the three placeholders with your paths. Builders are chosen per attempt. A first attempt uses `openAiBuilder` while `openAiCallsPerDay` has allowance left, and `copilotBuilder` after that. The retry after a rejected candidate uses `copilotBuilder`, or `claudeBuilder` when the manifest sets one (`{ "provider": "claude", "model": "...", "effort": "..." }`, run through `claude -p` with tools, sessions, settings and MCP turned off). If the Claude call fails, the retry falls back to Copilot. `copilotReviewer` reviews every candidate. For the basic queue and evidence workflow, follow the [first queue walkthrough](../../docs/first-queue.md). Use the [engine map](../../docs/engine-map.md) to find the TypeScript adapters and the [TypeScript agent guide](AGENTS.md) for source layout and fixture boundaries.
 
 ## Keep a repository moving
 
