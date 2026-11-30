@@ -28,6 +28,7 @@ function accepts(expected: TargetSettings): TargetSettings {
 
 export function validateTargetFixture(): void {
   const settings = accepts(base);
+  assert.equal(Object.hasOwn(settings, 'dependencies'), false);
   const all = accepts({ ...base, branch: '@', editable: ['**'], protected: [],
     checks: [['check']], health: [['health']], landing: 'pr' });
   const sequence = (count: number, prefix: string) => Array.from({ length: count }, (_, i) => `${prefix}${i}`);
@@ -80,6 +81,32 @@ export function validateTargetFixture(): void {
     }
   }
   rejectField('editable', [], 'too few patterns');
+
+  const dependency = { path: 'vendor/lib', from: '/preinstalled/lib' };
+  const maxDependencies = [
+    { path: 'vendor/z/[a]?.lib', from: '/preinstalled//z pkg/' },
+    { path: 'vendor/a', from: '/preinstalled/.cache/a..b' },
+    ...sequence(6, 'vendor/lib').map(path => ({ path, from: `/preinstalled/${path}` })),
+  ];
+  accepts({ ...base, dependencies: [] });
+  accepts({ ...base, dependencies: maxDependencies });
+  for (const [label, value] of [
+    ['non-array', dependency],
+    ['nine entries', [...maxDependencies, dependency]],
+    ...[null, [], 'entry', 1].map(entry => ['non-object entry', [entry]] as const),
+    ['missing path', [{ from: dependency.from }]],
+    ['missing from', [{ path: dependency.path }]],
+    ['wrong fields', [{ path: dependency.path, other: dependency.from }]],
+    ['extra field', [{ ...dependency, extra: true }]],
+    ['non-string path', [{ ...dependency, path: 1 }]],
+    ['non-string from', [{ ...dependency, from: null }]],
+    ...[...invalidPaths, 'vendor/*lib', 'vendor/**/lib', 'README.md', 'src/prelongpost.ts',
+      'src/preprivatepost.ts', 'assets/a/b/index.json', 'open/private/lib'].map(path =>
+      [`invalid path ${JSON.stringify(path)}`, [{ ...dependency, path }]] as const),
+    ...['', 'preinstalled/lib', '/./lib', '/preinstalled/./lib', '/preinstalled/lib/.',
+      '/../lib', '/preinstalled/../lib', '/preinstalled/lib/..', '/preinstalled/\0lib'].map(from =>
+      [`invalid from ${JSON.stringify(from)}`, [{ ...dependency, from }]] as const),
+  ] as const) rejectField('dependencies', value, label);
 
   for (const field of ['checks', 'health'] as const) {
     rejectField(field, {}, 'non-array commands');

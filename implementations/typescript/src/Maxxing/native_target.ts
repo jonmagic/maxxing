@@ -1,4 +1,7 @@
+import { posix } from 'node:path';
 import { parseJson } from './native_contracts.ts';
+
+export type TargetDependency = { path: string; from: string };
 
 export type TargetSettings = Readonly<{
   branch: string;
@@ -7,6 +10,7 @@ export type TargetSettings = Readonly<{
   checks: readonly (readonly string[])[];
   health: readonly (readonly string[])[];
   landing: 'local' | 'pr';
+  dependencies?: readonly TargetDependency[];
 }>;
 
 const members = ['branch', 'editable', 'protected', 'checks', 'health', 'landing'];
@@ -60,6 +64,20 @@ function commands(value: unknown): readonly (readonly string[])[] {
   }));
 }
 
+function parseDependencies(value: unknown, editable: readonly string[]): readonly TargetDependency[] {
+  return Object.freeze(bounded(value, 0, 8).map(entry => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry) ||
+        Object.keys(entry).length !== 2 || !Object.hasOwn(entry, 'path') || !Object.hasOwn(entry, 'from')) invalid();
+    const { path, from } = entry as Record<string, unknown>;
+    if (typeof path !== 'string' || typeof from !== 'string') invalid();
+    const parts = pathSegments(path);
+    if (!parts || path.includes('*') || editable.some(pattern => matches(pattern, parts))) invalid();
+    if (!posix.isAbsolute(from) || from.includes('\0') ||
+        from.split('/').some(part => part === '.' || part === '..')) invalid();
+    return Object.freeze({ path, from });
+  }));
+}
+
 export function parseTargetSettings(raw: Buffer): TargetSettings {
   let input: unknown;
   try {
@@ -67,18 +85,21 @@ export function parseTargetSettings(raw: Buffer): TargetSettings {
   } catch {
     invalid();
   }
-  if (typeof input !== 'object' || input === null || Array.isArray(input) ||
-      Object.keys(input).length !== members.length ||
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) invalid();
+  const hasDependencies = Object.hasOwn(input, 'dependencies');
+  if (Object.keys(input).length !== members.length + Number(hasDependencies) ||
       !members.every(member => Object.hasOwn(input, member))) invalid();
-  const { branch, editable, protected: protectedPaths, checks, health, landing } = input as Record<string, unknown>;
+  const { branch, editable, protected: protectedPaths, checks, health, landing, dependencies } = input as Record<string, unknown>;
   if (typeof branch !== 'string' || !validBranch(branch) || (landing !== 'local' && landing !== 'pr')) invalid();
+  const editablePatterns = patterns(editable, 1);
   return Object.freeze({
     branch,
-    editable: patterns(editable, 1),
+    editable: editablePatterns,
     protected: patterns(protectedPaths, 0),
     checks: commands(checks),
     health: commands(health),
     landing,
+    ...(hasDependencies ? { dependencies: parseDependencies(dependencies, editablePatterns) } : {}),
   });
 }
 

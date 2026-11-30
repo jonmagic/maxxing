@@ -1,6 +1,19 @@
+import { lstatSync, mkdirSync, symlinkSync, type Stats } from 'node:fs';
 import { posix } from 'node:path';
 import { runCommand, type CommandOptions, type CommandResult } from './native_command.ts';
-import type { TargetSettings } from './native_target.ts';
+import type { TargetDependency, TargetSettings } from './native_target.ts';
+
+type TargetGateFilesystem = {
+  lstat(path: string): Pick<Stats, 'isDirectory'> | undefined;
+  mkdir(path: string): void;
+  symlink(from: string, path: string): void;
+};
+
+const filesystem: TargetGateFilesystem = {
+  lstat: path => lstatSync(path, { throwIfNoEntry: false }),
+  mkdir: mkdirSync,
+  symlink: symlinkSync,
+};
 
 export type TargetGateOptions = {
   settings: TargetSettings;
@@ -11,6 +24,7 @@ export type TargetGateOptions = {
   timeoutMs: number;
   maxOutputBytes: number;
   runner?: typeof runCommand;
+  filesystem?: TargetGateFilesystem;
 };
 
 export type TargetGateReceipt = {
@@ -21,8 +35,46 @@ export type TargetGateReceipt = {
   stderr: Buffer;
 };
 
+function quote(dir: string): string {
+  return `"${dir.replace(/[\\"]/g, '\\$&')}"`;
+}
+
+export function planTargetDependencyLinks(snapshot: string, dependencies: readonly TargetDependency[]): readonly TargetDependency[] {
+  const root = posix.resolve(snapshot);
+  return dependencies.map(({ path, from }) => {
+    if (posix.relative(root, from).split('/')[0] !== '..') {
+      throw new Error(`Target dependency source is inside snapshot: ${from}`);
+    }
+    const destination = posix.resolve(root, path);
+    const relative = posix.relative(root, destination);
+    if (relative === '' || relative.split('/')[0] === '..') {
+      throw new Error(`Target dependency link is not below snapshot: ${path}`);
+    }
+    return { path: destination, from };
+  });
+}
+
+export function targetDependencyPolicy(dependencies: readonly TargetDependency[]): string {
+  return dependencies.map(({ from }) => `(allow file-read* (subpath ${quote(from)}))`).join('\n');
+}
+
+function linkTargetDependencies(options: TargetGateOptions): void {
+  const { snapshotDir, filesystem: fs = filesystem } = options;
+  for (const { path, from } of planTargetDependencyLinks(snapshotDir, options.settings.dependencies ?? [])) {
+    const parents = posix.relative(snapshotDir, path).split('/').slice(0, -1);
+    let parent = posix.resolve(snapshotDir);
+    for (const segment of parents) {
+      parent = posix.join(parent, segment);
+      const entry = fs.lstat(parent);
+      if (!entry) fs.mkdir(parent);
+      else if (!entry.isDirectory()) throw new Error(`Target dependency parent is not a directory: ${parent}`);
+    }
+    if (fs.lstat(path)) throw new Error(`Target dependency link path is occupied: ${path}`);
+    fs.symlink(from, path);
+  }
+}
+
 export function buildTargetGatePolicy(snapshotDir: string, tempDir: string, storeDir: string, stateDir: string): string {
-  const quote = (dir: string) => `"${dir.replace(/[\\"]/g, '\\$&')}"`;
   return [
     '(version 1)',
     '(allow default)',
@@ -41,8 +93,11 @@ export function buildTargetGateInvocation(command: readonly string[], options: T
   const { snapshotDir, tempDir, storeDir, stateDir, timeoutMs, maxOutputBytes } = options;
   const [program, ...args] = command;
   const executable = program.includes('/') && !posix.isAbsolute(program) ? posix.resolve(snapshotDir, program) : program;
+  const basePolicy = buildTargetGatePolicy(snapshotDir, tempDir, storeDir, stateDir);
+  const dependencyPolicy = targetDependencyPolicy(options.settings.dependencies ?? []);
+  const policy = dependencyPolicy ? `${basePolicy}\n${dependencyPolicy}` : basePolicy;
   return {
-    argv: ['/usr/bin/sandbox-exec', '-p', buildTargetGatePolicy(snapshotDir, tempDir, storeDir, stateDir), executable, ...args],
+    argv: ['/usr/bin/sandbox-exec', '-p', policy, executable, ...args],
     commandOptions: {
       cwd: snapshotDir,
       env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', PWD: snapshotDir, TMPDIR: tempDir },
@@ -54,6 +109,7 @@ export function buildTargetGateInvocation(command: readonly string[], options: T
 }
 
 export async function runTargetGate(options: TargetGateOptions): Promise<TargetGateReceipt[]> {
+  linkTargetDependencies(options);
   const receipts: TargetGateReceipt[] = [];
   for (const phase of ['checks', 'health'] as const) {
     for (const command of options.settings[phase]) {

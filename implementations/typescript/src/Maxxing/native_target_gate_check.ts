@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { constants as bufferConstants } from 'node:buffer';
+import { posix } from 'node:path';
 import { runCommand, type CommandResult } from './native_command.ts';
-import { buildTargetGateInvocation, buildTargetGatePolicy, runTargetGate, type TargetGateOptions } from './native_target_gate.ts';
+import {
+  buildTargetGateInvocation, buildTargetGatePolicy, planTargetDependencyLinks, runTargetGate,
+  targetDependencyPolicy, type TargetGateOptions,
+} from './native_target_gate.ts';
 
 export async function validateTargetGateFixture(): Promise<void> {
   const commands = [
@@ -108,6 +112,95 @@ export async function validateTargetGateFixture(): Promise<void> {
   for (const failure of failures) {
     for (const stopAt of [0, 2]) {
       await exercise(options.timeoutMs, options.maxOutputBytes, stopAt, failure);
+    }
+  }
+
+  const root = options.snapshotDir;
+  const dependencies = [
+    { path: 'vendor/nested/z', from: '/preinstalled\\sdk"one/' },
+    { path: 'vendor/a', from: `${root}-sibling/sdk` },
+  ];
+  const nested = `${root}/vendor/nested`;
+  const links = [
+    { path: `${nested}/z`, from: dependencies[0].from },
+    { path: `${root}/vendor/a`, from: dependencies[1].from },
+  ];
+  assert.deepEqual(planTargetDependencyLinks(root, []), []);
+  assert.equal(targetDependencyPolicy([]), '');
+  assert.deepEqual(planTargetDependencyLinks(root, dependencies), links);
+  for (const from of [root, `${root}/`, `${root}//sdk/lib`]) {
+    assert.throws(() => planTargetDependencyLinks(root, [{ ...dependencies[0], from }]), /source is inside snapshot/);
+  }
+  for (const path of ['.', '../lib', '/elsewhere/lib']) {
+    assert.throws(() => planTargetDependencyLinks(root, [{ ...dependencies[0], path }]), /link is not below snapshot/);
+  }
+  const addition = [
+    String.raw`(allow file-read* (subpath "/preinstalled\\sdk\"one/"))`,
+    String.raw`(allow file-read* (subpath "/snapshot\\root\"dir-sibling/sdk"))`,
+  ].join('\n');
+  assert.equal(targetDependencyPolicy(dependencies), addition);
+
+  type Entry = { kind: 'directory' | 'file' } | { kind: 'link'; from: string };
+  const directory: Entry = { kind: 'directory' };
+  const dangling: Entry = { kind: 'link', from: '/missing/sdk' };
+  const { branch, editable, protected: protectedPaths, checks, health } = options.settings;
+  const settingsWithDependencies = { branch, editable, protected: protectedPaths, checks, health,
+    get landing() { return options.settings.landing; }, dependencies };
+  const expectedChanges = [
+    ['mkdir', nested],
+    ...links.map(({ path, from }) => ['symlink', path, from]),
+  ];
+  for (const [occupied, occupant, error] of [
+    [undefined, undefined, undefined],
+    [links[0].path, { kind: 'file' }, /link path is occupied/],
+    [links[0].path, directory, /link path is occupied/],
+    [links[0].path, dangling, /link path is occupied/],
+    [links[1].path, dangling, /link path is occupied/],
+    [nested, dangling, /parent is not a directory/],
+  ] as const) {
+    const entries = new Map<string, Entry>([[root, directory], [`${root}/vendor`, directory]]);
+    if (occupied && occupant) entries.set(occupied, occupant);
+    if (occupied === links[0].path) entries.set(nested, directory);
+    const changes: string[][] = [];
+    function insert(path: string, entry: Entry): void {
+      assert.equal(entries.get(posix.dirname(path)), directory);
+      assert.equal(entries.has(path), false, `Attempted to replace ${path}`);
+      entries.set(path, entry);
+    }
+    let started = 0;
+    const pending = runTargetGate({
+      ...options,
+      settings: settingsWithDependencies,
+      filesystem: {
+        lstat: path => {
+          const entry = entries.get(path);
+          return entry && { isDirectory: () => entry.kind === 'directory' };
+        },
+        mkdir: path => {
+          insert(path, directory);
+          changes.push(['mkdir', path]);
+        },
+        symlink: (from, path) => {
+          insert(path, { kind: 'link', from });
+          changes.push(['symlink', path, from]);
+        },
+      },
+      runner: async argv => {
+        assert.equal(error, undefined, 'Command invoked despite an occupied path');
+        assert.deepEqual(changes, expectedChanges);
+        const expected = expectedArgv(started++);
+        expected[2] = `${policy}\n${addition}`;
+        assert.deepEqual(argv, expected);
+        return { ...exited, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+      },
+    });
+    if (error) {
+      await assert.rejects(pending, error);
+      assert.equal(started, 0);
+      assert.equal(entries.get(occupied!), occupant);
+    } else {
+      await pending;
+      assert.equal(started, commands.length);
     }
   }
 }
