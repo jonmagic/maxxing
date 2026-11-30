@@ -82,6 +82,8 @@ function drive(brief: Brief, lane: Lane): boolean {
     id: brief.id, ambitionId: brief.ambitionId, title: brief.title, language: brief.language, body,
     editableFiles: brief.editableFiles, contextFiles: brief.contextFiles, checks: brief.checks,
   };
+  // A target repository's goals carry no language member; its settings decide what may change.
+  if (cfg.targetSettings) Reflect.deleteProperty(goal, 'language');
   const [, head] = ensureTarget(lane);
   const baseFiles: Files = new Map([...goal.editableFiles, ...goal.contextFiles].map(path => [path, show(lane, path, head)]));
   const candidateDir = join(directory, 'candidate');
@@ -122,7 +124,7 @@ function drive(brief: Brief, lane: Lane): boolean {
     }
 
     let problem: string | null;
-    [candidate, problem] = precheck(lane, goal.language, candidate);
+    [candidate, problem] = precheck(lane, goal.language ?? 'target', candidate);
     for (const [path, content] of candidate) {
       if (content === null) throw new TypeError(`Candidate has no content for ${path}`);
       const saved = resolve(candidateDir, path);

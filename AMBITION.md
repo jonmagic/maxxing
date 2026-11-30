@@ -16,7 +16,7 @@ After verifying its own landing and replay, each implementation bootstraps an ex
 
 ## Lead with one implementation
 
-As of November 29, 2026, TypeScript leads the guide's later milestones: per-repository settings, gates that run a target's own commands, and delivery to a second repository, starting with [thisistheway.to](https://github.com/jonmagic/thisistheway.to) through pull requests. The other implementations finish their current queue work and then port only what TypeScript has proven, from its landed change. This replaces building each guide feature in every language before moving on.
+One implementation at a time leads the guide's next milestone, and the others port only what it has proven. Building every feature in every language before moving on costs more than it teaches. As of November 29, 2026, TypeScript leads, and its next milestone is working on a repository other than Maxxing.
 
 ## Apply the findings from the running engine
 

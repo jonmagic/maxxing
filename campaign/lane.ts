@@ -37,6 +37,8 @@ export type LaneConfig = {
   maxCandidateBytes?: number;
   maxNewFileLines?: number;
   maxReferenceLines?: number;
+  // A lane for another repository: the runner's run-target command and the operator's settings file.
+  targetSettings?: string;
   escalate?: { claude: string; model: string; afterRound: number };
   precheck?: Precheck;
   languages?: Record<string, LanguageSettings>;

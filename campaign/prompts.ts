@@ -46,7 +46,7 @@ export function builderPrompt(
   lane: Lane, goal: Goal, brief: Brief, baseFiles: Files, candidate: Files,
   diagnostic: string | null, kind: DiagnosticKind | null,
 ): string {
-  const settings = languageSettings(lane, goal.language);
+  const settings = languageSettings(lane, goal.language ?? 'target');
   const parts = [
     settings.instructions,
     'Output format. Reply with blocks only, no prose and no Markdown fences.\n' +

@@ -116,7 +116,10 @@ function runRunner(lane: Lane, target: string, queuePath: string, pathPrefix: st
     path = `${pathPrefix}:${process.env.PATH}`;
   }
   const [runner, ...args] = lane.cfg.runner;
-  const result = spawnSync(runner, [...args, 'run-queue', target, join(lane.dir, 'state'), queuePath], {
+  const command = lane.cfg.targetSettings
+    ? ['run-target', target, join(lane.dir, 'state'), queuePath, lane.cfg.targetSettings]
+    : ['run-queue', target, join(lane.dir, 'state'), queuePath];
+  const result = spawnSync(runner, [...args, ...command], {
     cwd: lane.repo, env: { ...process.env, PATH: path }, encoding: 'utf8',
     timeout: 3_600_000, killSignal: 'SIGKILL', maxBuffer,
   });
