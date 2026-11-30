@@ -46,6 +46,13 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       return 0;
     });
   }
+  if (args.length === 1 && args[0] === '--fixture-native-scheduler') {
+    return import('./native_scheduler_check.ts').then(({ validateSchedulerFixture }) => {
+      validateSchedulerFixture();
+      console.log('PASS TypeScriptNativeScheduler');
+      return 0;
+    });
+  }
   if (args.length === 1 && args[0] === '--fixture-native-target') {
     return import('./native_target_check.ts').then(({ validateTargetFixture }) => {
       validateTargetFixture();
