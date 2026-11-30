@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 
 export type GoalState = 'landed' | 'ready' | 'waiting' | 'failed' | 'parked';
 
-export type GoalStatus = { id: string; title: string; state: GoalState; failures: number; commit: string | null };
+export type GoalStatus = { id: string; title: string; state: GoalState; failures: number; commit: string | null; reason: string | null };
 
 export type TargetRun = { store: string; state: string; manifest: string };
 export type RunStatus = {
@@ -48,6 +48,20 @@ function text(value: unknown, fallback = ''): string {
 
 function count(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
+}
+
+function failureCategory(value: unknown): string {
+  const reason = text(value);
+  // Match engine-owned prefixes only. The remainder can contain private diagnostics.
+  if (reason.startsWith('Repair stalled: candidate repeats an earlier rejection')) return 'Repair stalled: candidate repeats an earlier rejection';
+  if (reason.startsWith('Repair stalled: a different candidate has the same failure')) return 'Repair stalled: a different candidate has the same failure';
+  if (/^Invalid independent (verdict|rejection reason)/.test(reason)) return 'Independent reviewer returned an invalid verdict';
+  if (/^(Target checks rejected|Candidate rejected: "Deterministic gate rejected)/.test(reason)) return 'Deterministic checks rejected the candidate';
+  if (/^(Target health|Fresh health check|Replay gate) rejected/.test(reason)) return 'Health checks rejected the candidate';
+  if (reason.startsWith('Review rejected:') || reason.startsWith('Candidate rejected:')) return 'Independent review rejected the candidate';
+  if (reason.startsWith('Native inference failed:')) return 'Provider inference failed';
+  if (reason.startsWith('Rolled back unhealthy landing')) return 'Unhealthy landing was rolled back';
+  return 'Goal failed; inspect private engine state';
 }
 
 async function readJson(path: string, optional = false): Promise<unknown> {
@@ -121,9 +135,11 @@ async function runStatus({ store, state, manifest }: TargetRun): Promise<RunStat
   const goals = [...configured, ...(admitted ?? [])].map(record).map((goal): GoalStatus => {
     const id = text(goal.id);
     const landed = byGoal.get(id);
-    const failedRuns = count(Object.hasOwn(failures, id) ? record(failures[id]).count : undefined);
+    const failure = record(Object.hasOwn(failures, id) ? failures[id] : undefined);
+    const failedRuns = count(failure.count);
     const blocked = Array.isArray(goal.dependsOn) && goal.dependsOn.some(dependency => !byGoal.has(dependency));
     return { id: tidy(id), title: tidy(text(goal.title)), commit: landed?.commit ?? null, failures: failedRuns,
+      reason: !landed && failedRuns > 0 ? tidy(failureCategory(failure.reason)) : null,
       state: landed ? 'landed' : failedRuns >= 2 ? 'parked' : blocked ? 'waiting' : failedRuns > 0 ? 'failed' : 'ready' };
   });
   return { name: tidy(basename(store).replace(/\.git$/, '')), goals, landings: landings.slice(0, 12) };

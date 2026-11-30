@@ -35,7 +35,7 @@ export type Queue = Readonly<{
   goals: readonly Goal[];
 }>;
 
-export type Edit = Readonly<{ path: string; old: string | null; new: string }>;
+export type Edit = Readonly<{ path: string; old: string | null; new: string }> | Readonly<{ path: string; delete: true }>;
 type Fields = Record<string, unknown>;
 const { root } = sourceProfiles.typescript;
 const maxDocumentBytes = 1024 * 1024;
@@ -235,14 +235,19 @@ export function parseQueue(raw: Buffer, allowEmpty = false): Queue {
   });
 }
 
-export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<string, Buffer>): ReadonlyMap<string, Buffer> {
+export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<string, Buffer>): ReadonlyMap<string, Buffer | null> {
   const proposal = object(parseJson(reply), ['edits']);
   const language = sourceLanguage(goal.language);
   const authorized = new Set(paths(language, goal.editableFiles, 1, new Set(), true));
-  const edits = array(proposal.edits, 1, maxPaths, 'edit').map(input => {
-    const fields = object(input, ['path', 'old', 'new']);
+  const edits = array(proposal.edits, 1, maxPaths, 'edit').map((input): Edit => {
+    const deleting = input !== null && typeof input === 'object' && Object.hasOwn(input, 'delete');
+    const fields = object(input, deleting ? ['path', 'delete'] : ['path', 'old', 'new']);
     const target = path(language, fields.path);
     if (!authorized.has(target)) invalid(`unauthorized edit path ${target}`);
+    if (deleting) {
+      if (fields.delete !== true) invalid(`delete must be true for ${target}`);
+      return Object.freeze({ path: target, delete: true });
+    }
     const old = fields.old === null ? null : text(fields.old, maxSourceBytes, 'old', true);
     if (old === '') invalid(`empty old text for ${target}`);
     const replacement = text(fields.new, maxSourceBytes, 'new', true);
@@ -252,6 +257,7 @@ export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<stri
 
   type Splice = { start: number; end: number; replacement: Buffer };
   const groups = new Map<string, { original: Buffer; splices: Splice[] }>();
+  const planned = new Map<string, Buffer | null>();
   const originalNames = new Map<string, string>();
   for (const name of originals.keys()) {
     const folded = name.toLowerCase();
@@ -263,6 +269,12 @@ export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<stri
     if (name !== undefined && name !== edit.path) invalid(`case-aliased edit path ${edit.path}`);
     const original = originals.get(edit.path);
     let group = groups.get(edit.path);
+    if (planned.has(edit.path) || ('delete' in edit && group)) invalid(`conflicting edits for ${edit.path}`);
+    if ('delete' in edit) {
+      if (original === undefined) invalid(`missing original for ${edit.path}`);
+      planned.set(edit.path, null);
+      continue;
+    }
     if (edit.old === null) {
       if (original !== undefined || group) invalid(`creation requires a unique absent path: ${edit.path}`);
       groups.set(edit.path, { original: Buffer.alloc(0), splices: [{ start: 0, end: 0, replacement: Buffer.from(edit.new) }] });
@@ -280,7 +292,6 @@ export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<stri
     group.splices.push({ start, end: start + needle.length, replacement: Buffer.from(edit.new) });
   }
 
-  const planned = new Map<string, Buffer>();
   for (const [target, { original, splices }] of groups) {
     const chunks: Buffer[] = [];
     let cursor = 0;
@@ -291,7 +302,7 @@ export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<stri
       cursor = splice.end;
       length += splice.replacement.length - (splice.end - splice.start);
     }
-    if (length === 0) invalid(`deletion is not allowed for ${target}`);
+    if (length === 0) invalid(`use an explicit delete operation for ${target}`);
     if (length > maxSourceBytes) invalid(`result exceeds source byte limit for ${target}`);
     chunks.push(original.subarray(cursor));
     const result = Buffer.concat(chunks, length);
@@ -419,6 +430,19 @@ export function validateContractsFixture(): void {
   const proposal = (...edits: Edit[]) => JSON.stringify({ edits });
   const first = { path: target, old: 'café', new: '茶' };
   const second = { path: target, old: 'fin', new: '終' };
+  const deletion = { path: target, delete: true };
+  const deleteProposal = (edits: unknown[]) => JSON.stringify({ edits });
+  assert.deepEqual(planEdits(goal, deleteProposal([deletion]), originals), new Map([[target, null]]));
+  assert.throws(() => planEdits(goal, deleteProposal([deletion]), new Map()), /missing original/);
+  for (const edits of [[deletion, deletion], [first, deletion], [deletion, first]]) {
+    assert.throws(() => planEdits(goal, deleteProposal(edits), originals), /conflicting/);
+  }
+  for (const edit of [{ ...deletion, delete: false }, { ...deletion, old: null, new: '' }]) {
+    assert.throws(() => planEdits(goal, deleteProposal([edit]), originals));
+  }
+  for (const forbidden of [`${root}main.ts`, `${root}sampleFixture.ts`, `${root}../outside.ts`, `${root}other.ts`]) {
+    assert.throws(() => planEdits(goal, deleteProposal([{ ...deletion, path: forbidden }]), originals), /protected|out-of-scope|unauthorized/);
+  }
   const expected = new Map([[target, Buffer.from('茶 → 終\n')]]);
   assert.deepEqual(planEdits(goal, proposal(second, first), originals), expected);
   assert.deepEqual(planEdits(goal, proposal(first, second), originals), expected);

@@ -28,6 +28,7 @@ function goalRow(goal: GoalStatus): HTMLElement {
     el('span', 'id', goal.id),
     el('span', 'title', goal.title),
     el('span', 'detail', detail),
+    ...(goal.reason ? [el('span', 'reason', goal.reason)] : []),
   ]);
 }
 
