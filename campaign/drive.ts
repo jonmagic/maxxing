@@ -1,7 +1,9 @@
 import { deepStrictEqual } from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, openSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { CampaignExit, git, openLane, readJson, readText, show } from './lane.ts';
 import type { Brief, Files, Goal, Lane } from './lane.ts';
 import { builderPrompt, draftPrompt } from './prompts.ts';
@@ -226,12 +228,26 @@ function selfcheck(): number {
   return 0;
 }
 
-function main(directory: string | undefined): number {
-  if (directory === undefined) {
-    console.error('Usage: node campaign/drive.ts LANE_DIRECTORY | selfcheck');
+// Start the driver in its own session so it outlives the terminal or agent that launched it.
+function detach(directory: string): number {
+  const lane = realpathSync(directory);
+  const output = join(lane, 'driver.out');
+  const log = openSync(output, 'a');
+  const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), lane], {
+    detached: true, stdio: ['ignore', log, log],
+  });
+  child.unref();
+  console.log(`driver started in the background as process ${child.pid}; its output goes to ${output}`);
+  return 0;
+}
+
+function main(directory: string | undefined, option: string | undefined): number {
+  if (directory === undefined || (option !== undefined && option !== '--detach')) {
+    console.error('Usage: node campaign/drive.ts LANE_DIRECTORY [--detach] | selfcheck');
     return 2;
   }
   if (directory === 'selfcheck') return selfcheck();
+  if (option === '--detach') return detach(directory);
   const lane = openLane(directory);
   const backlog = readJson(join(lane.dir, 'backlog.json')) as Brief[];
   // The dashboard reads this file to tell a running lane from an idle one.
@@ -253,7 +269,7 @@ function main(directory: string | undefined): number {
 
 if (import.meta.main) {
   try {
-    process.exitCode = main(process.argv[2]);
+    process.exitCode = main(process.argv[2], process.argv[3]);
   } catch (error) {
     if (!(error instanceof CampaignExit)) throw error;
     console.error(error.message);

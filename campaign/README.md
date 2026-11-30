@@ -22,7 +22,7 @@ A lane is a directory under `implementations/typescript/bin/`, which Git ignores
 node --disable-warning=ExperimentalWarning campaign/drive.ts implementations/typescript/bin/LANE
 ```
 
-Replace `LANE` with your directory name. The driver logs each step to the terminal and to `drive.log`, and keeps its process ID in `driver.pid` while it runs. It exits with status 0 when every goal has landed and 1 otherwise. Leave the branch alone while a lane runs, because the driver fast-forwards it after each landing.
+Replace `LANE` with your directory name. The driver logs each step to the terminal and to `drive.log`, and keeps its process ID in `driver.pid` while it runs. Add `--detach` after the directory to start it in the background in its own session, so it keeps running after the terminal or agent that launched it exits. Its output then goes to `driver.out` in the lane. It exits with status 0 when every goal has landed and 1 otherwise. Leave the branch alone while a lane runs, because the driver fast-forwards it after each landing.
 
 `lane.json` holds the settings:
 
