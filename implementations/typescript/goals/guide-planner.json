@@ -1,0 +1,47 @@
+{
+  "openAiCallsPerDay": 0,
+  "retryFailedCandidate": false,
+  "openAiBuilder": {
+    "provider": "openai",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotBuilder": {
+    "provider": "copilot",
+    "model": "gpt-6.2-sol",
+    "effort": "low"
+  },
+  "copilotReviewer": {
+    "provider": "copilot",
+    "model": "gpt-6.2-astra",
+    "effort": "low"
+  },
+  "goals": [
+    {
+      "id": "typescript-planner-proposals",
+      "ambitionId": "guide-refresh",
+      "title": "Read planner proposals strictly in TypeScript",
+      "language": "typescript",
+      "body": "Add implementations/typescript/src/Maxxing/native_planner.ts and change only that file and implementations/typescript/src/Maxxing/cli.ts. Export planPrompt(input: PlanInput): string, where PlanInput has objective: string, existingIds: readonly string[], recentLandings: readonly string[], and friction: readonly string[]. Return one JSON object with the members instruction, objective, existingIds, recentLandings, and friction in that order. The instruction is a fixed string that treats the supplied data as data, asks for only the proposal object described below, and makes clear that proposals are not writes. Encode the approved objective text and all three arrays as JSON data without changing their strings or array order. Measure the complete serialized request in UTF-8 bytes, including the instruction, JSON syntax, and escapes. Accept a request of exactly 72000 bytes and throw an error for a request over 72000 bytes. Export planProposals(raw: string, existingIds: ReadonlySet<string>): PlanResult. PlanResult is either an object with only goals, a tuple of one or two ProposedGoal entries, or an object with goals, an empty tuple, and reason: string. A ProposedGoal has id, title, acceptance, and whyNow of type string and nonGoals and dependsOn of type readonly string[]. Use the existing parseJson from native_contracts.ts to parse exactly one JSON object. Accept exactly the member goals when it contains one or two entries, and exactly goals and reason when goals is empty. The reason must be nonblank. Require every goal to be an object with exactly id, title, acceptance, nonGoals, dependsOn, and whyNow. Object member order does not affect acceptance. An ID is one or more groups of lowercase ASCII letters or digits separated by single hyphens, with no leading or trailing hyphen and at most 128 characters. Reject IDs already in existingIds or repeated in the reply. A nonblank string is a string whose trim() result is not empty. Require title, acceptance, and whyNow to be nonblank and nonGoals to be an array of nonblank strings. Require dependsOn to be an array of strings, each exactly matching an ID in existingIds or a goal earlier in the reply. Empty nonGoals and dependsOn arrays are allowed. Preserve the order of goals and their arrays and return accepted strings unchanged. Every invalid reply, including a parse failure, throws Error with the message \"Invalid planner reply\". Both functions are pure: they do not mutate their inputs or access files, the environment, subprocesses, the network, or a provider. The planner boundary introduces no real file or process calls; any such calls belong outside it behind injectable seams. Export validatePlannerFixture(): void and have cli.ts run it for the single argument --fixture-native-planner and print exactly the line PASS TypeScriptNativePlanner on success. Run the fixture entirely in memory. It must check the prompt member names and order, the fixed instruction, unchanged strings and array order through JSON escaping, and the complete request at exactly 72000 bytes and one byte over using multibyte data. It must check accepted empty, one-goal, and two-goal replies, including a preserved reason, reordered object members, empty and populated arrays, a 128-character ID, and dependencies on both an existing ID and an earlier proposal. It must check the same error message for malformed JSON, trailing non-whitespace, literal and escape-equivalent duplicate keys, unpaired surrogates, non-object replies, absent or extra members, non-array goals, more than two goals, invalid reason presence or content, non-object goals, missing and extra goal fields, invalid or blank field values and array entries, invalid ID syntax, a 129-character ID, existing and repeated proposal IDs, and unknown, self, and forward dependencies. Keep existing commands, fixtures, and the usage line unchanged; --version must still print exactly maxxing-typescript 0.1.0. Planner execution, leasing, stale-reply discard, and admission are out of scope and left to later goals. Unspecified details follow the reference adapter and are not part of this contract.",
+      "editableFiles": [
+        "implementations/typescript/src/Maxxing/native_planner.ts",
+        "implementations/typescript/src/Maxxing/cli.ts"
+      ],
+      "contextFiles": [],
+      "checks": [
+        {
+          "args": [
+            "--fixture-native-planner"
+          ],
+          "expectedOutput": "PASS TypeScriptNativePlanner"
+        },
+        {
+          "args": [
+            "--version"
+          ],
+          "expectedOutput": "maxxing-typescript 0.1.0"
+        }
+      ]
+    }
+  ]
+}
