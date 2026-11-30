@@ -37,19 +37,31 @@ export async function validateTargetQueueFixture(): Promise<void> {
     [Buffer.concat([Buffer.from('unrelated-'), Buffer.from([0xff])]), '6'.repeat(40), Buffer.from('non-UTF-8\n'), 1],
     [Buffer.from('unrelated-asset.bin'), '7'.repeat(40), Buffer.alloc(1024 * 1024, 0xab), 65],
   ] as const;
-  const linkName = Buffer.from('unrelated-link');
+  const linkDir = Buffer.from('nested');
   const linkOid = '8'.repeat(40);
-  const linkTarget = Buffer.concat([Buffer.from('unrelated-'), Buffer.from([0xff])]);
+  const danglingTarget = Buffer.alloc(256, 0x61);
+  const linkBlobs = [
+    [Buffer.from('nested/unrelated-link'), linkOid, Buffer.concat([Buffer.from('../nested/alias/./'), blobs[1][0]])],
+    [Buffer.from('nested/alias'), 'a'.repeat(40), Buffer.from('./anchor')],
+    [Buffer.from('nested/anchor'), 'b'.repeat(40), Buffer.from('..')],
+    [Buffer.from('unrelated-dangling'), 'c'.repeat(40), danglingTarget],
+  ] as const;
   const nul = Buffer.from([0]);
   const listing = Buffer.concat([
     ...blobs.flatMap(([name, oid]) => [Buffer.from(`100644 blob ${oid}\t`), name, nul]),
-    Buffer.from(`120000 blob ${linkOid}\t`), linkName, nul,
+    Buffer.from(`040000 tree ${'9'.repeat(40)}\t`), linkDir, nul,
+    ...linkBlobs.flatMap(([name, oid]) => [Buffer.from(`120000 blob ${oid}\t`), name, nul]),
   ]);
+  const unsafeLink = /Unsafe staged target symlink/;
 
-  for (const [scenario, error] of [
+  for (const [scenario, error, refusedTarget] of [
     ['land', null], ['replay', null], ['pr', /landing mode pr/],
     ['gate', /Target checks/], ['reject', /Review rejected.*fixture defect/], ['health', /Target health/],
     ['moved', /stale main/], ['stage-race', /differs from pinned base/], ['fallback', null],
+    ['empty-link', unsafeLink, ''], ['absolute-link', unsafeLink, '/unrelated-asset.bin'],
+    ['nul-link', unsafeLink, '../unrelated\0file.txt'], ['escaping-link', unsafeLink, '.././../tree-sibling/file'],
+    ['escaping-through-link', unsafeLink, 'alias/../tree-sibling/file'],
+    ['escaping-through-case-alias', unsafeLink, 'ALIAS/../tree-sibling/file'],
   ] as const) {
     const didLand = scenario === 'land' || scenario === 'fallback';
     const calls: string[] = [];
@@ -177,14 +189,18 @@ export async function validateTargetQueueFixture(): Promise<void> {
         const files: { path: Buffer; chunks: Buffer[]; closed: boolean }[] = [];
         const links: [Buffer, Buffer][] = [];
         const snapshotPath = (name: Buffer) => Buffer.concat([Buffer.from(`${snapshot}/`), name]);
+        const foldedPath = (path: Buffer) => path.toString('latin1').replace(/[A-Z]/g, c => c.toLowerCase());
         await checkoutTargetTree(store, staged, snapshot, {
           async run(argv) {
             if (argv[2] === 'ls-tree') {
               assert.deepEqual(argv.slice(2), ['ls-tree', '-r', '-t', '-z', '--full-tree', tree]);
               return { termination: 'exit', code: 0, stdout: listing };
             }
-            assert.deepEqual(argv.slice(2), ['cat-file', 'blob', linkOid], 'Only the link target may be buffered');
-            return { termination: 'exit', code: 0, stdout: linkTarget };
+            const link = linkBlobs.find(([, oid]) => oid === argv[4]);
+            assert.ok(link, 'Only link targets may be buffered');
+            assert.deepEqual(argv.slice(2), ['cat-file', 'blob', link[1]]);
+            const stdout = link[1] === linkOid && refusedTarget !== undefined ? Buffer.from(refusedTarget) : link[2];
+            return { termination: 'exit', code: 0, stdout };
           },
           spawn(program, args, options) {
             const blob = blobs.find(([, oid]) => oid === args[3]);
@@ -214,13 +230,24 @@ export async function validateTargetQueueFixture(): Promise<void> {
             file.closed = true;
           },
           symlink(target, path) { links.push([target, path]); },
+          lstat(path) {
+            if (path.equals(snapshotPath(danglingTarget))) {
+              throw Object.assign(new Error('File name too long'), { code: 'ENAMETOOLONG' });
+            }
+            const index = links.findIndex(([, name]) => foldedPath(name) === foldedPath(path));
+            return index < 0 ? undefined : { dev: 1n, ino: BigInt(index + 1), isSymbolicLink: () => true };
+          },
+        }).finally(() => {
+          if (scenario === 'empty-link' || scenario === 'absolute-link' || scenario === 'nul-link') {
+            assert.deepEqual(links, [], scenario);
+          }
         });
-        assert.deepEqual(directories, [snapshot]);
+        assert.deepEqual(directories, [snapshot, snapshotPath(linkDir)]);
         assert.deepEqual(files, blobs.map(([name, , bytes, count]) => ({
           path: snapshotPath(name), chunks: Array<Buffer>(count).fill(bytes), closed: true,
         })));
         assert.equal(files[2].chunks.reduce((size, chunk) => size + chunk.length, 0), 65 * 1024 * 1024);
-        assert.deepEqual(links, [[linkTarget, snapshotPath(linkName)]]);
+        assert.deepEqual(links, linkBlobs.map(([name, , target]) => [target, snapshotPath(name)]));
       },
       makeTemp(path) {
         calls.push('temp');
@@ -285,7 +312,8 @@ export async function validateTargetQueueFixture(): Promise<void> {
       assert.equal(receipts.size, 0);
       continue;
     }
-    const reachedChecks = scenario !== 'stage-race';
+    const reachedCheckout = scenario !== 'stage-race';
+    const reachedChecks = reachedCheckout && refusedTarget === undefined;
     const reachedReview = reachedChecks && scenario !== 'gate';
     const reachedHealth = reachedReview && scenario !== 'reject';
     assert.deepEqual(calls, [
@@ -293,7 +321,8 @@ export async function validateTargetQueueFixture(): Promise<void> {
       'pin', `trailers:${goal.id}`, 'paths', 'blob:src/file.txt', 'blob:notes.txt', 'reserve', 'attempt-1',
       ...(scenario === 'fallback' ? ['builder:openai', 'fallback', 'attempt-2'] : []),
       scenario === 'land' ? 'builder:openai' : 'builder:copilot', 'stage', 'pin-stage',
-      ...(reachedChecks ? ['checkout', 'temp', 'checks', 'gate.json'] : []),
+      ...(reachedCheckout ? ['checkout'] : []),
+      ...(reachedChecks ? ['temp', 'checks', 'gate.json'] : []),
       ...(reachedReview ? ['diff', 'candidate.diff', 'reviewer', 'review.json'] : []),
       ...(reachedHealth ? ['checkout', 'temp', 'health', 'health.json'] : []),
       ...(didLand || scenario === 'moved' ? ['commit', 'cas:main'] : []),

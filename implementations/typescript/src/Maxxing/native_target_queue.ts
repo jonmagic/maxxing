@@ -1,6 +1,6 @@
 import { spawnSync, type SpawnSyncOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, symlinkSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { runCommand } from './native_command.ts';
@@ -104,6 +104,7 @@ async function scratch<T>(store: string, state: string, use: (root: string) => P
   }
 }
 
+type CheckoutStat = Pick<BigIntStats, 'dev' | 'ino' | 'isSymbolicLink'>;
 type CheckoutIO = {
   run(...args: Parameters<typeof runCommand>): Promise<Pick<Awaited<ReturnType<typeof runCommand>>, 'termination' | 'code' | 'stdout'>>;
   spawn(program: string, args: readonly string[], options: SpawnSyncOptions): Pick<ReturnType<typeof spawnSync>, 'status' | 'signal' | 'error'>;
@@ -111,12 +112,25 @@ type CheckoutIO = {
   open(path: Buffer, flags: 'wx', mode: number): number;
   close(fd: number): void;
   symlink(target: Buffer, path: Buffer): void;
+  lstat(path: Buffer): CheckoutStat | undefined;
 };
 
+type CheckoutLink = { name: string; target: Buffer; path: Buffer; resolved?: string | null };
+
 export async function checkoutTargetTree(store: string, tree: string, snapshot: string, io: CheckoutIO = {
-  run: runCommand, spawn: spawnSync, mkdir: mkdirSync, open: openSync, close: closeSync, symlink: symlinkSync,
+  run: runCommand, spawn: spawnSync, mkdir: mkdirSync, open: openSync, close: closeSync,
+  symlink: symlinkSync, lstat: path => lstatSync(path, { bigint: true, throwIfNoEntry: false }),
 }): Promise<void> {
   requireThat(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree), 'Invalid target tree ID');
+  function checkoutLstat(path: Buffer): CheckoutStat | undefined {
+    try {
+      return io.lstat(path);
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error &&
+        (error.code === 'ENOTDIR' || error.code === 'ENAMETOOLONG')) return undefined;
+      throw error;
+    }
+  }
   const command = '/usr/bin/git';
   const gitDir = `--git-dir=${store}`;
   const env = {
@@ -134,7 +148,8 @@ export async function checkoutTargetTree(store: string, tree: string, snapshot: 
   io.mkdir(snapshot, { mode: 0o700 });
   const listing = await git('ls-tree', '-r', '-t', '-z', '--full-tree', tree);
   const prefix = Buffer.from(`${snapshot}/`);
-  const links: [Buffer, Buffer][] = [];
+  const links: CheckoutLink[] = [];
+  const invalid = 'Unsafe staged target symlink';
   for (let offset = 0; offset < listing.length;) {
     const end = listing.indexOf(0, offset);
     requireThat(end !== -1, 'Invalid staged tree listing');
@@ -145,15 +160,17 @@ export async function checkoutTargetTree(store: string, tree: string, snapshot: 
     const header = /^(040000 tree|100644 blob|100755 blob|120000 blob|160000 commit) ([a-f0-9]{40}|[a-f0-9]{64})$/.exec(entry.subarray(0, tab).toString('latin1'));
     const name = entry.subarray(tab + 1);
     // Inspect path segments without re-encoding Git's filename bytes.
-    const parts = name.toString('latin1').split('/');
-    requireThat(header && parts.every(part => part && part !== '.' && part !== '..' &&
+    const key = name.toString('latin1');
+    requireThat(header && key.split('/').every(part => part && part !== '.' && part !== '..' &&
       part.toLowerCase() !== '.git'), 'Invalid staged tree entry');
     const path = Buffer.concat([prefix, name]);
     const [, mode, oid] = header;
     if (mode === '040000 tree' || mode === '160000 commit') {
       io.mkdir(path, { mode: 0o700 });
     } else if (mode === '120000 blob') {
-      links.push([await git('cat-file', 'blob', oid), path]);
+      const target = await git('cat-file', 'blob', oid);
+      requireThat(target.length && target[0] !== 0x2f && !target.includes(0), invalid);
+      links.push({ name: `/${key}`, target, path });
     } else {
       const fd = io.open(path, 'wx', mode === '100755 blob' ? 0o700 : 0o600);
       try {
@@ -168,8 +185,52 @@ export async function checkoutTargetTree(store: string, tree: string, snapshot: 
       }
     }
   }
-  // No snapshot writes may traverse a link from the target tree.
-  for (const [target, path] of links) io.symlink(target, path);
+  const installed = new Map<string, CheckoutLink>();
+  const identity = (stat: CheckoutStat) => `${stat.dev}:${stat.ino}`;
+  // Write regular entries first so no snapshot write can traverse a staged link.
+  for (const link of links) {
+    io.symlink(link.target, link.path);
+    const stat = checkoutLstat(link.path);
+    requireThat(stat?.isSymbolicLink(), invalid);
+    installed.set(identity(stat), link);
+  }
+  const frame = (link: CheckoutLink) => {
+    // Revisiting an unfinished link means the path loops and cannot resolve.
+    link.resolved = null;
+    return {
+      link, directory: link.name.slice(0, link.name.lastIndexOf('/')),
+      parts: link.target.toString('latin1').split('/').values(),
+    };
+  };
+  for (const link of links) {
+    if (link.resolved !== undefined) continue;
+    const pending = [frame(link)];
+    while (pending.length) {
+      const current = pending[pending.length - 1];
+      const next = current.parts.next();
+      if (next.done) {
+        current.link.resolved = current.directory;
+        pending.pop();
+        if (pending.length) pending[pending.length - 1].directory = current.directory;
+      } else if (next.value === '..') {
+        requireThat(current.directory, invalid);
+        current.directory = current.directory.slice(0, current.directory.lastIndexOf('/'));
+      } else if (next.value && next.value !== '.') {
+        const path = `${current.directory}/${next.value}`;
+        // Let the checkout filesystem match aliases without following the final component.
+        const stat = checkoutLstat(Buffer.concat([prefix, Buffer.from(path.slice(1), 'latin1')]));
+        if (!stat?.isSymbolicLink()) {
+          current.directory = path;
+          continue;
+        }
+        const nested = installed.get(identity(stat));
+        requireThat(nested, invalid);
+        if (nested.resolved === undefined) pending.push(frame(nested));
+        else if (nested.resolved === null) break;
+        else current.directory = nested.resolved;
+      }
+    }
+  }
 }
 
 function targetEdits(goal: TargetGoal, raw: string, originals: ReadonlyMap<string, Buffer>): Edits {
