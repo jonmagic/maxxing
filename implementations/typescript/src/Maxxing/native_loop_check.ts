@@ -159,6 +159,46 @@ async function validatePlannerLoop(): Promise<void> {
     ambitionHash: createHash('sha256').update(Buffer.from(objective, 'utf8')).digest('hex'),
     landingTip: 'a'.repeat(40),
   };
+  const grounding = splitLoopManifest({
+    objective, ...queueSettings, goals: [{
+      id: 'done', ambitionId: 'guide-refresh', title: first.title, body: first.acceptance,
+      language: 'typescript', editableFiles: first.editableFiles, contextFiles: [], checks: first.checks,
+    }],
+  });
+  const movedTip = 'b'.repeat(40);
+  const pinnedPaths = [root + 'from-pinned-tip.ts'];
+  const trees = new Map([[view.landingTip, pinnedPaths], [movedTip, [root + 'from-moved-tip.ts']]]);
+  const events: unknown[] = [];
+  let tip = view.landingTip;
+  await assert.rejects(runLoop(grounding.goals, {
+    readLanded(pinned) {
+      assert.equal(pinned, view.landingTip);
+      tip = movedTip;
+      return new Set(['done']);
+    },
+    runGoal(id) { assert.fail(`Dispatched already landed goal ${id}`); },
+    reportFailure(_id, error) { throw error; },
+  }, {
+    objective, reviewer, manifestGoals: parseQueue(Buffer.from(JSON.stringify(grounding.queue))).goals,
+    readTip() { events.push(tip); return tip; },
+    readTree(request) {
+      events.push(request);
+      return trees.get(request.tree) ?? assert.fail('Unexpected tree');
+    },
+    readObjective: () => objective,
+    async infer(_route, prompt) {
+      events.push('infer');
+      const { sourcePaths, exampleChecks } = JSON.parse(prompt);
+      assert.deepEqual(sourcePaths, pinnedPaths);
+      assert.deepEqual(exampleChecks, first.checks);
+      return empty;
+    },
+    now: () => 1000,
+    readState: () => undefined,
+    writeState() {},
+  }), /Planner pass became stale/);
+  assert.deepEqual(events, [view.landingTip, { tree: view.landingTip, prefix: root }, 'infer', movedTip]);
+
   const last = (emptyPasses: number): PassRecord => ({ ...view, finishedAt: 1000, emptyPasses });
   const wake = 601000;
   const cases: {
@@ -324,7 +364,9 @@ async function validatePlannerLoop(): Promise<void> {
       objective: parsedObjective,
       ambitionId: test.ambitionId,
       reviewer,
+      manifestGoals: [],
       readTip: () => calls > 0 ? test.afterTip ?? view.landingTip : view.landingTip,
+      readTree: () => [],
       readObjective() {
         objectiveReads++;
         return calls > 0 ? test.afterObjective ?? currentObjective : currentObjective;

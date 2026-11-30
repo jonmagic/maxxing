@@ -8,8 +8,9 @@ import { StringDecoder } from 'node:string_decoder';
 import { parseJson, parseQueue, type Goal as GoalContract } from './native_contracts.ts';
 import { executable, pinGit } from './native_git.ts';
 import { runInference } from './native_inference.ts';
-import { boundedProposal, planPrompt, proposalsForHumanReview, type ProposedGoal } from './native_planner.ts';
+import { boundedProposal, plannerPromptData, planPrompt, proposalsForHumanReview, type ProposedGoal } from './native_planner.ts';
 import { passAllowed, recordPass, settlePass, type PassRecord, type PassView } from './native_planner_pass.ts';
+import { sourceProfiles } from './native_profile.ts';
 import { runQueue } from './native_queue.ts';
 import { nextAction, reconcile } from './native_scheduler.ts';
 import type { Action, Snapshot } from './native_scheduler.ts';
@@ -26,7 +27,9 @@ type PlannerIO = StateIO & {
   objective: string;
   ambitionId?: string;
   reviewer: Parameters<typeof runInference>[0];
+  manifestGoals: readonly GoalContract[];
   readTip(): string | Promise<string>;
+  readTree(request: ReturnType<typeof plannerTreeRequest>): readonly string[] | Promise<readonly string[]>;
   readObjective(): string | undefined;
   infer: typeof runInference;
   now(): number;
@@ -134,14 +137,20 @@ function admittedContract(proposal: ProposedGoal, ambitionId: string): GoalContr
 
 const hashObjective = (objective: string) => createHash('sha256').update(objective).digest('hex');
 
+export function plannerTreeRequest(landingTip: string): Readonly<{ tree: string; prefix: string }> {
+  return { tree: landingTip, prefix: sourceProfiles.typescript.root };
+}
+
 async function runPlan(
   planner: PlannerIO, before: PassView, last: PassRecord | null, known: ReadonlySet<string>,
   landed: ReadonlySet<string>, parked: ReadonlySet<string>, pending: readonly unknown[],
 ): Promise<{ line: string; proposals?: readonly unknown[] }> {
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: 10 * 60 * 1000, emptyPassLimit: 3 });
   if (!decision.allowed) return { line: `plan skipped: ${decision.reason}` };
+  const landingPaths = await planner.readTree(plannerTreeRequest(before.landingTip));
   const raw = await planner.infer(planner.reviewer, planPrompt({
     objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction: [...parked],
+    ...plannerPromptData(landingPaths, planner.manifestGoals),
   }));
   const after = {
     landingTip: await planner.readTip(),
@@ -286,6 +295,25 @@ async function readMainLanded(
   return landed;
 }
 
+async function readPlannerTree(repository: string, { tree, prefix }: ReturnType<typeof plannerTreeRequest>) {
+  const git = spawn(executable, [
+    `--git-dir=${repository}`, 'ls-tree', '--full-tree', '-r', '-z', '--name-only', tree, '--', prefix,
+  ], {
+    stdio: ['ignore', 'pipe', 'inherit'],
+    env: { LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' },
+  });
+  const exited = once(git, 'close').then(([code, signal]) => {
+    if (code !== 0) throw new Error(`git ls-tree failed (${signal ?? code})`);
+  });
+  const readPaths = async () => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of git.stdout) chunks.push(chunk);
+    return Buffer.concat(chunks).toString('utf8').split('\0').slice(0, -1);
+  };
+  const [paths] = await Promise.all([readPaths(), exited]);
+  return paths;
+}
+
 function plannerReviewer(queue: unknown): PlannerIO['reviewer'] {
   const route = isRecord(queue)
     ? queue.copilotReviewer ?? (isRecord(queue.routes) ? queue.routes.copilotReviewer : undefined)
@@ -327,7 +355,9 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
     objective,
     ambitionId: parsedQueue.goals[0]?.ambitionId ?? 'guide-refresh',
     reviewer: plannerReviewer(parsedQueue),
+    manifestGoals: parsedQueue.goals,
     readTip: async () => (await pinGit(repository)).commit,
+    readTree: request => readPlannerTree(repository, request),
     readObjective: () => splitLoopManifest(readJsonFile(manifest)).objective,
     infer: runInference,
     now: Date.now,

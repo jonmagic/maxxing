@@ -26,6 +26,8 @@ export type PlanInput = {
   existingIds: readonly string[];
   recentLandings: readonly string[];
   friction: readonly string[];
+  sourcePaths?: readonly string[];
+  exampleChecks?: Goal['checks'];
 };
 
 export type ProposedGoal = {
@@ -43,19 +45,41 @@ export type PlanResult =
   | { goals: [ProposedGoal] | [ProposedGoal, ProposedGoal] }
   | { goals: []; reason: string };
 
-function stringArray(values: readonly string[]): string {
-  let json = '[';
-  for (let i = 0; i < values.length; i++) {
-    json += (i === 0 ? '' : ',') + JSON.stringify(values[i]);
+export function plannerPromptData(
+  landingPaths: readonly string[], goals: readonly Goal[],
+): Readonly<{ sourcePaths: readonly string[]; exampleChecks: Goal['checks'] }> {
+  const sourcePaths = landingPaths.filter(path => isEditableSourcePath('typescript', path)).sort();
+  const exampleChecks: Goal['checks'][number][] = [];
+  const seen = new Set<string>();
+  for (const goal of goals) {
+    for (const { args, expectedOutput } of goal.checks) {
+      const key = JSON.stringify([args, expectedOutput]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      exampleChecks.push({ args, expectedOutput });
+    }
   }
-  return json + ']';
+  return { sourcePaths, exampleChecks };
 }
 
 export function planPrompt(input: PlanInput): string {
-  const { objective, existingIds, recentLandings, friction } = input;
-  const prompt = `{"instruction":${JSON.stringify(instruction)},"objective":${JSON.stringify(objective)},"existingIds":${stringArray(existingIds)},"recentLandings":${stringArray(recentLandings)},"friction":${stringArray(friction)}}`;
-  if (Buffer.byteLength(prompt, 'utf8') > promptCap) throw new Error('Planner prompt exceeds its byte limit');
-  return prompt;
+  const { objective, existingIds, recentLandings, friction, sourcePaths = [], exampleChecks = [] } = input;
+  const data = {
+    instruction: instruction + ' Choose editableFiles only from sourcePaths and model checks on exampleChecks.',
+    objective, existingIds, recentLandings, friction,
+  };
+  const empty = JSON.stringify({ ...data, sourcePaths: [], exampleChecks });
+  let remaining = promptCap - Buffer.byteLength(empty, 'utf8');
+  if (remaining < 0) throw new Error('Planner prompt exceeds its byte limit');
+
+  let count = 0;
+  for (const path of sourcePaths) {
+    const bytes = Buffer.byteLength(JSON.stringify(path), 'utf8') + (count === 0 ? 0 : 1);
+    if (bytes > remaining) break;
+    remaining -= bytes;
+    count++;
+  }
+  return count === 0 ? empty : JSON.stringify({ ...data, sourcePaths: sourcePaths.slice(0, count), exampleChecks });
 }
 
 function invalid(): never {
@@ -157,15 +181,19 @@ export function validatePlannerFixture(): void {
     existingIds: Object.freeze(['second\\id', 'first"id']),
     recentLandings: Object.freeze(['z\nlast', 'a\tfirst']),
     friction: Object.freeze(['\u00e9\0', '\r"\\']),
+    sourcePaths: Object.freeze([]),
+    exampleChecks: Object.freeze([]),
   });
   const prompt = planPrompt(input);
   const decoded = JSON.parse(prompt);
-  assert.deepEqual(Object.keys(decoded), ['instruction', 'objective', 'existingIds', 'recentLandings', 'friction']);
+  assert.deepEqual(Object.keys(decoded),
+    ['instruction', 'objective', 'existingIds', 'recentLandings', 'friction', 'sourcePaths', 'exampleChecks']);
   const { instruction: requested, ...data } = decoded;
   assert.deepEqual(data, input);
   assert.match(requested, /with exactly "id", "title", "acceptance", "nonGoals", "dependsOn", "whyNow", "editableFiles", and "checks"/);
   assert.match(requested, /one to four distinct editable TypeScript repository source paths for editableFiles/);
   assert.match(requested, /one to four manifest checks, each with exactly "args" \(an array of strings\) and "expectedOutput" \(a string\)/);
+  assert.match(requested, /Choose editableFiles only from sourcePaths and model checks on exampleChecks\./);
   const remaining = 72000 - Buffer.byteLength(prompt, 'utf8');
   const tail = input.friction[1] + '\u00e9'.repeat(Math.floor(remaining / 2)) + 'x'.repeat(remaining % 2);
   const atLimit = { ...input, friction: [input.friction[0], tail] };
@@ -187,6 +215,40 @@ export function validatePlannerFixture(): void {
   const manifest = parseQueue(checkQueue(first.checks));
   assert.equal(manifest.openAiCallsPerDay, 1);
   assert.deepEqual(manifest.goals[0].checks, first.checks);
+
+  const names = ['A.ts', 'b-longer-than-z.ts', 'z.ts', 'z.ts'];
+  const sourcePaths = names.map(name => root + name);
+  const landingPaths = Object.freeze([
+    ...['z.ts', 'main.ts', 'FiXtUrE_sample.ts', 'b-longer-than-z.ts', 'fixture_sample.ts', 'MAIN.ts',
+      'A.ts', 'nested/file.ts', 'wrong.go', 'wrong.TS', 'AGENTS.md', 'z.ts'].map(name => root + name),
+    'README.md', 'implementations/go/src/Maxxing/native_loop.ts',
+  ]);
+  const original = { args: ['--a', 'b'], expectedOutput: 'quoted "\u00e9"\n' };
+  const reversed = { ...original, args: ['b', '--a'] };
+  const differentOutput = { ...original, expectedOutput: 'another output' };
+  const longerArgs = { ...original, args: [...original.args, ''] };
+  const exampleChecks = [original, reversed, differentOutput, longerArgs];
+  const duplicate = { expectedOutput: original.expectedOutput, args: [...original.args] };
+  const grounding = plannerPromptData(landingPaths, [
+    { ...manifest.goals[0], checks: [original, duplicate, reversed] },
+    { ...manifest.goals[0], id: 'later-checks', checks: [differentOutput, duplicate, longerArgs, reversed] },
+  ]);
+  assert.deepEqual(grounding, { sourcePaths, exampleChecks });
+  const full = JSON.parse(planPrompt({ ...input, ...grounding }));
+  assert.deepEqual(full, { ...decoded, sourcePaths, exampleChecks });
+
+  for (const [count, spare] of [[0, 0], [1, 0], [1, Buffer.byteLength(JSON.stringify(sourcePaths[2])) + 1]]) {
+    const retained = { ...full, sourcePaths: sourcePaths.slice(0, count) };
+    const padding = 72000 - spare - Buffer.byteLength(JSON.stringify(retained), 'utf8');
+    retained.objective += '\u00e9'.repeat(Math.floor(padding / 2)) + 'x'.repeat(padding % 2);
+    const bounded = planPrompt({ ...input, ...grounding, objective: retained.objective });
+    assert.deepEqual(JSON.parse(bounded), retained);
+    assert.equal(Buffer.byteLength(bounded, 'utf8'), 72000 - spare);
+    const next = JSON.stringify({ ...retained, sourcePaths: sourcePaths.slice(0, count + 1) });
+    assert.ok(Buffer.byteLength(next, 'utf8') > 72000);
+    assert.ok(next.length <= 72000);
+  }
+
   const existing = 'already-landed';
   const ids = new Set([existing]);
   const second: ProposedGoal = {
