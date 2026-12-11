@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 580" width="920" height="580" role="img" aria-labelledby="t d">
+<title id="t">Maxxing verified loop overview</title>
+<desc id="d">Goals and steering documents are queued, built in isolation, independently verified, landed transactionally as Git commits, and protected by bounded recovery and live observability.</desc>
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#57606a"/></marker>
+<marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto"><path d="M0 0L10 5L0 10z" fill="#bf5b3d"/></marker>
+</defs>
+<g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#1f2328">
+<rect x="1" y="1" width="918" height="578" rx="14" fill="#ffffff" stroke="#d0d7de"/>
+<text x="460" y="42" font-size="22" font-weight="700" text-anchor="middle">Maxxing: from goals to verified Git commits</text>
+<text x="460" y="64" font-size="13" text-anchor="middle" fill="#57606a">Every landed change is built in isolation, independently verified, and traceable to its evidence</text>
+
+<rect x="30" y="90" width="410" height="150" rx="10" fill="#ddf4ff" stroke="#54aeff"/>
+<text x="46" y="116" font-size="16" font-weight="700" fill="#0969da">1. Steer &amp; Queue</text>
+<text x="46" y="142" font-size="13">.maxxing/ ambition.md, optional hills.md,</text>
+<text x="46" y="162" font-size="13">constraints.md, goals/*.md or JSON queues</text>
+<text x="46" y="192" font-size="13">Operator CLI + live dashboard steering</text>
+<text x="46" y="212" font-size="13" fill="#57606a">Contracts are hashed and ordered</text>
+
+<rect x="480" y="90" width="410" height="150" rx="10" fill="#fff8c5" stroke="#d4a72c"/>
+<text x="496" y="116" font-size="16" font-weight="700" fill="#9a6700">2. Isolated Build</text>
+<text x="496" y="142" font-size="13">Pinned main snapshot from a dedicated</text>
+<text x="496" y="162" font-size="13">bare Git target</text>
+<text x="496" y="192" font-size="13">Patch or sandboxed workspace builder</text>
+<text x="496" y="212" font-size="13">Provider routing + command watchdogs</text>
+
+<rect x="480" y="290" width="410" height="150" rx="10" fill="#dafbe1" stroke="#4ac26b"/>
+<text x="496" y="316" font-size="16" font-weight="700" fill="#1a7f37">3. Independent Verification</text>
+<text x="496" y="342" font-size="13">Network-denied sandboxed checks (gate.json)</text>
+<text x="496" y="372" font-size="13">Fresh cross-provider reviewer (review.json)</text>
+<text x="496" y="392" font-size="13">never sees the builder's conversation</text>
+
+<rect x="30" y="290" width="410" height="150" rx="10" fill="#fbefff" stroke="#c297ff"/>
+<text x="46" y="316" font-size="16" font-weight="700" fill="#8250df">4. Transactional Landing</text>
+<text x="46" y="342" font-size="13">Fresh health check + optional human approval</text>
+<text x="46" y="362" font-size="13">Compare-and-swap Git ref advance</text>
+<text x="46" y="382" font-size="13">Trailers: Goal-Id, Contract-Hash, Attempt-Id</text>
+<text x="46" y="402" font-size="13">Private evidence ledger</text>
+
+<rect x="30" y="490" width="860" height="72" rx="10" fill="#ffebe9" stroke="#ff8182"/>
+<text x="46" y="514" font-size="16" font-weight="700" fill="#cf222e">5. Never-Stuck Recovery &amp; Observability</text>
+<text x="46" y="536" font-size="13">Bounded repair + stall/reversal guard, verified culprit-only rollback or structured escalation</text>
+<text x="46" y="553" font-size="13">Idempotent replay + live SSE dashboard (status, story, events)</text>
+
+<path d="M440 165H476" stroke="#57606a" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<path d="M685 240V286" stroke="#57606a" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<path d="M480 365H444" stroke="#57606a" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<path d="M235 440V486" stroke="#57606a" stroke-width="2" fill="none" marker-end="url(#a)"/>
+<path d="M890 365H906V165H894" stroke="#bf5b3d" stroke-width="2" stroke-dasharray="5 4" fill="none" marker-end="url(#r)"/>
+<text x="700" y="270" font-size="12" fill="#57606a">candidate</text>
+<text x="895" y="470" font-size="12" fill="#bf5b3d" text-anchor="end">dashed: repair feedback to build</text>
+</g>
+</svg>
