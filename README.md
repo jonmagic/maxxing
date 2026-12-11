@@ -73,6 +73,7 @@ The v1 handoffs start with C#. Each later implementation is bootstrapped by its 
 | --- | --- |
 | [First queue walkthrough](docs/first-queue.md) | Land a one-file change, inspect the commit, and rerun to see replay |
 | [Engine map](docs/engine-map.md) | Each chapter of the engine guide mapped to code in your language |
+| [Why Maxxing](docs/why.md) | Why the engine exists, why it spans several languages, and what each goal protects |
 | [Ethos](docs/ethos.md) | What working continuously, being approachable, and staying reachable mean |
 | [Guide refresh](docs/guide-refresh.md) | What the updated guide asks each runner to prove and what has landed |
 | [TypeScript implementation](implementations/typescript/README.md) | Queues, `--watch`, steering, targets, sync, and rollback |
