@@ -17,7 +17,7 @@ function clock(start = Date.parse('2026-01-01T00:00:00Z')): () => Date {
 }
 
 function requestApproval(stateDir: string, goalId: string, attemptId: string, commit: string): void {
-  appendEvent(stateDir, { kind: 'approval-requested', goalId, attemptId, commit, summary: 'Ready for review' });
+  appendEvent(stateDir, { kind: 'approval.requested', goalId, attemptId, commit, summary: 'Ready for review' });
 }
 
 function checkPauseDrain(stateDir: string): void {
@@ -26,7 +26,7 @@ function checkPauseDrain(stateDir: string): void {
   assert.equal(first.reason, 'deploy freeze');
   assert.deepEqual(pauseEngine(stateDir, 'other', { now }), first, 'pause is idempotent');
   assert.deepEqual(readPause(stateDir), first);
-  drainEngine(stateDir, { now });
+  drainEngine(stateDir, 'maintenance', { now });
   assert.ok(readDrain(stateDir));
   assert.deepEqual(consumePendingActions(stateDir).paused, first);
   assert.ok(consumePendingActions(stateDir).draining);
@@ -34,8 +34,9 @@ function checkPauseDrain(stateDir: string): void {
   assert.equal(readPause(stateDir), undefined);
   assert.equal(readDrain(stateDir), undefined);
   assert.equal(resumeEngine(stateDir, { now }).resumed, false, 'resume of a running engine is a no-op');
-  const kinds = readEvents(stateDir).map(event => event.kind);
-  assert.deepEqual(kinds, ['operator-pause', 'operator-drain', 'operator-resume']);
+  const events = readEvents(stateDir);
+  assert.ok(events.every(event => event.kind === 'action.applied'));
+  assert.deepEqual(events.map(event => event.category), ['pause', 'drain', 'resume']);
 }
 
 function checkRetryAndDismiss(stateDir: string): void {
@@ -77,8 +78,8 @@ function checkApprovals(stateDir: string): void {
   assert.throws(() => decideApproval(stateDir, 'ship-it', { decision: 'approve', expectedAttemptId: 'a1', expectedCommit: commitA }), StaleApprovalError,
     'an old attempt cannot be approved after a new one is waiting');
   decideApproval(stateDir, 'ship-it', { decision: 'reject', expectedAttemptId: 'a2', expectedCommit: commitB, feedback: 'name the flag' });
-  assert.deepEqual(readRejectionFeedback(stateDir, 'ship-it').map(item => item.feedback), ['add a test', 'name the flag']);
   consumePendingActions(stateDir);
+  assert.deepEqual(readRejectionFeedback(stateDir, 'ship-it').map(item => item.feedback), ['add a test', 'name the flag']);
 
   // A decision that was valid when written becomes stale if the engine moved on before the next tick.
   requestApproval(stateDir, 'ship-it', 'a3', commitA);
@@ -88,13 +89,13 @@ function checkApprovals(stateDir: string): void {
   assert.equal(stale.approvals.length, 0);
   assert.equal(stale.staleApprovals.length, 1);
   assert.equal(existsSync(join(stateDir, stateFiles.approvals, 'ship-it.json')), false, 'stale approvals are discarded');
-  assert.equal(readEvents(stateDir, { kind: 'approval-stale' }).length, 1);
+  assert.equal(readEvents(stateDir, { kind: 'approval.stale' }).length, 1);
 
   requestApproval(stateDir, 'other-goal', 'b1', commitA);
   decideApproval(stateDir, 'other-goal', { decision: 'approve', expectedAttemptId: 'b1', expectedCommit: commitA });
   const applied = consumePendingActions(stateDir);
   assert.deepEqual(applied.approvals.map(item => [item.goalId, item.decision]), [['other-goal', 'approve']]);
-  assert.equal(readEvents(stateDir, { kind: 'approval-decided', goalId: 'other-goal' })[0]?.outcome, 'approve');
+  assert.equal(readEvents(stateDir, { kind: 'approval.decided', goalId: 'other-goal' })[0]?.outcome, 'approve');
 }
 
 function checkInvalidFiles(stateDir: string): void {

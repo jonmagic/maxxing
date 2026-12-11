@@ -4,13 +4,14 @@ import { join } from 'node:path';
 
 export type Strategy = 'direct' | 'diagnose' | 'alternative';
 export type AttemptPhase = 'preparing' | 'building' | 'checking' | 'reviewing' |
-  'health-checking' | 'landing' | 'rolling-back' | 'planning';
+  'health-checking' | 'awaiting-approval' | 'landing' | 'rolling-back' | 'planning';
 export type ActiveAttempt = Readonly<{
   version: 1; pid: number; goalId: string; contractHash: string; attemptId: string;
   attemptNumber: number; strategy: Strategy; phase: AttemptPhase; provider: string; model: string;
   startedAt: string; updatedAt: string; baseCommit: string;
 }>;
-export type EventKind = 'engine.started' | 'engine.paused' | 'engine.resumed' |
+export type EventKind = 'engine.started' | 'engine.paused' | 'engine.resumed' | 'engine.draining' |
+  'approval.requested' | 'approval.decided' | 'approval.cancelled' | 'approval.stale' |
   'attempt.started' | 'attempt.phase' | 'attempt.failed' | 'attempt.succeeded' |
   'check.finished' | 'review.finished' | 'health.finished' | 'goal.landed' | 'goal.parked' |
   'goal.escalated' | 'goal.improved' | 'rollback.applied' | 'plan.finished' | 'provider.outage' | 'action.applied';

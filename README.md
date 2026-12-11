@@ -26,7 +26,7 @@ The v1 handoffs start with C#. Each later implementation is bootstrapped by its 
 | [C#](implementations/csharp/README.md) | Live self-builds in Maxxing |
 | [Swift](implementations/swift/README.md) | Live self-build and replay in the pilot |
 | [Ruby](implementations/ruby/README.md) | Live self-build and replay in the pilot |
-| [TypeScript](implementations/typescript/README.md) | Plans, repairs, and lands goals on itself and other repositories |
+| [TypeScript](implementations/typescript/README.md) | Plans and lands JSON or Markdown goals, recovers from stalls and outages, and accepts operator steering through the CLI and dashboard |
 | [Go](implementations/go/README.md) | CLI bootstrapped by TypeScript. Native queue and self-build in progress. |
 | Java | Planned |
 | Python | Planned |
@@ -36,7 +36,7 @@ The v1 handoffs start with C#. Each later implementation is bootstrapped by its 
 - [Find a component in the code](docs/engine-map.md). Start with one chapter of the engine guide and follow it to the corresponding code in your language. The [full engine specification](https://thisistheway.to/engine/llms-full.txt) includes the interfaces and proof requirements.
 - [Follow the guide refresh](docs/guide-refresh.md). See what the updated guide asks each runner to prove and which changes have landed.
 - [Keep a repository moving](implementations/typescript/README.md#keep-a-repository-moving). Give the native TypeScript loop a queue or an objective and use `--watch` to keep it working.
-- [Watch native runs](dashboard/README.md). A read-only dashboard shows each target's goals and recent landings directly from engine state and Git.
+- [Watch native runs](dashboard/README.md). The live dashboard reads the same state and Git history as the operator CLI. It is read-only unless you explicitly enable local steering.
 - [Read the ethos](docs/ethos.md). It explains what we mean by working continuously, being approachable, and staying reachable when something fails.
 - [Open an issue](https://github.com/jonmagic/maxxing/issues/new) if you have a question or get stuck. Tell us which language you tried, the command you ran, and the output you saw. Questions and fixes to the walkthrough are welcome.
 

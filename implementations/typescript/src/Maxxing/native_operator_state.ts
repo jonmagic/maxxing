@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { sanitizeSummary, type EventKind } from './native_events.ts';
 
 // Shared state-file names inside an engine state directory. Every track reads and writes these exact paths.
 export const stateFiles = Object.freeze({
@@ -15,23 +16,6 @@ export const stateFiles = Object.freeze({
   providerHealth: 'provider-health.json',
   failures: 'failures.json',
   proposals: 'proposals.json',
-});
-
-// Event kinds that operator tooling interprets. Engines may append other kinds; readers keep them as plain history.
-export const eventKinds = Object.freeze({
-  attemptStarted: 'attempt-started',
-  attemptFailed: 'attempt-failed',
-  landed: 'landed',
-  approvalRequested: 'approval-requested',
-  approvalDecided: 'approval-decided',
-  escalated: 'escalated',
-  operatorPause: 'operator-pause',
-  operatorResume: 'operator-resume',
-  operatorDrain: 'operator-drain',
-  operatorRetry: 'operator-retry',
-  operatorDismiss: 'operator-dismiss',
-  operatorApprove: 'operator-approve',
-  operatorReject: 'operator-reject',
 });
 
 export type EventRecord = Readonly<{
@@ -55,7 +39,6 @@ const tokenPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const commitPattern = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const contractHashPattern = /^[0-9a-f]{64}$/;
 export const maxStateFileBytes = 1024 * 1024;
-const maxSummaryBytes = 2048;
 
 export function isGoalId(value: unknown): value is string {
   return typeof value === 'string' && goalIdPattern.test(value) && !value.includes('..');
@@ -135,11 +118,11 @@ export function ensurePrivateDirectory(path: string): void {
   if (!info.isDirectory()) throw new Error(`Expected a directory, found another entry: ${path}`);
 }
 
-export function writeJsonAtomic(path: string, value: unknown): void {
-  writeTextAtomic(path, `${JSON.stringify(value, null, 2)}\n`);
+export function writeJsonAtomic(path: string, value: unknown, exclusive = false): void {
+  writeTextAtomic(path, `${JSON.stringify(value, null, 2)}\n`, exclusive);
 }
 
-export function writeTextAtomic(path: string, text: string): void {
+export function writeTextAtomic(path: string, text: string, exclusive = false): void {
   const directory = dirname(path);
   ensurePrivateDirectory(directory);
   const existing = lstatSync(path, { throwIfNoEntry: false });
@@ -153,10 +136,10 @@ export function writeTextAtomic(path: string, text: string): void {
     closeSync(fd);
   }
   try {
-    renameSync(temporary, path);
-  } catch (error) {
+    if (exclusive) linkSync(temporary, path);
+    else renameSync(temporary, path);
+  } finally {
     rmSync(temporary, { force: true });
-    throw error;
   }
 }
 
@@ -201,12 +184,12 @@ export function parseEventRecord(value: unknown): EventRecord | undefined {
   return value as EventRecord;
 }
 
-export type EventInput = Omit<EventRecord, 'version' | 'ts'> & { ts?: string };
+export type EventInput = Omit<EventRecord, 'version' | 'ts' | 'kind'> & { kind: EventKind; ts?: string };
 
 // Appends one bounded NDJSON line with O_APPEND so concurrent writers never interleave partial lines.
 export function appendEvent(stateDir: string, input: EventInput, now: () => Date = () => new Date()): EventRecord {
   requireDirectory(stateDir);
-  const record = { version: 1, ...input, ts: input.ts ?? now().toISOString(), summary: sanitizeText(input.summary, maxSummaryBytes).replace(/\n/g, ' ') };
+  const record = { version: 1, ...input, ts: input.ts ?? now().toISOString(), summary: sanitizeSummary(input.summary) };
   const parsed = parseEventRecord(record);
   if (!parsed) throw new Error(`Invalid event record of kind ${JSON.stringify(input.kind)}`);
   const path = join(stateDir, stateFiles.events);
@@ -273,9 +256,11 @@ export function pendingApprovals(events: readonly EventRecord[]): Map<string, Pe
   const pending = new Map<string, PendingApproval>();
   for (const event of events) {
     if (!event.goalId) continue;
-    if (event.kind === eventKinds.approvalRequested && event.attemptId && event.commit) {
+    if (event.kind === 'approval.requested' && event.attemptId && event.commit) {
       pending.set(event.goalId, Object.freeze({ goalId: event.goalId, attemptId: event.attemptId, commit: event.commit, requestedAt: event.ts, summary: event.summary }));
-    } else if (event.kind === eventKinds.approvalDecided || event.kind === eventKinds.landed || event.kind === eventKinds.operatorDismiss) {
+    } else if (event.kind === 'goal.landed' || (event.kind === 'action.applied' && event.category === 'dismiss') ||
+      ((event.kind === 'approval.decided' || event.kind === 'approval.cancelled') &&
+        pending.get(event.goalId)?.attemptId === event.attemptId && pending.get(event.goalId)?.commit === event.commit)) {
       pending.delete(event.goalId);
     }
   }

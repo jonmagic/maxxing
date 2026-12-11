@@ -11,6 +11,7 @@ const sourceRoot = 'implementations/typescript/src/Maxxing/';
 const git = '/Library/Developer/CommandLineTools/usr/bin/git';
 const disk = '/usr/bin/hdiutil';
 const sandbox = '/usr/bin/sandbox-exec';
+const typeScriptSourceCountLimit = 80;
 const sourceLimit = 256 * 1024;
 const outputLimit = 64 * 1024;
 const selfcheckOutput = Buffer.from('PASS TypeScriptGitFixture\n');
@@ -46,7 +47,7 @@ function boundedText(value: string, limit: number): Buffer {
 }
 
 function sourceSteps(sources: GateOptions['sources']): Step[] {
-  if (sources.size > 64) throw new Error('Too many gate sources');
+  if (sources.size > typeScriptSourceCountLimit) throw new Error('Too many gate sources');
   const folded = new Set<string>();
   return [...sources.keys()].sort().map(path => {
     const name = path.slice(sourceRoot.length);
@@ -512,6 +513,12 @@ export async function validateGateFixture(): Promise<void> {
     ]);
   }
   const syntax = sourceSteps(new Map(['z.ts', 'a.ts'].map(name => [sourceRoot + name, Buffer.from('throw new Error()')])));
+  const integratedTree = new Map(Array.from({ length: 67 }, (_, i) => [`${sourceRoot}file${i}.ts`, Buffer.from('')]));
+  assert.equal(sourceSteps(integratedTree).length, integratedTree.size);
+  while (integratedTree.size <= typeScriptSourceCountLimit) {
+    integratedTree.set(`${sourceRoot}file${integratedTree.size}.ts`, Buffer.from(''));
+  }
+  assert.throws(() => sourceSteps(integratedTree), /Too many gate sources/);
   const checks = checkSteps([{ args: ['--version', '--eval'], expectedOutput: 'ok' }]);
   assert.deepEqual(commandArgs(node, isolated, syntax[0]).slice(-3), ['--input-type=module', '--eval', verifier]);
   assert.deepEqual(commandArgs(node, explicit, checks[0], '/snapshot/main.ts').slice(-4), ['--', '/snapshot/main.ts', '--version', '--eval']);

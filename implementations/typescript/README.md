@@ -39,7 +39,7 @@ Replace the three placeholders with your paths. Builders are chosen per attempt.
 node --no-addons implementations/typescript/src/Maxxing/main.ts run BARE_TARGET STATE_DIRECTORY QUEUE_JSON
 ```
 
-It prints one line when it stops, such as `wait idle new-goal`, and exits 0 only when every goal has landed. Running it again does no new work for goals that already landed. Set `"retryFailedCandidate": true` to let a second builder attempt use the previous check failure or review rejection. Each candidate must pass the same checks, review, and fresh health check.
+It prints one line when it stops, such as `wait idle new-goal`. A completed queue or an operator drain exits 0. Running it again does no new work for goals that already landed. Set `"retryFailedCandidate": true` to let a second builder attempt use the previous check failure or review rejection. Each candidate must pass the same checks, review, and fresh health check.
 
 Patch builders return `{"edits":[{"path":"...","old":"exact unique text","new":"replacement text"}]}`. Use `"old":null` to create a file, or `{"path":"...","delete":true}` to delete an existing file. A deletion cannot share a path with another edit, and it must pass the same editable-file and protected-path guards as a replacement. Checks and health run against the resulting tree with deleted files absent; the reviewer sees the deletion in the diff.
 
@@ -47,11 +47,47 @@ Valid rejection reasons are kept below 1024 UTF-8 bytes, with `[truncated]` mark
 
 When the manifest has an `objective` and the queue drains, `run` asks the planner for up to two new goals. Start with `"goals": []` if the planner should write the first contract. It sees the TypeScript source paths it may edit, example checks, recent landings, and failed goals with their reasons. A proposal is admitted only when its editable files are TypeScript source paths outside `main.ts` and fixtures, and its checks are short enough to compare against a command's whole output. Anything else is kept in `proposals.json` for a person to review.
 
-A goal that fails in two runs is parked in `failures.json` until an operator removes its entry. Read `escalations/<goal-id>.md` for its attempt history and next actions. Provider and network outages do not count toward parking. `provider-health.json` records each provider's cooldown, which grows with consecutive failures and tops out at ten minutes. The next successful call clears it. `attempt-history.json` keeps bounded repair diagnostics, and repeated failures across goals produce proposals in `improvements/` for an operator to consider; they do not dispatch work.
+A goal that fails in two runs is parked in `failures.json` by default. Read `escalations/<goal-id>.md` for its attempt history and use `retry` to clear the goal's counter and escalation without erasing its attempt evidence. Provider and network outages do not count toward parking. `provider-health.json` records each provider's cooldown, which grows with consecutive failures and tops out at ten minutes. The next successful call clears it. `attempt-history.json` keeps bounded repair diagnostics, and repeated failures across goals produce proposals in `improvements/` for an operator to consider; they do not dispatch work.
 
-A planning pass waits ten minutes after the last one, and the planner stops asking after three empty passes against the same objective and tip. Add `--watch` to re-read the manifest and resume every ten minutes, including after transient or planner failures. Run one loop per target. SIGINT or SIGTERM lets the current pass finish and then stops the watch. For live status, read `active-attempt.json`; the runner updates it as phases change and removes it when the attempt finishes. On restart, the queue lease clears any record left by a killed runner. `events.jsonl` is an append-only history of bounded summaries and IDs, not a copy of provider output.
+A planning pass waits ten minutes after the last one, and the planner stops asking after three empty passes against the same objective and tip. Add `--watch` to check for work every ten minutes and react sooner to operator actions. Run one loop per target. SIGINT or SIGTERM finishes active checks, cancels any approval wait, and stops the watch before the next attempt.
 
 The command watchdog kills the process group when a command finishes, times out, or loses its engine owner, even if the owner was killed abruptly. Provider commands also have a silence deadline. Workspace builders can be stopped for streaming output without Git progress. A retry sees bounded failure feedback and starts by diagnosing the baseline. After a stall or recurring failure it is told to try a smaller, different approach. The repair guard stops a goal when a previously rejected tree returns or a different candidate hits the same deterministic failure on the same base. It keeps private signatures in `repairs.json` and links to the original diff and failure evidence in `stall.json`. Stop the loop before clearing state to retry from scratch.
+
+## Set up Markdown goals and steering
+
+Run `node --no-addons implementations/typescript/src/Maxxing/main.ts init REPO_DIR` on a checkout you control. It creates `.maxxing/config.json`, `ambition.md`, `hills.md`, `constraints.md`, `goals/`, and a private, ignored `state/` directory, without replacing existing files. Edit these documents in the checkout, then pass the path to its `.maxxing/goals` directory in place of `QUEUE_JSON` to `run`, `run-queue`, or `run-target`. The engine still writes only to the separate bare target and the state directory you supply.
+
+The ambition tells the planner what outcome to pursue. Hills describe milestones; use `hill` on a goal to give its builder and reviewer the relevant section. Constraints tell all three what must stay true. The engine looks for steering above the queue file or goal directory; the nearest steering directory or config wins. Older `maxxing.json` and `maxxing/*.md` layouts still load. Markdown directories use distinct built-in Copilot builder and reviewer routes; use a JSON queue to choose different routes.
+
+```markdown
+---
+id: clarify-readme
+title: Clarify the first command
+paths: [README.md]
+checks: ['grep -q "Getting started" README.md']
+approval: required
+---
+Explain which command to run first and what success looks like.
+```
+
+`paths` limits what a goal can edit. `checks` lists commands, optionally followed by `=> EXPECTED_OUTPUT` for a self-host check. For `run-target`, the settings file remains the authority for executable checks, health, and forbidden paths. Use `dependsOn` to wait for other goal IDs, `priority` to choose among ready Markdown goals, or `maxAttempts` to override the loop's default parking threshold. Scheduling-only edits do not reopen a landed goal; changing the semantic contract does.
+
+`approval: required` (also `human`), `landing: approve` in steering, and configured protected steering paths require operator approval. Set `protectedPaths` to repository-relative files or directories ending in `/`. Steering cannot authorize paths forbidden by target settings. `off` and `pr` modes do not land directly in this version. Approval applies to a single candidate commit and attempt. The engine still requires a fresh health check and refuses the update if the base changed. A restart discards a candidate still waiting for approval.
+
+## Inspect and steer an engine
+
+The examples below omit the `node --no-addons implementations/typescript/src/Maxxing/main.ts` prefix. Pass the same bare repository, state directory, and queue file or goal directory to the CLI and [dashboard](../../dashboard/README.md).
+
+| Command | What it does |
+| --- | --- |
+| `status BARE_REPO [STATE] [QUEUE_OR_GOALS] [--json]` | Prints `main SHA` with just a repository. Include `STATE` for the operator view or `--json` for machine-readable status. Without `STATE`, JSON status reads `.maxxing/state` in the current directory. |
+| `events STATE [--follow] [--kind KIND] [--goal ID] [--limit N]` | Reads the recent event journal as JSON Lines; add `--follow` for new events. |
+| `story BARE_REPO STATE [QUEUE_OR_GOALS] [--format md\|json] [--write PATH]` | Reports the Git landing timeline, failures, and hill progress. Prints Markdown unless you select JSON or write it to a file. |
+| `pause STATE [--reason TEXT]` / `resume STATE` / `drain STATE [--reason TEXT]` | Pauses before the next attempt, clears pause and drain, or finishes active work and stops. A drain cancels an approval wait that has not been decided. |
+| `retry STATE ID [--guidance TEXT]` / `dismiss STATE ID [--reason TEXT]` | Retries a parked or dismissed goal with optional builder guidance, or skips the goal without treating it as landed. |
+| `approve STATE ID --attempt ATTEMPT --commit SHA [--note TEXT]` / `reject STATE ID --attempt ATTEMPT --commit SHA [--reason TEXT]` | Decides the exact verified candidate shown in status. Rejecting discards it and keeps feedback private for the next explicit retry. |
+
+`events.jsonl` records dotted events such as `attempt.started`, `attempt.failed`, `goal.landed`, `goal.escalated`, `approval.requested`, and `action.applied`. `active-attempt.json` is the current process heartbeat; the CLI and dashboard show whether that process still exists. `paused.json`, `drain.json`, `retry-requests/`, `dismissed/`, and `approvals/` are local operator requests, not evidence that a command landed. Only Git's `Goal-Id` and `Contract-Hash` trailers establish a landing. Keep the whole state directory private even if you share the dashboard's bounded view.
 
 ## Work on another repository
 

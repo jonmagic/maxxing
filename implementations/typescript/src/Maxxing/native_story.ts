@@ -5,7 +5,7 @@ import { landedGoalIds, readLandings } from './native_landings.ts';
 import type { GitRunner, Landing, LandingHistory } from './native_landings.ts';
 import { readEvents } from './native_operator_state.ts';
 import type { EventRecord } from './native_operator_state.ts';
-import { loadStatusGoals } from './native_status.ts';
+import { loadRunGoals } from './native_status.ts';
 import type { StatusGoals } from './native_status.ts';
 
 // A read-only account of how a target repository has developed under Maxxing. Every number comes from Git landings,
@@ -78,7 +78,7 @@ export function detectStagnation(landings: readonly Landing[], events: readonly 
     signals.push(`last ${stagnationWindow} landings changed ${added + deleted} lines with net ${added - deleted}`);
   }
   const since = recent[recent.length - 1].time * 1000;
-  const failed = events.filter(event => event.kind === 'attempt-failed' && Date.parse(event.ts) >= since).length;
+  const failed = events.filter(event => event.kind === 'attempt.failed' && Date.parse(event.ts) >= since).length;
   if (failed >= 2 * stagnationWindow) signals.push(`${failed} failed attempts during the last ${stagnationWindow} landings`);
   return Object.freeze({ stagnant: signals.length > 0, signals: Object.freeze(signals) });
 }
@@ -86,7 +86,7 @@ export function detectStagnation(landings: readonly Landing[], events: readonly 
 export function buildStory(input: StoryInput): Story {
   const { history, events } = input;
   const landings = history.landings;
-  const firstTryByCommit = new Map(events.filter(event => event.kind === 'landed' && event.commit && typeof event.firstTry === 'boolean')
+  const firstTryByCommit = new Map(events.filter(event => event.kind === 'goal.landed' && event.commit && typeof event.firstTry === 'boolean')
     .map(event => [event.commit as string, event.firstTry as boolean]));
   const known = landings.filter(landing => firstTryByCommit.has(landing.commit));
   const firstTry = known.filter(landing => firstTryByCommit.get(landing.commit)).length;
@@ -95,7 +95,7 @@ export function buildStory(input: StoryInput): Story {
   const within = (seconds: number): number => latest === undefined ? 0 : landings.filter(landing => landing.time > latest - seconds).length;
   const spanWeeks = latest !== undefined && oldest !== undefined && latest > oldest ? (latest - oldest) / (7 * day) : 0;
 
-  const failures = events.filter(event => event.kind === 'attempt-failed');
+  const failures = events.filter(event => event.kind === 'attempt.failed');
   const categories = new Map<string, number>();
   const signatures = new Map<string, { count: number; goalIds: Set<string> }>();
   for (const event of failures) {
@@ -153,13 +153,11 @@ export type LoadStoryInput = Readonly<{ target: string; stateDir: string; goalsS
 
 export function loadStory(input: LoadStoryInput): Story {
   const history = readLandings(input.target, { ...(input.git ? { git: input.git } : {}), limit: input.limit ?? 5000 });
-  let events: EventRecord[] = [];
-  try {
-    events = readEvents(input.stateDir);
-  } catch {
-    // The story still renders from Git alone when the state directory is unreadable.
-  }
-  return buildStory({ history, events, ...(input.goalsSource ? { goals: loadStatusGoals(input.goalsSource) } : {}),
+  if (history.error) throw new Error(history.error);
+  const events = readEvents(input.stateDir);
+  const goals = loadRunGoals(input.stateDir, input.goalsSource);
+  if (goals.error) throw new Error(goals.error);
+  return buildStory({ history, events, goals,
     ...(input.timelineLimit === undefined ? {} : { timelineLimit: input.timelineLimit }) });
 }
 

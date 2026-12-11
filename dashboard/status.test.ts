@@ -8,6 +8,8 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { goalHash, targetGoalHash } from '../implementations/typescript/src/Maxxing/native_contracts.ts';
+import { markdownContractHash } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
 import { createDashboard } from './http.ts';
 import type { Dashboard } from './http.ts';
 import { collectStatus } from './status.ts';
@@ -80,7 +82,8 @@ test('engine rollback reopens a goal; human revert leaves it landed', async () =
 });
 
 test('landing follows the Contract-Hash, falling back to Goal-Id only for legacy commits', async () => {
-  const goal = { id: 'example', title: 'Example', body: 'Original contract' };
+  const goal = { id: 'example', ambitionId: 'fixture', title: 'Example', body: 'Original contract',
+    editableFiles: ['example.txt'], contextFiles: [], checks: [{ args: ['true'], expectedOutput: '' }] };
   const item = fixture({ goals: [goal] });
   try {
     item.land('example', sha('some other contract'));
@@ -88,10 +91,14 @@ test('landing follows the Contract-Hash, falling back to Goal-Id only for legacy
     assert.equal(run.goals[0].state, 'ready');
     assert.equal(run.goals[0].revised, true);
 
-    item.land('example', sha(JSON.stringify(goal)));
+    item.land('example', targetGoalHash(goal));
     [run] = (await collectStatus(item.repo, [item.target])).runs;
     assert.equal(run.goals[0].state, 'landed');
     assert.equal(run.goals[0].revised, false);
+    writeFileSync(item.target.manifest, JSON.stringify({ goals: [{ ...goal, language: 'typescript' }] }));
+    item.land('example', goalHash({ ...goal, language: 'typescript' }));
+    [run] = (await collectStatus(item.repo, [item.target])).runs;
+    assert.equal(run.goals[0].state, 'landed');
   } finally {
     clean(item);
   }
@@ -125,17 +132,24 @@ test('one broken target degrades only its own card', async () => {
   }
 });
 
-test('Markdown goal directories load next to JSON manifests', async () => {
+test('Markdown lands by semantic contract hash, not file bytes or scheduling metadata', async () => {
   const item = fixture();
   try {
-    const goals = join(item.root, 'project', 'maxxing', 'goals');
+    const goals = join(item.root, 'project', '.maxxing', 'goals');
     mkdirSync(goals, { recursive: true });
-    writeFileSync(join(goals, 'alpha.md'), '---\nid: alpha\ntitle: Alpha goal\n---\nDo alpha.\n');
+    const alpha = { id: 'alpha', title: 'Alpha goal', body: 'Do alpha.', approval: 'human' as const,
+      paths: ['src/b.ts', 'src/a.ts'], checks: ['true'], metric: 'Fixture marker' };
+    const path = join(goals, 'alpha.md');
+    const render = (metric: string) => `---\r\nid: alpha\r\ntitle: Alpha goal\r\napproval: required\r\npriority: 7\r\npaths: [src/a.ts, src/b.ts]\r\nchecks: ["true"]\r\nmetric: ${metric}\r\n---\r\nDo alpha.   \r\n`;
+    writeFileSync(path, render(alpha.metric));
     writeFileSync(join(goals, 'beta.md'), '---\ntitle: Beta goal\ndependsOn:\n  - alpha\n---\nDo beta.\n');
-    item.land('alpha');
-    const target = { ...item.target, manifest: join(item.root, 'project') };
-    const [run] = (await collectStatus(item.repo, [target])).runs;
+    item.land('alpha', markdownContractHash(alpha));
+    const target = { ...item.target, manifest: goals };
+    let [run] = (await collectStatus(item.repo, [target])).runs;
     assert.deepEqual(run.goals.map(goal => [goal.id, goal.title, goal.state]), [['alpha', 'Alpha goal', 'landed'], ['beta', 'Beta goal', 'ready']]);
+    writeFileSync(path, render('Changed marker'));
+    [run] = (await collectStatus(item.repo, [target])).runs;
+    assert.deepEqual(run.goals.map(goal => [goal.id, goal.state, goal.revised]), [['alpha', 'ready', true], ['beta', 'waiting', false]]);
   } finally {
     clean(item);
   }
@@ -228,7 +242,13 @@ test('status, events, and detail endpoints stay bounded and validated', async ()
 
 test('steering is read only by default and every write is checked', async () => {
   const item = fixture();
-  write(item, 'events.jsonl', `${JSON.stringify({ version: 1, ts: new Date().toISOString(), kind: 'approval.requested', goalId: 'example', attemptId: 'a1', commit: 'abc1234', summary: 'Candidate ready' })}\n`);
+  const commit = 'a'.repeat(40);
+  const event = { version: 1, ts: new Date().toISOString(), goalId: 'example', commit, summary: 'Candidate ready' };
+  write(item, 'events.jsonl', [
+    { ...event, kind: 'approval.requested', attemptId: 'a1' },
+    { ...event, kind: 'approval.cancelled', attemptId: 'old' },
+    { ...event, kind: 'approval.stale', attemptId: 'old' },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
   const readOnly = await serve(item);
   const post = (url: string, action: string, body: unknown, token?: string) => fetch(`${url}/api/actions/${action}`, {
     method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { 'x-maxxing-token': token } : {}) }, body: JSON.stringify(body),
@@ -256,13 +276,13 @@ test('steering is read only by default and every write is checked', async () => 
     assert.equal((await post(url, 'resume', { target: 'target' }, token)).status, 200);
     assert.equal(existsSync(join(item.target.state, 'paused.json')), false);
 
-    const stale = await post(url, 'approve', { target: 'target', goal: 'example', expectedAttemptId: 'old', expectedCommit: 'abc1234' }, token);
+    const stale = await post(url, 'approve', { target: 'target', goal: 'example', expectedAttemptId: 'old', expectedCommit: commit }, token);
     assert.equal(stale.status, 409);
     assert.equal(existsSync(join(item.target.state, 'approvals', 'example.json')), false);
-    const ok = await post(url, 'approve', { target: 'target', goal: 'example', expectedAttemptId: 'a1', expectedCommit: 'abc1234' }, token);
+    const ok = await post(url, 'approve', { target: 'target', goal: 'example', expectedAttemptId: 'a1', expectedCommit: commit }, token);
     assert.equal(ok.status, 200);
     assert.equal(JSON.parse(readFileSync(join(item.target.state, 'approvals', 'example.json'), 'utf8')).decision, 'approve');
-    assert.equal((await post(url, 'approve', { target: 'target', goal: 'example', expectedAttemptId: 'a1', expectedCommit: 'abc1234' }, token)).status, 409);
+    assert.equal((await post(url, 'approve', { target: 'target', goal: 'example', expectedAttemptId: 'a1', expectedCommit: commit }, token)).status, 409);
 
     assert.equal((await post(url, 'retry', { target: 'target', goal: 'example', guidance: `Try again\n${'x'.repeat(900)}` }, token)).status, 200);
     const retry = JSON.parse(readFileSync(join(item.target.state, 'retry-requests', 'example.json'), 'utf8'));

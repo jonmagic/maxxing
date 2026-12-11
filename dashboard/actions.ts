@@ -1,7 +1,6 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { constants } from 'node:fs';
-import { link, lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
+import { lstat } from 'node:fs/promises';
+import { decideApproval, dismissGoal, drainEngine, pauseEngine, requestGoalRetry, resumeEngine, StaleApprovalError } from '../implementations/typescript/src/Maxxing/native_actions.ts';
 import { idPattern, targetIds } from './status.ts';
 import type { Status, TargetRun } from './status.ts';
 
@@ -32,53 +31,6 @@ function clean(value: unknown, cap: number): string | undefined {
   return line === '' ? undefined : line;
 }
 
-async function privateDirectory(path: string): Promise<void> {
-  await mkdir(path, { recursive: true, mode: 0o700 });
-  const meta = await lstat(path);
-  if (!meta.isDirectory() || meta.isSymbolicLink()) throw new Error('Unsafe state directory');
-}
-
-// A temporary file renamed into place means the engine never reads a half-written document.
-async function writeAtomic(path: string, document: unknown, exclusive = false): Promise<boolean> {
-  const temporary = `${path}.${randomBytes(6).toString('hex')}.tmp`;
-  const file = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try {
-    await file.writeFile(`${JSON.stringify(document)}\n`);
-  } finally {
-    await file.close();
-  }
-  try {
-    if (exclusive) await link(temporary, path);
-    else await rename(temporary, path);
-    return true;
-  } catch (error) {
-    if (exclusive && (error as { code?: string })?.code === 'EEXIST') return false;
-    throw error;
-  } finally {
-    await unlink(temporary).catch(() => undefined);
-  }
-}
-
-async function remove(path: string): Promise<void> {
-  await unlink(path).catch(error => {
-    if (error?.code !== 'ENOENT') throw error;
-  });
-}
-
-async function recordEvent(state: string, action: string, goalId: string | undefined, summary: string): Promise<void> {
-  const line = JSON.stringify({
-    version: 1, ts: new Date().toISOString(), kind: 'action.applied', ...(goalId ? { goalId } : {}),
-    outcome: 'applied', category: action, summary,
-  });
-  const file = await open(join(state, 'events.jsonl'),
-    constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
-  try {
-    await file.write(`${line}\n`);
-  } finally {
-    await file.close();
-  }
-}
-
 const reject = (code: number, error: string): ActionResult => ({ code, body: { error } });
 
 export function actionKind(name: string): 'pause' | 'task' | undefined {
@@ -99,19 +51,10 @@ export async function applyAction(name: string, input: unknown, controls: Contro
   if (!found || found.error) return reject(409, 'Target is unavailable');
   const base = await lstat(state).catch(() => undefined);
   if (!base?.isDirectory()) return reject(409, 'Target state is unavailable');
-  const at = new Date().toISOString();
-
   if (kind === 'pause') {
-    if (name === 'pause') {
-      await writeAtomic(join(state, 'paused.json'), { pausedAt: at, ...(clean(body.reason, reasonCap) ? { reason: clean(body.reason, reasonCap) } : {}) });
-    } else if (name === 'drain') {
-      await writeAtomic(join(state, 'drain.json'), { requestedAt: at });
-    } else {
-      // Resuming normal work also cancels a pending drain.
-      await remove(join(state, 'paused.json'));
-      await remove(join(state, 'drain.json'));
-    }
-    await recordEvent(state, name, undefined, `Operator ${name === 'resume' ? 'resumed' : name === 'pause' ? 'paused' : 'requested drain of'} the engine`);
+    if (name === 'pause') pauseEngine(state, clean(body.reason, reasonCap));
+    else if (name === 'drain') drainEngine(state, clean(body.reason, reasonCap));
+    else resumeEngine(state);
     return { code: 200, body: { ok: true, action: name } };
   }
 
@@ -127,31 +70,17 @@ export async function applyAction(name: string, input: unknown, controls: Contro
     }
     const feedback = clean(body.feedback, feedbackCap);
     if (name === 'reject' && !feedback) return reject(400, 'Rejecting needs feedback');
-    await privateDirectory(join(state, 'approvals'));
-    const written = await writeAtomic(join(state, 'approvals', `${goalId}.json`), {
-      goalId, decision: name, expectedAttemptId: approval.attemptId, expectedCommit: approval.commit,
-      ...(feedback ? { feedback } : {}), decidedAt: at,
-    }, true);
-    if (!written) return reject(409, 'A decision is already recorded for this goal');
-    await recordEvent(state, name, goalId, `Operator ${name === 'approve' ? 'approved' : 'rejected'} the candidate`);
+    try {
+      decideApproval(state, goalId, { decision: name, expectedAttemptId: approval.attemptId, expectedCommit: approval.commit, feedback });
+    } catch (error) {
+      if (error instanceof StaleApprovalError) return reject(409, error.message);
+      throw error;
+    }
     return { code: 200, body: { ok: true, action: name } };
   }
 
   if (goal?.state === 'landed') return reject(409, 'This goal already landed');
-  if (name === 'retry') {
-    const guidance = clean(body.guidance, guidanceCap);
-    await privateDirectory(join(state, 'retry-requests'));
-    await writeAtomic(join(state, 'retry-requests', `${goalId}.json`), {
-      goalId, requestedAt: at, ...(guidance ? { guidance } : {}), resetBudget: true,
-    });
-    // A retry brings a dismissed goal back.
-    await remove(join(state, 'dismissed', `${goalId}.json`));
-    await recordEvent(state, name, goalId, 'Operator requested a retry');
-  } else {
-    const reason = clean(body.reason, reasonCap);
-    await privateDirectory(join(state, 'dismissed'));
-    await writeAtomic(join(state, 'dismissed', `${goalId}.json`), { goalId, dismissedAt: at, ...(reason ? { reason } : {}) });
-    await recordEvent(state, name, goalId, 'Operator dismissed the goal');
-  }
+  if (name === 'retry') requestGoalRetry(state, goalId, clean(body.guidance, guidanceCap));
+  else dismissGoal(state, goalId, clean(body.reason, reasonCap));
   return { code: 200, body: { ok: true, action: name } };
 }

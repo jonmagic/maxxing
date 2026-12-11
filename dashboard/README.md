@@ -24,7 +24,7 @@ For each native `run` or `run-target`, pass the bare repository, the state direc
 node --disable-warning=ExperimentalWarning dashboard/server.ts --target BARE_REPO STATE_DIRECTORY GOALS
 ```
 
-`GOALS` is either a JSON queue manifest or a directory of Markdown goals. For a directory, pass the project root (the dashboard looks in `maxxing/goals/`) or the goals directory itself. Each `.md` file is a goal: simple frontmatter (`id`, `title`, `dependsOn` as `key: value`, an indented `- item` list, or `[a, b]`) followed by the body. Without an `id`, the file name is the goal ID. At most 256 files of 128 KiB each are read.
+`GOALS` is either a JSON queue manifest or a directory of Markdown goals. Pass the goals directory itself to use the same path as the engine and CLI, or pass the project root to look in `.maxxing/goals/` or the older `maxxing/goals/`. A goal is a Markdown body with optional frontmatter. Without an `id`, the file name supplies it. The dashboard reads at most 256 files of up to 256 KiB each.
 
 The flag in the first command hides Node's notice that `stripTypeScriptTypes` is experimental. The server uses that function to serve [`app.ts`](app.ts) to the browser with its types erased.
 
@@ -43,7 +43,7 @@ An engine is shown as *active* only while the process recorded in `active-attemp
 
 ## Which goals count as landed
 
-A goal landed when a commit on the target's `main` carries its `Goal-Id`. If that commit also carries a `Contract-Hash`, the hash must match the goal's current contract; commits without one (older engines) match by `Goal-Id` alone. Editing a goal under the same ID therefore shows it as ready again, marked as revised, instead of falsely landed. A goal may name its hash with `contractHash`; otherwise the dashboard accepts the hash forms the native engines compute (the canonical goal fields, the goal JSON, or for Markdown the file or body text). An engine `Rollback-Of` removes a landing. A plain human revert does not.
+A goal landed when a commit on the target's `main` carries its `Goal-Id` and a matching `Contract-Hash`; older commits without a hash match by ID alone. The engine, CLI, and dashboard use the same hash code for JSON and Markdown. Editing the Markdown contract reopens the goal; changing only its priority or dependency order does not. An engine `Rollback-Of` removes a landing. A plain human revert does not.
 
 ## Engine files it reads
 
@@ -54,7 +54,7 @@ Inside each target's state directory, all optional and read without following sy
 - the last 64 KiB (at most 100 events) of `events.jsonl`, showing the latest twenty
 - `admitted.json` and `failures.json` for goal order and failure counts
 
-Pending approvals come from an `approval.requested` event with `goalId`, `attemptId`, and `commit`. A later `approval.decided`, `approval.cancelled`, landing, or dashboard approve or reject, or an existing `approvals/<goal>.json`, clears it.
+Pending approvals come from an `approval.requested` event with `goalId`, `attemptId`, and the full commit SHA. A matching `approval.decided` or `approval.cancelled` closes the request. While a decision file is queued, the dashboard hides the buttons; a stale decision does not close the current request.
 
 Failure reasons are one of a fixed list of categories, never raw provider output, prompts, or credentials. The page renders every value as text, not HTML. Landed goals do not show stale failure reasons.
 
@@ -85,7 +85,7 @@ Safety boundaries:
 - Requests must be JSON under 8 KiB, with an `Origin` that matches the `Host`.
 - Every action names a configured target and a goal from the current snapshot. `approve` and `reject` must repeat the pending `expectedAttemptId` and `expectedCommit`; if they differ, the answer is 409 and nothing is written. A decision file is never overwritten.
 - Files are written with mode 0600 into state subdirectories that are checked not to be symlinks. Text is reduced to one bounded plain line.
-- Each success appends an `action.applied` event to `events.jsonl`.
+- State changes append an `action.applied` event to `events.jsonl`, using the same writer as the operator CLI.
 - The dashboard never runs a queue, provider, or candidate code. The engine decides when to act on these files.
 
 Anyone who can reach the page on a shared address can use the token, so enable steering only on loopback or a private proxy you trust.

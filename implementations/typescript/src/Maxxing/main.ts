@@ -196,6 +196,7 @@ async function main(args: string[]): Promise<number> {
           const { validateExchangeFixture } = await import('./native_exchange_check.ts');
           await validateExchangeFixture();
           console.log('PASS TypeScriptSafeSyncAndIssueIntake');
+          await (await import('./cli.ts')).checkOperatorFixtures();
           const { verifyQueue } = await import('./queue_fixture.ts');
           await verifyQueue();
           console.log('selfcheck passed');
@@ -234,9 +235,9 @@ async function main(args: string[]): Promise<number> {
       pendingLaunch = { token, entry: { path, bytes: readFileSync(path) } };
       return token;
     };
-    const { runRepositoryLoop, watchRepository, watchStateEvent } = await import('./native_loop.ts');
-    const run = () => runRepositoryLoop(store, state, manifest, launch);
-    return watch ? watchRepository(run, watchStateEvent(store, state)) : run();
+    const { runRepositoryLoop, watchRepository } = await import('./native_loop.ts');
+    const run = (signal?: AbortSignal) => runRepositoryLoop(store, state, manifest, launch, signal);
+    return watch ? watchRepository(run, state) : run();
   }
   const { dispatch } = await import('./cli.ts');
   return dispatch(args);

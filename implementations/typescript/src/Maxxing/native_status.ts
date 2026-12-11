@@ -1,9 +1,10 @@
-import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { goalHash, targetGoalHash } from './native_contracts.ts';
 import { landedGoalIds, readLandings } from './native_landings.ts';
 import type { GitRunner, Landing, LandingHistory } from './native_landings.ts';
-import { loadMarkdownGoals, toTargetGoal } from './native_markdown_goals.ts';
+import { loadMarkdownGoals } from './native_markdown_goals.ts';
 import type { MarkdownGoal } from './native_markdown_goals.ts';
 import {
   isCommitId, isGoalId, isRecord, parseEventLines, pendingApprovals, readEvents, readJsonFile, stateFiles,
@@ -28,24 +29,11 @@ export type InvalidGoalSource = Readonly<{ file: string; id: string; error: stri
 export type StatusGoals = Readonly<{ goals: readonly StatusGoal[]; invalid: readonly InvalidGoalSource[]; error?: string }>;
 
 // The legacy engine hashes the JSON of the target goal with this exact key order.
-export function legacyContractHash(goal: Readonly<{ id: string; ambitionId: string; title: string; body: string;
-  editableFiles: readonly string[]; contextFiles: readonly string[]; checks: readonly Readonly<{ args: readonly string[]; expectedOutput: string }>[] }>): string {
-  const canonical = {
-    id: goal.id, ambitionId: goal.ambitionId, title: goal.title, body: goal.body, editableFiles: goal.editableFiles,
-    contextFiles: goal.contextFiles, checks: goal.checks.map(check => ({ args: check.args, expectedOutput: check.expectedOutput })),
-  };
-  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
-}
+export { targetGoalHash as legacyContractHash } from './native_contracts.ts';
 
 function fromMarkdown(goal: MarkdownGoal): StatusGoal {
-  const hashes = [goal.contractHash];
-  try {
-    hashes.push(legacyContractHash(toTargetGoal(goal)));
-  } catch {
-    // Goals without paths or checks cannot run through the legacy engine, so only the Markdown hash applies.
-  }
   return Object.freeze({
-    id: goal.id, title: goal.title, priority: goal.priority, dependsOn: goal.dependsOn, contractHashes: Object.freeze(hashes),
+    id: goal.id, title: goal.title, priority: goal.priority, dependsOn: goal.dependsOn, contractHashes: Object.freeze([goal.contractHash]),
     approval: goal.approval, ...(goal.maxAttempts === undefined ? {} : { maxAttempts: goal.maxAttempts }),
     ...(goal.hill === undefined ? {} : { hill: goal.hill }), source: goal.file,
   });
@@ -62,6 +50,18 @@ function checkList(value: unknown): { args: string[]; expectedOutput: string }[]
   return checks.every(check => check !== undefined) ? checks as { args: string[]; expectedOutput: string }[] : undefined;
 }
 
+export function jsonContractHashes(entry: Readonly<Record<string, unknown>>): readonly string[] {
+  const { id, ambitionId, title, body, language } = entry;
+  const editableFiles = stringList(entry.editableFiles);
+  const contextFiles = stringList(entry.contextFiles);
+  const checks = checkList(entry.checks);
+  if (typeof id !== 'string' || typeof ambitionId !== 'string' || typeof title !== 'string' ||
+    typeof body !== 'string' || !editableFiles || !contextFiles || !checks) return [];
+  const goal = { id, ambitionId, title, body, editableFiles, contextFiles, checks };
+  if (language === 'typescript' || language === 'go') return [goalHash({ ...goal, language })];
+  return language === undefined ? [targetGoalHash(goal), goalHash({ ...goal, language: 'typescript' })] : [];
+}
+
 // Reads a JSON manifest leniently: status only needs ids, titles, and dependencies, so it never rejects a manifest the
 // engine would accept. Entries without an id are reported as invalid.
 function fromManifest(path: string): StatusGoals {
@@ -76,17 +76,12 @@ function fromManifest(path: string): StatusGoals {
       invalid.push(Object.freeze({ file: path, id: `#${index}`, error: 'goal entry needs a valid id' }));
       return;
     }
-    const editableFiles = stringList(entry.editableFiles);
-    const contextFiles = stringList(entry.contextFiles) ?? [];
-    const checks = checkList(entry.checks);
-    const hashes = typeof entry.ambitionId === 'string' && typeof entry.title === 'string' && typeof entry.body === 'string' && editableFiles && checks
-      ? [legacyContractHash({ id: entry.id, ambitionId: entry.ambitionId, title: entry.title, body: entry.body, editableFiles, contextFiles, checks })]
-      : [];
+    const hashes = jsonContractHashes(entry);
     goals.push(Object.freeze({
       id: entry.id, title: typeof entry.title === 'string' ? entry.title : entry.id,
       priority: typeof entry.priority === 'number' ? entry.priority : 0,
       dependsOn: Object.freeze(stringList(entry.dependsOn) ?? []), contractHashes: Object.freeze(hashes),
-      approval: entry.approval === 'human' ? 'human' : 'auto',
+      approval: entry.approval === 'human' || entry.approval === 'required' ? 'human' : 'auto',
       ...(typeof entry.maxAttempts === 'number' ? { maxAttempts: entry.maxAttempts } : {}),
       ...(typeof entry.ambitionId === 'string' ? { hill: entry.ambitionId } : {}), source: path,
     }));
@@ -97,9 +92,9 @@ function fromManifest(path: string): StatusGoals {
 // Accepts a directory of Markdown goals or a `.json` manifest. Never throws for a missing or unreadable source.
 export function loadStatusGoals(source: string): StatusGoals {
   try {
-    if (source.endsWith('.json')) return fromManifest(source);
     const info = lstatSync(source, { throwIfNoEntry: false });
     if (!info) return Object.freeze({ goals: [], invalid: [], error: `goals source not found: ${source}` });
+    if (info.isFile()) return fromManifest(source);
     const set = loadMarkdownGoals(source);
     return Object.freeze({
       goals: Object.freeze(set.goals.map(fromMarkdown)),
@@ -108,6 +103,19 @@ export function loadStatusGoals(source: string): StatusGoals {
   } catch (error) {
     return Object.freeze({ goals: [], invalid: [], error: error instanceof Error ? error.message : String(error) });
   }
+}
+
+export function loadRunGoals(stateDir: string, source?: string): StatusGoals {
+  const configured: StatusGoals = source ? loadStatusGoals(source) : { goals: [], invalid: [] };
+  const path = join(stateDir, 'admitted.json');
+  if (!lstatSync(path, { throwIfNoEntry: false })) return configured;
+  const admitted = loadStatusGoals(path);
+  const known = new Set(configured.goals.map(goal => goal.id));
+  return {
+    goals: [...configured.goals, ...admitted.goals.filter(goal => !known.has(goal.id) && known.add(goal.id))],
+    invalid: [...configured.invalid, ...admitted.invalid],
+    error: [configured.error, admitted.error].filter(Boolean).join('; ') || undefined,
+  };
 }
 
 export type ActiveAttempt = Readonly<{
@@ -181,18 +189,12 @@ export type GoalState = 'landed' | 'dismissed' | 'awaiting-approval' | 'escalate
 export type NeedsYouKind = 'approval' | 'escalated' | 'needs-human' | 'parked' | 'invalid-goal' | 'stale-attempt' | 'paused';
 export type NeedsYouItem = Readonly<{ kind: NeedsYouKind; goalId?: string; summary: string; command: string }>;
 
-// The single place that names operator CLI commands, so status hints and the CLI cannot drift apart.
-export const operatorCommands = Object.freeze({
-  status: () => 'maxxing status',
-  approve: (goalId: string, attemptId: string, commit: string) => `maxxing approve ${goalId} --attempt ${attemptId} --commit ${commit}`,
-  reject: (goalId: string, attemptId: string, commit: string) => `maxxing reject ${goalId} --attempt ${attemptId} --commit ${commit} --feedback "<what to change>"`,
-  retry: (goalId: string) => `maxxing retry ${goalId} --guidance "<hint for the next attempt>"`,
-  dismiss: (goalId: string) => `maxxing dismiss ${goalId}`,
-  pause: () => 'maxxing pause',
-  resume: () => 'maxxing resume',
-  drain: () => 'maxxing drain',
-  run: () => 'maxxing run',
-  events: (kind?: string) => kind ? `maxxing events --follow --kind ${kind}` : 'maxxing events --follow',
+const operatorCommands = Object.freeze({
+  approve: (goalId: string, attemptId: string, commit: string) => `maxxing approve STATE ${goalId} --attempt ${attemptId} --commit ${commit}`,
+  retry: (goalId: string) => `maxxing retry STATE ${goalId} --guidance "<hint for the next attempt>"`,
+  dismiss: (goalId: string) => `maxxing dismiss STATE ${goalId}`,
+  resume: () => 'maxxing resume STATE',
+  run: () => 'Restart the engine with the same target, state directory, and queue',
   edit: (file: string) => `$EDITOR ${file}`,
 });
 
@@ -262,7 +264,7 @@ function needsHumanProposals(value: unknown): Readonly<{ id: string; title: stri
 export const defaultMaxAttempts = 2;
 
 function firstTryCounts(landings: readonly Landing[], events: readonly EventRecord[]): Readonly<{ count: number; firstTry: number; known: number }> {
-  const byCommit = new Map(events.filter(event => event.kind === 'landed' && event.commit).map(event => [event.commit, event.firstTry]));
+  const byCommit = new Map(events.filter(event => event.kind === 'goal.landed' && event.commit).map(event => [event.commit, event.firstTry]));
   let firstTry = 0;
   let known = 0;
   for (const landing of landings) {
@@ -280,7 +282,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const now = input.now ?? new Date();
   const warnings: string[] = [];
   const { stateDir } = input;
-  const goalSet = input.goals ?? (input.goalsSource ? loadStatusGoals(input.goalsSource) : Object.freeze({ goals: [], invalid: [] }));
+  const goalSet = input.goals ?? loadRunGoals(stateDir, input.goalsSource);
   if (goalSet.error) warnings.push(goalSet.error);
   const history = input.landings ?? readLandings(input.target, { ...(input.git ? { git: input.git } : {}) });
   if (history.error) warnings.push(history.error);
@@ -296,6 +298,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const retries = listGoalFiles(join(stateDir, stateFiles.retryRequests), '.json');
   const dismissed = listGoalFiles(join(stateDir, stateFiles.dismissed), '.json');
   const escalated = listGoalFiles(join(stateDir, stateFiles.escalations), '.json');
+  const decisions = listGoalFiles(join(stateDir, stateFiles.approvals), '.json');
   const approvals = pendingApprovals(events);
 
   const goals = goalSet.goals;
@@ -315,7 +318,8 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
                 : blocked ? 'blocked' : 'ready';
   }
   const count = (state: GoalState): number => Object.values(states).filter(value => value === state).length;
-  const awaiting = [...approvals.values()].filter(approval => states[approval.goalId] !== 'landed' && states[approval.goalId] !== 'dismissed');
+  const awaiting = [...approvals.values()].filter(approval => !decisions.has(approval.goalId) &&
+    states[approval.goalId] !== 'landed' && states[approval.goalId] !== 'dismissed');
   const humanProposals = proposals.filter(proposal => !known.has(proposal.id) && !dismissed.has(proposal.id));
   const tally = {
     total: goals.length, landed: count('landed'), ready: count('ready'), blocked: count('blocked'), running: count('running'),
@@ -367,7 +371,7 @@ function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
       command: operatorCommands.approve(approval.goalId, approval.attemptId, approval.commit) });
   }
   const byPriority = [...input.goals].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
-  const lastEscalation = new Map(input.events.filter(event => event.kind === 'escalated' && event.goalId).map(event => [event.goalId, event.summary]));
+  const lastEscalation = new Map(input.events.filter(event => event.kind === 'goal.escalated' && event.goalId).map(event => [event.goalId, event.summary]));
   for (const goal of byPriority.filter(goal => input.states[goal.id] === 'escalated')) {
     items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id) });
   }
@@ -403,8 +407,11 @@ export function formatOperatorStatus(status: OperatorStatus): string {
     `parked ${goals.parked}, needs you ${status.needsYou.length + status.needsYouOverflow}.`);
   const branch = status.git.branch ?? 'detached';
   lines.push(status.git.tip ? `Target: ${branch} at ${status.git.tip.slice(0, 12)}` : `Target: ${status.git.error ?? 'unknown'}`);
-  const engine = status.engine.paused ? `paused${status.engine.pauseReason ? ` (${status.engine.pauseReason})` : ''}`
-    : status.engine.draining ? 'draining' : 'active';
+  const engine = status.engine.draining ? 'draining'
+    : status.engine.paused ? `paused${status.engine.pauseReason ? ` (${status.engine.pauseReason})` : ''}`
+      : status.active?.state === 'running' ? 'active'
+        : status.providers.some(provider => provider.backingOff) ? 'backoff'
+          : status.active?.state === 'stale' ? 'stale' : 'idle';
   lines.push(`Engine: ${engine}`);
   if (status.active) {
     const attempt = status.active;
@@ -419,7 +426,7 @@ export function formatOperatorStatus(status: OperatorStatus): string {
   if (status.needsYou.length) {
     lines.push('', 'Needs you:');
     for (const item of status.needsYou) lines.push(`  - ${item.summary}`, `    ${item.command}`);
-    if (status.needsYouOverflow) lines.push(`  ...and ${plural(status.needsYouOverflow, 'more')}. Run ${operatorCommands.status()} --json for the full list.`);
+    if (status.needsYouOverflow) lines.push(`  ...and ${plural(status.needsYouOverflow, 'more')}. Use --json to list them all.`);
   }
   if (status.warnings.length) {
     lines.push('', 'Warnings:');
@@ -435,6 +442,7 @@ export function formatOperatorStatusJson(status: OperatorStatus): string {
 
 export type FollowEventsOptions = Readonly<{
   kind?: string | readonly string[];
+  goalId?: string;
   signal?: AbortSignal;
   intervalMs?: number;
   fromStart?: boolean;
@@ -464,7 +472,7 @@ export async function followEvents(stateDir: string, options: FollowEventsOption
       if (end === -1) return;
       offset += end + 1;
       for (const event of parseEventLines(buffer.subarray(0, end).toString('utf8'))) {
-        if (!kinds || kinds.has(event.kind)) options.onEvent(event);
+        if ((!kinds || kinds.has(event.kind)) && (!options.goalId || options.goalId === event.goalId)) options.onEvent(event);
       }
     } finally {
       closeSync(fd);
@@ -472,12 +480,7 @@ export async function followEvents(stateDir: string, options: FollowEventsOption
   };
   while (!options.signal?.aborted) {
     poll();
-    await new Promise<void>(resolve => {
-      const timer = setTimeout(resolve, interval);
-      options.signal?.addEventListener('abort', () => {
-        clearTimeout(timer);
-        resolve();
-      }, { once: true });
-    });
+    try { await sleep(interval, undefined, { signal: options.signal }); }
+    catch (error) { if (!options.signal?.aborted) throw error; }
   }
 }

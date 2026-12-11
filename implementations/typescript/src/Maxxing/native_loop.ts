@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -9,7 +9,9 @@ import { goalHash, parseJson, parseQueue, type Goal as GoalContract } from './na
 import type { EngineEvents } from './native_events.ts';
 import { boundDiagnostic, classifyFailure, EngineFailure, failureMessage, isCounted, type openFailureHistory } from './native_failures.ts';
 import { executable, pinGit } from './native_git.ts';
+import { readGoalSource } from './native_goal_source.ts';
 import { runInference } from './native_inference.ts';
+import { openOperatorGate, type OperatorGate } from './native_operator_gate.ts';
 import { readMainLanded } from './native_loop_git.ts';
 import { boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, planTargetProposals, proposalsForHumanReview, targetProposal, type ProposedGoal, type TargetPlannerScope } from './native_planner.ts';
 import { passAllowed, recordPass, settlePass, type PassRecord, type PassView } from './native_planner_pass.ts';
@@ -19,6 +21,7 @@ import { recoverBrokenLanding, RollbackApplied } from './native_rollback.ts';
 import { nextAction, reconcile } from './native_scheduler.ts';
 import type { Action, Snapshot } from './native_scheduler.ts';
 import { withQueueState } from './native_state.ts';
+import { buildPlannerSteeringBlock, type Steering } from './native_steering.ts';
 import { checkTargetStoragePaths } from './native_target_manifest.ts';
 
 export { readLandedTrailers } from './native_loop_git.ts';
@@ -43,6 +46,7 @@ export type PlannerIO = StateIO & {
   manifestGoals: readonly GoalContract[];
   regressionChecks?: GoalContract['checks'];
   target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[] };
+  steering?: Steering;
   readTip(): string | Promise<string>;
   readTree(request: ReturnType<typeof plannerTreeRequest>): PlannerTreeResult | Promise<PlannerTreeResult>;
   readObjective(): string | undefined;
@@ -51,7 +55,7 @@ export type PlannerIO = StateIO & {
 };
 type LoopIO = {
   readLanded(landingTip: string | undefined, goalIds: ReadonlySet<string>, admitted: ReadonlyMap<string, Fields>): ReadonlySet<string> | Promise<ReadonlySet<string>>;
-  runGoal(id: string, admitted?: Fields): void | Promise<void>;
+  runGoal(id: string, admitted?: Fields, guidance?: string): void | Promise<void>;
   reportFailure(id: string, error: unknown): void;
 };
 
@@ -252,7 +256,7 @@ function decideProposalAdmission(
 const hashObjective = (objective: string) => createHash('sha256').update(objective).digest('hex');
 const plannerCooldownMs = 10 * 60 * 1000;
 
-export async function watchRepository(run: () => Promise<number>, statusEvent?: (kind: 'engine.paused' | 'engine.resumed') => void | Promise<void>): Promise<number> {
+export async function watchRepository(run: (signal: AbortSignal) => Promise<number>, state?: string): Promise<number> {
   const stop = new AbortController();
   const finish = () => stop.abort();
   process.once('SIGINT', finish);
@@ -261,20 +265,24 @@ export async function watchRepository(run: () => Promise<number>, statusEvent?: 
     let status = 0;
     while (!stop.signal.aborted) {
       try {
-        status = await run();
+        status = await run(stop.signal);
       } catch (error) {
         if (isCounted(classifyFailure(error)) && !(error instanceof PlannerPassError)) throw error;
         console.error(failureReason(error));
         status = 1;
       }
-      if (stop.signal.aborted) break;
-      await statusEvent?.('engine.paused');
+      if (stop.signal.aborted || state && lstatSync(join(state, 'drain.json'), { throwIfNoEntry: false })) break;
+      const inputs = ['paused.json', 'drain.json', 'retry-requests', 'dismissed', 'approvals'];
+      const revision = () => state && inputs.map(file => lstatSync(join(state, file), { throwIfNoEntry: false })?.mtimeMs).join(',');
+      const initial = revision();
+      const deadline = Date.now() + plannerCooldownMs;
       try {
-        await sleep(plannerCooldownMs, undefined, { signal: stop.signal });
+        do {
+          await sleep(state ? Math.min(500, deadline - Date.now()) : plannerCooldownMs, undefined, { signal: stop.signal });
+        } while (Date.now() < deadline && initial === revision());
       } catch (error) {
         if (!stop.signal.aborted) throw error;
       }
-      if (!stop.signal.aborted) await statusEvent?.('engine.resumed');
     }
 
     return status;
@@ -285,20 +293,6 @@ export async function watchRepository(run: () => Promise<number>, statusEvent?: 
 }
 
 class PlannerPassError extends Error {}
-
-export function watchStateEvent(repository: string, state: string) {
-  return async (kind: 'engine.paused' | 'engine.resumed') => {
-    const directory = checkTargetStoragePaths(resolve(repository), state);
-    try {
-      await withQueueState(directory, async lease => {
-        lease.events.emit({ kind, summary: kind === 'engine.paused' ? 'Watch waiting between passes' : 'Watch resuming' });
-      });
-    } catch (error) {
-      if (classifyFailure(error) !== 'fenced') throw error;
-      console.error(`Could not record watch transition: ${failureReason(error)}`);
-    }
-  };
-}
 
 export function plannerTreeRequest(landingTip: string): Readonly<{ tree: string; prefix: string }> {
   return { tree: landingTip, prefix: sourceProfiles.typescript.root };
@@ -318,6 +312,7 @@ async function runPlan(
   const regressionChecks = planner.regressionChecks ?? [];
   const raw = await planner.infer(planner.reviewer, planPrompt({
     objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction,
+    steering: planner.steering && buildPlannerSteeringBlock(planner.steering, { recentLandings: [...landed], friction }).text,
     ...data,
     ...(target ? { targetChecks: target.checks } : regressionChecks.length
       ? { exampleChecks: [...plannerPromptData(paths, planner.manifestGoals).exampleChecks, ...regressionChecks] } : {}),
@@ -348,23 +343,23 @@ async function runPlan(
 export async function runLoop(
   goals: readonly Goal[], io: LoopIO, planner?: PlannerIO, state: StateIO | undefined = planner,
   resilience?: { events: EngineEvents; history: ReturnType<typeof openFailureHistory> },
+  operator?: OperatorGate, maxAttempts: (id: string) => number = () => 2,
 ): Promise<Result> {
   let failures = parseFailures(state?.readFailures() ?? null);
-  const parked = new Set(parkedFriction(failures).map(({ id }) => id));
   const failedThisRun = new Set<string>();
   function failGoal(id: string, error: unknown) {
     const category = classifyFailure(error);
     if (isCounted(category)) {
       const count = Object.hasOwn(failures, id) ? failures[id].count : 0;
       failures = recordFailure(failures, id, failureReason(error), failedThisRun.has(id));
-      if (category === 'oscillation' && failures[id].count < 2) {
-        failures = recordFailure(failures, id, failureReason(error), false);
+      const limit = maxAttempts(id);
+      if ((category === 'oscillation' || category === 'operator-rejected') && failures[id].count < limit) {
+        failures = { ...failures, [id]: { ...failures[id], count: limit } };
       }
       state?.writeState('failures.json', failures);
-      if (count < 2 && failures[id].count >= 2) resilience?.history.escalate(id, undefined, category);
+      if (count < limit && failures[id].count >= limit) resilience?.history.escalate(id, undefined, category);
     }
     failedThisRun.add(id);
-    parked.add(id);
     io.reportFailure(id, error);
   }
   const stored = [...readList(state?.readState('admitted.json'), 'admitted.json')];
@@ -426,12 +421,16 @@ export async function runLoop(
 
   let dispatched: string | undefined;
   for (;;) {
+    const boundary = operator?.boundary();
+    if (boundary?.stop) return { line: `wait ${boundary.stop} ${boundary.stop === 'stopped' ? 'signal' : 'resume'}`, status: boundary.stop === 'paused' ? 1 : 0 };
     const landingTip = planner === undefined ? undefined : await planner.readTip();
     const landed = await io.readLanded(landingTip, known, admitted);
     if (dispatched !== undefined && !landed.has(dispatched)) {
       failGoal(dispatched, new Error('goal did not land on main'));
     }
     dispatched = undefined;
+    const parked = new Set([...Object.keys(failures).filter(id => failures[id].count >= maxAttempts(id) && !boundary?.retries.has(id)),
+      ...failedThisRun, ...(boundary?.dismissed ?? [])]);
     const snapshot = loopSnapshot(scheduled, landed, parked, planner?.objective);
     const action = nextAction(snapshot);
     if (action.kind === 'plan') {
@@ -474,7 +473,9 @@ export async function runLoop(
     }
     if (action.kind !== 'dispatch') return finishLoop(action, snapshot);
     try {
-      await io.runGoal(action.taskId, admitted.get(action.taskId));
+      const guidance = operator?.retry(action.taskId);
+      if (operator) failures = parseFailures(state?.readFailures() ?? null);
+      await io.runGoal(action.taskId, admitted.get(action.taskId), guidance);
       dispatched = action.taskId;
     } catch (error) {
       failGoal(action.taskId, error);
@@ -537,10 +538,6 @@ function readTextFile(path: string): string {
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(readFileSync(path));
 }
 
-function readJsonFile(path: string): unknown {
-  return parseJson(readTextFile(path));
-}
-
 export function repositoryLoopState(state: string, readText = readTextFile): StateIO {
   const readJson = (path: string) => parseJson(readText(path));
   function readStateFile<T>(file: StateFile, read: (path: string) => T): T | undefined {
@@ -568,10 +565,12 @@ export function repositoryLoopState(state: string, readText = readTextFile): Sta
   };
 }
 
-export async function runRepositoryLoop(bareRepo: string, state: string, manifest: string, launch: () => object): Promise<number> {
+export async function runRepositoryLoop(bareRepo: string, state: string, manifest: string, launch: () => object, signal?: AbortSignal): Promise<number> {
   const repository = resolve(bareRepo);
   const stateDir = checkTargetStoragePaths(repository, state);
-  const { goals, objective, queue, regressionChecks } = splitLoopManifest(readJsonFile(manifest));
+  const source = readGoalSource(manifest, readFileSync);
+  const { goals, objective, queue, regressionChecks } = splitLoopManifest(source.input);
+  const contractHash = (goal: GoalContract) => source.markdown.get(goal.id)?.contractHash ?? goalHash(goal);
   const parsedQueue = parseQueue(Buffer.from(JSON.stringify(queue)), objective !== undefined);
   const manifestGoals = new Map(parsedQueue.goals.map(goal => [goal.id, goal]));
   const files = repositoryLoopState(stateDir);
@@ -581,6 +580,7 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
     const path = join(directory, 'manifest.json');
     const result = await withQueueState(stateDir, async lease => {
       lease.events.emit({ kind: 'engine.started', summary: 'Native loop started' });
+      const operator = openOperatorGate(stateDir, lease.events, signal);
       const planner: PlannerIO | undefined = objective === undefined ? undefined : {
         ...files,
         objective,
@@ -588,9 +588,13 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
         reviewer: plannerReviewer(parsedQueue),
         manifestGoals: parsedQueue.goals,
         regressionChecks,
+        steering: source.steering,
         readTip: async () => (await pinGit(repository)).commit,
         readTree: request => readPlannerTree(repository, request),
-        readObjective: () => splitLoopManifest(readJsonFile(manifest)).objective,
+        readObjective: () => {
+          const current = readGoalSource(manifest, readFileSync);
+          return current.steering?.steeringHash === source.steering?.steeringHash ? splitLoopManifest(current.input).objective : undefined;
+        },
         infer: (route, prompt) => lease.connectivity.call(route, () => runInference(route, prompt)),
         now: Date.now,
       };
@@ -607,11 +611,11 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
         if (git.commit !== healthyTip) {
           const landing = await git.landing();
           const goal = landing && lookup(landing.goal, admitted);
-          if (landing && goal && landing.contractHash === goalHash(goal)) {
+          if (landing && goal && landing.contractHash === contractHash(goal)) {
             const culprit = goal.language === 'typescript' ? git : await pinGit(repository, goal.language);
             if (culprit.commit !== git.commit) throw new EngineFailure('superseded', 'Landing changed before baseline health');
             const attempt = lease.newAttempt();
-            const activity = lease.events.begin({ goalId: goal.id, contractHash: goalHash(goal), attemptId: attempt.id,
+            const activity = lease.events.begin({ goalId: goal.id, contractHash: contractHash(goal), attemptId: attempt.id,
               attemptNumber: 1, strategy: 'direct', phase: 'health-checking', provider: 'local', model: 'local', baseCommit: git.commit });
             try {
               const recovered = await recoverBrokenLanding(culprit, (tree, phase) => {
@@ -631,20 +635,20 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
           const goal = lookup(id, admitted);
           if (!goal) throw new Error(`Missing goal contract ${id}`);
           return goal;
-        }, git.commit);
+        }, git.commit, contractHash);
       };
       try {
         return await runLoop(goals, {
           readLanded,
-          async runGoal(id, admitted) {
+          async runGoal(id, admitted, guidance) {
             const dispatchQueue = admitted === undefined ? queue : { ...queue, goals: [admitted] };
             writeFileSync(path, singleGoalManifest(dispatchQueue, id), { mode: 0o600 });
-            await runQueue(bareRepo, stateDir, path, launch(), lease);
+            await runQueue(bareRepo, stateDir, path, launch(), lease, { control: operator, steering: source.steering, markdown: source.markdown.get(id), guidance });
           },
           reportFailure(id, error) {
             console.error(`Goal ${id} failed: ${failureReason(error)}`);
           },
-        }, planner, files, lease);
+        }, planner, files, lease, operator, id => source.markdown.get(id)?.maxAttempts ?? 2);
       } catch (error) {
         if (!(error instanceof RollbackApplied)) throw error;
         console.error(error.message);

@@ -34,6 +34,7 @@ export type PlanInput = {
   sourcePaths?: readonly string[];
   exampleChecks?: Goal['checks'];
   targetChecks?: readonly (readonly string[])[];
+  steering?: string;
 };
 export type TargetPlannerScope = (path: string) => boolean;
 
@@ -96,7 +97,7 @@ export function planPrompt(input: PlanInput, sizes: ReadonlyMap<string, number> 
     instruction: instruction + ' Avoid re-proposing work that failed for a reason the new proposal does not address.' +
       scopeInstructions +
       ' The editableFiles and contextFiles of one goal together count toward the 40000-byte size budget at the landing tip, leaving room in the 72000-byte builder prompt for the contract, instructions and reply format. Prefer splitting work across goals over editing large files together.',
-    objective, existingIds, recentLandings, friction,
+    objective, existingIds, recentLandings, friction, steering: input.steering,
   };
   const checks = targetChecks === undefined ? { exampleChecks } : { targetChecks };
   const empty = JSON.stringify({ ...data, sourcePaths: [], ...checks });

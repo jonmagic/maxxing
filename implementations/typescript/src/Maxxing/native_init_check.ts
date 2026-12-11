@@ -44,39 +44,39 @@ function checkDetection(root: string): void {
 function checkInit(root: string): void {
   const repo = fixture(root, 'repo', { 'go.mod': 'module x', '.gitignore': 'node_modules' });
   const first = initRepository(repo, { ambition: 'Be the fastest tiny tool.' });
-  assert.deepEqual(first.created, ['maxxing.json', 'maxxing/ambition.md', 'maxxing/constraints.md', 'maxxing/goals/.gitkeep']);
+  assert.deepEqual(first.created, ['.maxxing/config.json', '.maxxing/ambition.md', '.maxxing/hills.md', '.maxxing/constraints.md', '.maxxing/goals/.gitkeep']);
   assert.deepEqual(first.updated, ['.gitignore']);
   assert.deepEqual(first.skipped, []);
-  assert.equal(readFileSync(join(repo, '.gitignore'), 'utf8'), 'node_modules\n.maxxing/\n');
-  assert.deepEqual(JSON.parse(readFileSync(join(repo, 'maxxing.json'), 'utf8')), { version: 1, goalsDir: 'maxxing/goals', checks: ['go test ./...'], landing: 'land' });
+  assert.equal(readFileSync(join(repo, '.gitignore'), 'utf8'), 'node_modules\n/.maxxing/state/\n');
+  assert.deepEqual(JSON.parse(readFileSync(join(repo, '.maxxing', 'config.json'), 'utf8')), { version: 1, goalsDir: '.maxxing/goals', checks: ['go test ./...'], landing: 'land' });
   const steering = loadSteering(repo);
   assert.equal(steering.config.checks[0], 'go test ./...');
   assert.match(steering.ambition?.text ?? '', /fastest tiny tool/);
 
-  writeFileSync(join(repo, 'maxxing', 'constraints.md'), 'mine\n');
+  writeFileSync(join(repo, '.maxxing', 'constraints.md'), 'mine\n');
   const second = initRepository(repo, { example: true });
-  assert.deepEqual(second.created, ['maxxing/goals/example-readme-section.md']);
-  assert.deepEqual(second.skipped, ['maxxing.json', 'maxxing/ambition.md', 'maxxing/constraints.md']);
+  assert.deepEqual(second.created, ['.maxxing/goals/example-readme-section.md']);
+  assert.deepEqual(second.skipped, ['.maxxing/config.json', '.maxxing/ambition.md', '.maxxing/hills.md', '.maxxing/constraints.md']);
   assert.deepEqual(second.updated, []);
-  assert.equal(readFileSync(join(repo, 'maxxing', 'constraints.md'), 'utf8'), 'mine\n');
-  const goals = loadMarkdownGoals(join(repo, 'maxxing', 'goals'));
+  assert.equal(readFileSync(join(repo, '.maxxing', 'constraints.md'), 'utf8'), 'mine\n');
+  const goals = loadMarkdownGoals(join(repo, '.maxxing', 'goals'));
   assert.deepEqual(goals.invalid, []);
   assert.deepEqual(goals.goals.map(goal => goal.id), ['example-readme-section']);
-  assert.match(formatInitResult(second), /skipped maxxing\.json \(already exists\)/);
+  assert.match(formatInitResult(second), /skipped \.maxxing\/config\.json \(already exists\)/);
 
   const fresh = fixture(root, 'fresh', {});
   assert.deepEqual(initRepository(fresh).created.at(-1), '.gitignore');
-  assert.equal(readFileSync(join(fresh, '.gitignore'), 'utf8'), '.maxxing/\n');
+  assert.equal(readFileSync(join(fresh, '.gitignore'), 'utf8'), '/.maxxing/state/\n');
 
   const outside = fixture(root, 'outside', {});
   const linked = fixture(root, 'linked', {});
-  symlinkSync(outside, join(linked, 'maxxing'));
-  assert.throws(() => initRepository(linked), /symlinked directory maxxing/);
+  symlinkSync(outside, join(linked, '.maxxing'));
+  assert.throws(() => initRepository(linked), /symlinked directory \.maxxing/);
   assert.deepEqual(detectProject(outside), { toolchains: [], checks: [] });
   const linkedIgnore = fixture(root, 'linked-ignore', {});
   symlinkSync(join(outside, 'ignore'), join(linkedIgnore, '.gitignore'));
   assert.throws(() => initRepository(linkedIgnore), /\.gitignore/);
-  assert.equal(existsSync(join(linked, 'maxxing.json')) || existsSync(join(linkedIgnore, 'maxxing.json')), false);
+  assert.equal(existsSync(join(linked, '.maxxing', 'config.json')) || existsSync(join(linkedIgnore, '.maxxing', 'config.json')), false);
   assert.throws(() => initRepository(join(root, 'missing')), /not a directory/);
 }
 

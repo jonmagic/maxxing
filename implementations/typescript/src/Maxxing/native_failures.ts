@@ -6,7 +6,7 @@ import { readLocalState, writeAtomic, type AttemptEvents, type EngineEvents, typ
 const uncounted = ['provider-outage', 'rate-limit', 'network', 'budget-exhausted', 'interrupted',
   'fenced', 'superseded', 'unverified-base'] as const;
 const counted = ['check-failed', 'review-rejected', 'review-invalid', 'health-failed', 'protected-path',
-  'no-change', 'hung', 'livelock', 'timeout', 'rebase-conflict', 'patch-failed', 'oscillation'] as const;
+  'no-change', 'hung', 'livelock', 'timeout', 'rebase-conflict', 'patch-failed', 'oscillation', 'operator-rejected'] as const;
 export type FailureCategory = typeof uncounted[number] | typeof counted[number];
 export const isCounted = (category: FailureCategory) => counted.some(value => value === category);
 export const failureMessage = (error: unknown) => error instanceof Error ? error.message : String(error);

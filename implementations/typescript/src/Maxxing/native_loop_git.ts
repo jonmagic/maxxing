@@ -22,7 +22,7 @@ export async function readLandedTrailers(chunks: AsyncIterable<Buffer>, goalIds:
 }
 
 export async function readMainLanded(repository: string, goalIds: ReadonlySet<string>, getContract: (id: string) => Goal,
-  landingTip?: string): Promise<ReadonlySet<string>> {
+  landingTip?: string, contractHash: (goal: Goal) => string = goalHash): Promise<ReadonlySet<string>> {
   if (goalIds.size === 0) return new Set();
   const pinned = await pinGit(repository);
   if (landingTip !== undefined && pinned.commit !== landingTip) throw new Error('Main changed while reading landed goals');
@@ -39,7 +39,7 @@ export async function readMainLanded(repository: string, goalIds: ReadonlySet<st
   const [landed] = await Promise.all([readLandedTrailers(git.stdout, goalIds), exited]);
   for (const id of landed) {
     const goal = getContract(id);
-    if (!await pinned.completed({ 'Goal-Id': id, 'Ambition-Id': goal.ambitionId, 'Contract-Hash': goalHash(goal) })) landed.delete(id);
+    if (!await pinned.completed({ 'Goal-Id': id, 'Ambition-Id': goal.ambitionId, 'Contract-Hash': contractHash(goal) })) landed.delete(id);
   }
   return landed;
 }

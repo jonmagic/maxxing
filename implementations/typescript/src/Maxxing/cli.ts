@@ -1,4 +1,36 @@
-const usage = 'Usage: maxxing-typescript --help | --version | selfcheck | run-queue BARE_REPO STATE MANIFEST | run BARE_REPO STATE MANIFEST [--watch] | run-target BARE_REPO STATE MANIFEST SETTINGS [--watch] | status BARE_REPO | pull BARE_REPO STATE SETTINGS REMOTE | push BARE_REPO STATE SETTINGS REMOTE | intake OWNER/REPO ISSUE SETTINGS EDITABLE_PATH...';
+const usage = `Usage: maxxing-typescript --help | --version | selfcheck
+  run-queue BARE_REPO STATE QUEUE_OR_GOALS
+  run BARE_REPO STATE QUEUE_OR_GOALS [--watch]
+  run-target BARE_REPO STATE QUEUE_OR_GOALS SETTINGS [--watch]
+  init REPO_DIR
+  status BARE_REPO [STATE] [QUEUE_OR_GOALS] [--json]
+  events STATE [--follow] [--kind KIND] [--goal ID] [--limit N]
+  story BARE_REPO STATE [QUEUE_OR_GOALS] [--format md|json] [--write PATH]
+  pause STATE [--reason TEXT] | resume STATE | drain STATE [--reason TEXT]
+  retry STATE ID [--guidance TEXT] | dismiss STATE ID [--reason TEXT]
+  approve STATE ID --attempt ATTEMPT --commit SHA [--note TEXT]
+  reject STATE ID --attempt ATTEMPT --commit SHA [--reason TEXT]
+  pull BARE_REPO STATE SETTINGS REMOTE | push BARE_REPO STATE SETTINGS REMOTE
+  intake OWNER/REPO ISSUE SETTINGS EDITABLE_PATH...`;
+
+const operatorFixtures = {
+  'markdown-goals': async () => (await import('./native_markdown_goals_check.ts')).validateMarkdownGoalsFixture(),
+  steering: async () => (await import('./native_steering_check.ts')).validateSteeringFixture(),
+  init: async () => (await import('./native_init_check.ts')).validateInitFixture(),
+  actions: async () => (await import('./native_actions_check.ts')).validateActionsFixture(),
+  operator: async () => (await import('./native_operator_check.ts')).validateOperatorFixture(),
+  integration: async () => (await import('./native_integration_check.ts')).validateIntegrationFixture(),
+};
+
+async function checkOperatorFixture(name: keyof typeof operatorFixtures): Promise<number> {
+  await operatorFixtures[name]();
+  console.log(`PASS TypeScript native ${name}`);
+  return 0;
+}
+
+export async function checkOperatorFixtures(): Promise<void> {
+  for (const name of Object.keys(operatorFixtures) as (keyof typeof operatorFixtures)[]) await checkOperatorFixture(name);
+}
 
 async function run(args: readonly string[]): Promise<number> {
   try {
@@ -14,10 +46,10 @@ async function run(args: readonly string[]): Promise<number> {
 async function runTarget(args: readonly string[]): Promise<number> {
   try {
     const { runTargetLoop } = await import('./native_target_loop.ts');
-    const run = () => runTargetLoop(args[1], args[2], args[3], args[4]);
+    const run = (signal?: AbortSignal) => runTargetLoop(args[1], args[2], args[3], args[4], signal);
     if (args[5] !== '--watch') return await run();
-    const { watchRepository, watchStateEvent } = await import('./native_loop.ts');
-    return await watchRepository(run, watchStateEvent(args[1], args[2]));
+    const { watchRepository } = await import('./native_loop.ts');
+    return await watchRepository(run, args[2]);
   } catch (error) {
     console.error(`Target queue failed: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
@@ -173,6 +205,14 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
   if (args.length === 2 && args[0] === 'status') {
     return status(args[1]);
   }
-  console.error(usage);
-  return 2;
+  const fixture = command?.match(/^--fixture-native-(.+)$/)?.[1];
+  if (args.length === 1 && fixture && Object.hasOwn(operatorFixtures, fixture)) {
+    return checkOperatorFixture(fixture as keyof typeof operatorFixtures);
+  }
+  return import('./native_operator_cli.ts').then(async ({ dispatchOperator }) => {
+    const status = await dispatchOperator(command ?? '', args.slice(1));
+    if (status !== undefined) return status;
+    console.error(usage);
+    return 2;
+  });
 }

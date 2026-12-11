@@ -102,7 +102,7 @@ function checkScenario(root: string): void {
   const loaded = loadStatusGoals(goals);
   assert.equal(loaded.invalid.length, 1);
   const done = loaded.goals.find(goal => goal.id === 'done-goal');
-  assert.equal(done?.contractHashes.length, 2, 'markdown and legacy hashes are both known');
+  assert.equal(done?.contractHashes.length, 1, 'Markdown matches only its semantic contract');
 
   git(root, ['init', '--quiet', '-b', 'main', repo]);
   writeFileSync(join(repo, 'README.md'), 'fixture\n');
@@ -111,7 +111,7 @@ function checkScenario(root: string): void {
   mkdirSync(join(repo, 'src'));
   writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
   git(repo, ['add', 'src/a.ts']);
-  git(repo, ['commit', '--quiet', '-m', `Apply target goal done-goal\n\nGoal-Id: done-goal\nContract-Hash: ${done?.contractHashes[1]}\nAttempt-Id: att-1\nAmbition-Id: speed`], '2026-01-02T00:00:00Z');
+  git(repo, ['commit', '--quiet', '-m', `Apply target goal done-goal\n\nGoal-Id: done-goal\nContract-Hash: ${done?.contractHashes[0]}\nAttempt-Id: att-1\nAmbition-Id: speed`], '2026-01-02T00:00:00Z');
   const landedCommit = git(repo, ['rev-parse', 'HEAD']).trim();
 
   const history = readLandings(repo);
@@ -121,9 +121,9 @@ function checkScenario(root: string): void {
   assert.deepEqual(history.landings.map(landing => [landing.goalId, landing.time]), [['done-goal', Date.parse('2026-01-02T00:00:00Z') / 1000]]);
   assert.deepEqual(history.landings[0].files, [{ path: 'src/a.ts', added: 1, deleted: 0 }]);
 
-  appendEvent(stateDir, { kind: 'landed', goalId: 'done-goal', commit: landedCommit, firstTry: true, summary: 'Landed' });
-  appendEvent(stateDir, { kind: 'approval-requested', goalId: 'review-goal', attemptId: 'att-9', commit: sha('f'), summary: 'Ready for review' });
-  appendEvent(stateDir, { kind: 'escalated', goalId: 'escalated-goal', summary: 'Checks need network access' });
+  appendEvent(stateDir, { kind: 'goal.landed', goalId: 'done-goal', commit: landedCommit, firstTry: true, summary: 'Landed' });
+  appendEvent(stateDir, { kind: 'approval.requested', goalId: 'review-goal', attemptId: 'att-9', commit: sha('f'), summary: 'Ready for review' });
+  appendEvent(stateDir, { kind: 'goal.escalated', goalId: 'escalated-goal', summary: 'Checks need network access' });
   writeFileSync(join(stateDir, stateFiles.failures), JSON.stringify({ 'parked-goal': { count: 2, reason: 'check failed\ntrace' }, 'retried-goal': { count: 3, reason: 'x' } }));
   writeFileSync(join(stateDir, stateFiles.proposals), JSON.stringify([{ id: 'planner-idea', title: 'New idea', reason: 'needs-human' }]));
   for (const [directory, id] of [[stateFiles.retryRequests, 'retried-goal'], [stateFiles.dismissed, 'dismissed-goal'], [stateFiles.escalations, 'escalated-goal']]) {
@@ -153,7 +153,7 @@ function checkScenario(root: string): void {
   assert.equal(running.providers.find(provider => provider.name === 'beta')?.backingOff, true);
   assert.deepEqual(running.needsYou.map(item => item.kind), ['approval', 'escalated', 'needs-human', 'parked', 'invalid-goal']);
   assert.equal(running.needsYouOverflow, 1, 'the paused reminder overflows the cap of five');
-  assert.equal(running.needsYou[0].command, `maxxing approve review-goal --attempt att-9 --commit ${sha('f')}`);
+  assert.equal(running.needsYou[0].command, `maxxing approve STATE review-goal --attempt att-9 --commit ${sha('f')}`);
   assert.equal(running.needsYou[3].summary, 'parked-goal parked: check failed');
 
   const stale = buildOperatorStatus({ target: repo, stateDir, goalsSource: goals, now, isAlive: dead, needsYouLimit: 20 });
@@ -185,18 +185,18 @@ function checkScenario(root: string): void {
 async function checkFollow(root: string): Promise<void> {
   const stateDir = join(root, 'follow');
   mkdirSync(stateDir);
-  appendEvent(stateDir, { kind: 'landed', summary: 'before follow' });
+  appendEvent(stateDir, { kind: 'goal.landed', summary: 'before follow' });
   const seen: string[] = [];
   const controller = new AbortController();
-  const done = followEvents(stateDir, { kind: ['landed', 'escalated'], intervalMs: 10, signal: controller.signal, onEvent: event => seen.push(event.summary) });
+  const done = followEvents(stateDir, { kind: ['goal.landed', 'goal.escalated'], intervalMs: 10, signal: controller.signal, onEvent: event => seen.push(event.summary) });
   const wait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
   const until = async (count: number): Promise<void> => {
     for (let i = 0; i < 200 && seen.length < count; i++) await wait(10);
   };
-  appendEvent(stateDir, { kind: 'landed', summary: 'one' });
-  appendEvent(stateDir, { kind: 'attempt-failed', summary: 'filtered' });
+  appendEvent(stateDir, { kind: 'goal.landed', summary: 'one' });
+  appendEvent(stateDir, { kind: 'attempt.failed', summary: 'filtered' });
   const path = join(stateDir, stateFiles.events);
-  appendFileSync(path, '{"version":1,"ts":"2026-01-01T00:00:00Z","kind":"escalated","summ');
+  appendFileSync(path, '{"version":1,"ts":"2026-01-01T00:00:00Z","kind":"goal.escalated","summ');
   await until(1);
   await wait(30);
   assert.deepEqual(seen, ['one'], 'partial lines wait for their newline');
@@ -204,12 +204,12 @@ async function checkFollow(root: string): Promise<void> {
   await until(2);
   truncateSync(path, 0);
   await wait(30);
-  appendEvent(stateDir, { kind: 'landed', summary: 'after truncate' });
+  appendEvent(stateDir, { kind: 'goal.landed', summary: 'after truncate' });
   await until(3);
   controller.abort();
   await done;
   assert.deepEqual(seen, ['one', 'two', 'after truncate']);
-  assert.deepEqual(readEvents(stateDir, { kind: 'landed', limit: 1 }).map(event => event.summary), ['after truncate']);
+  assert.deepEqual(readEvents(stateDir, { kind: 'goal.landed', limit: 1 }).map(event => event.summary), ['after truncate']);
 }
 
 function checkStory(root: string): void {
@@ -221,9 +221,9 @@ function checkStory(root: string): void {
   const landings = [6, 5, 4, 3, 2, 1].map(index => landing(index, index === 1 ? [{ path: 'README.md', added: 4, deleted: 0 }] : churn));
   const history: LandingHistory = { branch: 'main', tip: landings[0].commit, landings, rolledBack: [sha('9')], truncated: false };
   const events: EventRecord[] = [
-    { version: 1, ts: '2026-01-07T00:00:00Z', kind: 'landed', commit: landings[0].commit, firstTry: false, summary: 'x' },
-    { version: 1, ts: '2026-01-06T00:00:00Z', kind: 'landed', commit: landings[1].commit, firstTry: true, summary: 'x' },
-    ...Array.from({ length: 10 }, (_, index): EventRecord => ({ version: 1, ts: `2026-01-0${3 + (index % 4)}T00:00:00Z`, kind: 'attempt-failed',
+    { version: 1, ts: '2026-01-07T00:00:00Z', kind: 'goal.landed', commit: landings[0].commit, firstTry: false, summary: 'x' },
+    { version: 1, ts: '2026-01-06T00:00:00Z', kind: 'goal.landed', commit: landings[1].commit, firstTry: true, summary: 'x' },
+    ...Array.from({ length: 10 }, (_, index): EventRecord => ({ version: 1, ts: `2026-01-0${3 + (index % 4)}T00:00:00Z`, kind: 'attempt.failed',
       goalId: `goal-${index % 2}`, category: index < 7 ? 'check-failed' : 'timeout', summary: `Check failed at ${sha('c')} after ${index}s` })),
   ];
   const goals = loadStatusGoals(join(root, 'repo', 'maxxing', 'goals'));

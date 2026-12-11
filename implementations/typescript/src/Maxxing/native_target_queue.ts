@@ -1,15 +1,17 @@
 import { isUtf8 } from 'node:buffer';
 import { spawnSync, type SpawnSyncOptions } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, realpathSync, rmSync, symlinkSync, type BigIntStats } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CommandStalledError, runCommand } from './native_command.ts';
-import { parseJson, planEdits } from './native_contracts.ts';
+import { parseJson, planEdits, targetGoalHash } from './native_contracts.ts';
 import type { Connectivity } from './native_connectivity.ts';
 import { canRepairCandidate, classifyFailure, EngineFailure, goalAttempts, strategyInstruction, type AttemptState } from './native_failures.ts';
 import { pinTargetGit } from './native_git.ts';
+import { loadQueueSteering, readGoalSource } from './native_goal_source.ts';
 import { runInference } from './native_inference.ts';
+import { splitLoopManifest } from './native_loop.ts';
+import { needsApproval, openOperatorGate, workerSteering, type GoalExecution } from './native_operator_gate.ts';
 import { chooseProposal } from './native_queue.ts';
 import { guardRepair } from './native_repair.ts';
 import { reviewRequestLimit, reviewVerdict, reviewWithRetry } from './native_review.ts';
@@ -350,30 +352,52 @@ export async function checkTargetTipHealth(store: string, state: string, setting
   return results.every(commandPassed);
 }
 
-export function targetTrailers(goal: TargetGoal): Trailers {
+export function targetTrailers(goal: TargetGoal, hash = targetGoalHash(goal)): Trailers {
   return {
     'Goal-Id': goal.id,
-    'Contract-Hash': createHash('sha256').update(JSON.stringify(goal)).digest('hex'),
+    'Contract-Hash': hash,
     'Ambition-Id': goal.ambitionId,
   };
 }
 
 export async function runTargetQueue(repository: string, statePath: string, manifest: string, settingsPath: string,
-  overrides: Partial<Steps> = {}, managedByLoop = false): Promise<void> {
+  overrides: Partial<Steps> = {}, execution?: GoalExecution): Promise<void> {
   const steps = { ...defaults, ...overrides };
   const settings = steps.parseSettings(steps.read(settingsPath));
   requireThat(settings.landing !== 'pr', 'Target landing mode pr is not supported');
-  const queue = steps.parseQueue(steps.read(manifest), settings);
+  const source = !execution && lstatSync(manifest, { throwIfNoEntry: false })?.isDirectory() ? readGoalSource(manifest, steps.read, true) : undefined;
+  const markdown = source?.markdown;
+  const steeringConfig = execution?.steering ?? source?.steering ?? (!execution ? loadQueueSteering(manifest) : undefined);
+  const queue = steps.parseQueue(source ? Buffer.from(JSON.stringify(splitLoopManifest(source.input).queue)) : steps.read(manifest), settings);
   const { store, stateDir } = steps.storage(repository, statePath);
   await steps.state(stateDir, async state => {
-    if (!managedByLoop) state.events?.emit({ kind: 'engine.started', summary: 'Native target queue started' });
+    if (!execution) state.events?.emit({ kind: 'engine.started', summary: 'Native target queue started' });
+    const control = execution?.control ?? (state.events && openOperatorGate(stateDir, state.events));
     const infer: typeof runInference = (route, prompt) => state.connectivity
       ? state.connectivity.call(route, () => steps.infer(route, prompt)) : steps.infer(route, prompt);
-    for (const goal of queue.goals) {
+    const pending = [...queue.goals];
+    const landed = new Set<string>();
+    while (pending.length) {
+      const boundary = control?.boundary();
+      if (boundary?.stop) {
+        if (execution) throw new EngineFailure('interrupted', 'Operator stopped goal dispatch');
+        return;
+      }
+      const index = pending.findIndex(goal => (markdown?.get(goal.id)?.dependsOn ?? []).every(id => landed.has(id)));
+      if (index < 0) throw new Error('Queue has goals blocked by unfinished prerequisites');
+      const [goal] = pending.splice(index, 1);
+      if (boundary?.dismissed.has(goal.id)) {
+        if (execution) throw new EngineFailure('interrupted', 'Operator dismissed the goal');
+        continue;
+      }
+      const metadata = execution?.markdown ?? markdown?.get(goal.id);
+      const steering = workerSteering({ steering: steeringConfig, markdown: metadata });
+      const guidance = execution ? execution.guidance : control?.retry(goal.id);
       const git = await steps.pin(store, path => pathAllowed(settings, path));
       const goalJson = JSON.stringify(goal);
-      const trailers = targetTrailers(goal);
-      if (await git.completed(trailers)) continue;
+      const trailers = targetTrailers(goal, metadata?.contractHash);
+      if (await git.completed(trailers)) { landed.add(goal.id); continue; }
+      const approval = needsApproval(goal.editableFiles, goal.approval, steeringConfig);
       const repair = guardRepair(state.repair, git.commit, trailers['Contract-Hash'], settings);
       const attempts = goalAttempts(state, goal.id, trailers['Contract-Hash'], git.commit);
 
@@ -403,7 +427,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
       async function runCandidate(round: number) {
         candidateTree = undefined;
         const buildRequest = () => ({ goal: goal.id, contract: bounded(goalJson, 'Goal'),
-          diagnostic: diagnostic ?? attempts.diagnostic() });
+          diagnostic: diagnostic ?? attempts.diagnostic(), operatorGuidance: guidance, steering });
         const { attempt, edits } = workspaceMode ? await (async () => {
           state.connectivity?.assertAvailable(queue.copilotBuilder);
           const attempt = await state.newAttempt();
@@ -450,7 +474,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         }
         const diff = recordedDiff ?? await git.diff(tree);
         if (!recordedDiff) await attempt.write('candidate.diff', diff);
-        const request = steps.reviewPrompt(goalJson, git.commit, tree, diff, evidence('checks', checks, true));
+        const request = steps.reviewPrompt(steering ? JSON.stringify({ contract: goal, steering }) : goalJson, git.commit, tree, diff, evidence('checks', checks, true));
         requireThat(Buffer.byteLength(request) <= reviewRequestLimit, 'Review evidence exceeds the reviewer limit');
         attempts.current()?.phase('reviewing', queue.copilotReviewer);
         const verdict = await reviewWithRetry(request, async (prompt, receipt) => {
@@ -466,6 +490,13 @@ export async function runTargetQueue(repository: string, statePath: string, mani
           throw new EngineFailure('review-rejected', `Review rejected: ${JSON.stringify(verdict.reason)}`);
         }
 
+        const message = `Apply target goal ${goal.id}\n\nGoal-Id: ${goal.id}\nContract-Hash: ${trailers['Contract-Hash']}\nAttempt-Id: ${attempt.id}\nAmbition-Id: ${goal.ambitionId}\n`;
+        let candidate: string | undefined;
+        if (approval) {
+          if (!control) throw new Error('Approval requires an operator state directory');
+          candidate = await git.candidateCommit(tree, message);
+          await control.approve(goal.id, attempt.id, candidate, attempts.current());
+        }
         attempts.current()?.phase('health-checking');
         const health = await verify('health', tree, attempt);
         const healthy = health.every(commandPassed);
@@ -474,21 +505,25 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         if (stalled === 'hung' || stalled === 'livelock' || stalled === 'timeout') throw new CommandStalledError(stalled);
         if (!healthy) throw new EngineFailure('health-failed', 'Target health rejected the candidate');
         attempts.current()?.phase('landing');
-        const message = `Apply target goal ${goal.id}\n\nGoal-Id: ${goal.id}\nContract-Hash: ${trailers['Contract-Hash']}\nAttempt-Id: ${attempt.id}\nAmbition-Id: ${goal.ambitionId}\n`;
-        const commit = await git.candidateCommit(tree, message);
+        const commit = candidate ?? await git.candidateCommit(tree, message);
         await git.compareAndSwap(git.commit, commit);
         attempts.succeed(commit);
       }
       for (let round = 0; ; round++) {
+        if (round !== 0) {
+          const next = control?.boundary();
+          if (next?.stop || next?.dismissed.has(goal.id)) throw new EngineFailure('interrupted', 'Operator stopped the next attempt');
+        }
         try {
           await runCandidate(round);
+          landed.add(goal.id);
           break;
         } catch (error) {
           let failure = error;
           try { attempts.fail(error, candidateTree); } catch (recorded) { failure = recorded; }
           const category = classifyFailure(failure);
           if (queue.retryFailedCandidate && round === 0 && canRepairCandidate(category)) continue;
-          if (!managedByLoop && category === 'oscillation') state.history?.escalate(goal.id, trailers['Contract-Hash'], category);
+          if (!execution && category === 'oscillation') state.history?.escalate(goal.id, trailers['Contract-Hash'], category);
           throw failure;
         }
       }

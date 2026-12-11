@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { TextDecoder } from 'node:util';
-import { parseJson } from './native_contracts.ts';
+import { parseJson, readGoalApproval } from './native_contracts.ts';
 import type { Goal, Queue, Route } from './native_contracts.ts';
 import { pathAllowed } from './native_target.ts';
 import type { TargetSettings } from './native_target.ts';
@@ -65,7 +65,8 @@ function route<P extends 'openai' | 'copilot' | 'claude'>(input: unknown, provid
 
 export function parseTargetGoal(input: unknown, settings: TargetSettings,
   pathRules: TargetSettings = { ...settings, editable: ['**'], protected: [] }): TargetGoal {
-  const fields = object(input, ['id', 'ambitionId', 'title', 'body', 'editableFiles', 'contextFiles', 'checks']);
+  const fields = object(input, ['id', 'ambitionId', 'title', 'body', 'editableFiles', 'contextFiles', 'checks'], ['approval']);
+  const approval = readGoalApproval(fields.approval);
   const seen = new Set<string>();
 
   function paths(input: unknown, editable: boolean): readonly string[] {
@@ -85,6 +86,7 @@ export function parseTargetGoal(input: unknown, settings: TargetSettings,
     ambitionId: identifier(fields.ambitionId, 'ambitionId'),
     title: text(fields.title, 512, 'title'),
     body: text(fields.body, 64 * 1024, 'body'),
+    ...(approval ? { approval } : {}),
     editableFiles: paths(fields.editableFiles, true),
     contextFiles: paths(fields.contextFiles, false),
     checks: Object.freeze(array(fields.checks, 1, 32, 'check').map(input => {

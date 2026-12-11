@@ -32,8 +32,11 @@ export type Steering = Readonly<{
 }>;
 
 export const configFileName = 'maxxing.json';
+const modernConfig = '.maxxing/config.json';
+const modernDefaults = { goalsDir: '.maxxing/goals', ambition: '.maxxing/ambition.md', hills: '.maxxing/hills.md', constraints: '.maxxing/constraints.md' };
 export const defaultProtectedPaths: readonly string[] = Object.freeze([
   'maxxing.json', 'maxxing/ambition.md', 'maxxing/hills.md', 'maxxing/constraints.md', 'AGENTS.md', 'AMBITION.md',
+  '.maxxing/config.json', '.maxxing/ambition.md', '.maxxing/hills.md', '.maxxing/constraints.md',
 ]);
 export const landingModes: readonly LandingMode[] = Object.freeze(['land', 'pr', 'human', 'off']);
 const defaults = Object.freeze({
@@ -48,6 +51,7 @@ function invalidConfig(detail: string): never {
 }
 
 function landingMode(value: unknown, label: string): LandingMode {
+  if (value === 'approve') return 'human';
   if (typeof value !== 'string' || !landingModes.includes(value as LandingMode)) invalidConfig(`${label} must be one of ${landingModes.join(', ')}`);
   return value as LandingMode;
 }
@@ -137,17 +141,20 @@ export function computeSteeringHash(parts: Readonly<{ ambition?: string; hills?:
 }
 
 export function loadSteering(root: string): Steering {
-  const configAbsolute = resolveRepoPath(root, configFileName);
+  const modern = [modernConfig, ...Object.values(modernDefaults)].some(path => resolveRepoPath(root, path) !== undefined);
+  const configPath = modern ? modernConfig : configFileName;
+  const configAbsolute = resolveRepoPath(root, configPath);
   let raw: unknown;
   if (configAbsolute !== undefined) {
     const text = readTextFile(configAbsolute, maxConfigBytes);
     try {
       raw = JSON.parse(text ?? '');
     } catch (error) {
-      throw new Error(`Invalid ${configFileName}: malformed JSON`, { cause: error });
+      throw new Error(`Invalid ${configPath}: malformed JSON`, { cause: error });
     }
   }
-  const config = parseSteeringConfig(raw);
+  if (raw !== undefined && !isRecord(raw)) invalidConfig('expected a JSON object');
+  const config = parseSteeringConfig(modern ? { ...modernDefaults, ...raw } : raw);
   const ambition = readDoc(root, config.ambition);
   const hills = readDoc(root, config.hills);
   const constraints = readDoc(root, config.constraints);
@@ -211,12 +218,13 @@ export function hillSection(hills: string | undefined, hill: string): string | u
 export function buildWorkerSteeringBlock(steering: Steering, options: Readonly<{ hill?: string; maxBytes?: number }> = {}): string {
   const limit = options.maxBytes ?? 8 * 1024;
   const sections: string[] = [];
-  if (steering.constraints?.text) sections.push(`## Constraints\n\n${clip(steering.constraints.text, Math.floor(limit * 0.6))}`);
+  if (steering.ambition?.text) sections.push(`## Ambition\n\n${clip(steering.ambition.text, Math.floor(limit * 0.2))}`);
+  if (steering.constraints?.text) sections.push(`## Constraints\n\n${clip(steering.constraints.text, Math.floor(limit * 0.4))}`);
   if (options.hill) {
     const section = hillSection(steering.hills?.text, options.hill);
     sections.push(section ? `## Active hill\n\n${clip(section, Math.floor(limit * 0.3))}` : `## Active hill\n\n${clip(options.hill, 256)}`);
-  }
-  sections.push(`## Protected paths\n\nDo not edit: ${steering.protectedPaths.join(', ')}`);
+  } else if (steering.hills?.text) sections.push(`## Hills\n\n${clip(steering.hills.text, Math.floor(limit * 0.3))}`);
+  sections.push(`## Protected paths\n\nDo not edit outside your authorized paths. Changes to these paths require operator approval: ${steering.protectedPaths.join(', ')}`);
   return clip(`# Repository steering\n\n${sections.join('\n\n')}`, limit);
 }
 

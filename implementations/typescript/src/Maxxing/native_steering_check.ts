@@ -59,7 +59,7 @@ function checkLoading(root: string): void {
   assert.match(worker, /Never add dependencies/);
   assert.match(worker, /Checks under 2s/);
   assert.doesNotMatch(worker, /Explain everything/);
-  assert.match(worker, /Do not edit: .*maxxing\.json/);
+  assert.match(worker, /require operator approval: .*maxxing\.json/);
   assert.ok(Buffer.byteLength(buildWorkerSteeringBlock(steering, { maxBytes: 200 })) <= 200);
 
   const planner = buildPlannerSteeringBlock(steering, { recentLandings: ['abc123 Add cache'], friction: [{ id: 'slow-test', reason: 'timed out\ntwice' }] });

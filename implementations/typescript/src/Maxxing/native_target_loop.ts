@@ -1,10 +1,11 @@
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { parseJson } from './native_contracts.ts';
 import { EngineFailure } from './native_failures.ts';
 import { pinTargetGit } from './native_git.ts';
+import { readGoalSource } from './native_goal_source.ts';
 import { runInference } from './native_inference.ts';
 import { parseFailures, readPlannerTree, recordFailure, repositoryLoopState, runLoop, singleGoalManifest, splitLoopManifest, type PlannerIO } from './native_loop.ts';
+import { openOperatorGate } from './native_operator_gate.ts';
 import { recoverBrokenLanding, RollbackApplied } from './native_rollback.ts';
 import { withQueueState } from './native_state.ts';
 import { parseTargetSettings, pathAllowed } from './native_target.ts';
@@ -13,7 +14,8 @@ import { checkTargetTipHealth, readTargetDocument, runTargetQueue, targetTrailer
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-export async function runTargetLoop(repository: string, state: string, manifest: string, settingsPath: string): Promise<number> {
+export async function runTargetLoop(repository: string, state: string, manifest: string, settingsPath: string, signal?: AbortSignal,
+  infer: typeof runInference = runInference): Promise<number> {
   const store = realpathSync.native(resolve(repository));
   const stateDir = checkTargetStoragePaths(store, state);
   const settingsBytes = readTargetDocument(settingsPath);
@@ -21,8 +23,8 @@ export async function runTargetLoop(repository: string, state: string, manifest:
   if (settings.landing !== 'local' || settings.branch !== 'main') {
     throw new Error('Target loop requires local landing on main');
   }
-  const manifestBytes = readTargetDocument(manifest);
-  const decoded = splitLoopManifest(parseJson(decoder.decode(manifestBytes)));
+  const source = readGoalSource(manifest, readTargetDocument, true);
+  const decoded = splitLoopManifest(source.input);
   const { goals, queue, objective, regressionChecks } = decoded;
   if (regressionChecks !== undefined) throw new Error('Target regression checks belong in the settings file');
   const parsed = parseTargetQueue(Buffer.from(JSON.stringify(queue)), settings, objective !== undefined);
@@ -33,6 +35,7 @@ export async function runTargetLoop(repository: string, state: string, manifest:
     Buffer.from(singleGoalManifest(admitted === undefined ? queue : { ...queue, goals: [admitted] }, id));
   const result = await withQueueState(stateDir, async lease => {
     lease.events.emit({ kind: 'engine.started', summary: 'Native target loop started' });
+    const operator = openOperatorGate(stateDir, lease.events, signal);
     const planner: PlannerIO | undefined = objective === undefined ? undefined : {
       ...files,
       objective,
@@ -40,11 +43,16 @@ export async function runTargetLoop(repository: string, state: string, manifest:
       manifestGoals: [],
       ambitionId: parsed.goals[0]?.ambitionId ?? 'target-objective',
       target: { scope, checks: settings.checks },
+      steering: source.steering,
       readTip: async () => (await pin()).commit,
       readTree: request => readPlannerTree(store, request),
-      readObjective: () => readTargetDocument(manifest).equals(manifestBytes) &&
-        readTargetDocument(settingsPath).equals(settingsBytes) ? objective : undefined,
-      infer: (route, prompt) => lease.connectivity.call(route, () => runInference(route, prompt)),
+      readObjective: () => {
+        const current = readGoalSource(manifest, readTargetDocument, true);
+        return JSON.stringify(current.input) === JSON.stringify(source.input) &&
+          current.steering?.steeringHash === source.steering?.steeringHash &&
+          readTargetDocument(settingsPath).equals(settingsBytes) ? objective : undefined;
+      },
+      infer: (route, prompt) => lease.connectivity.call(route, () => infer(route, prompt)),
       now: Date.now,
     };
     let healthyTip: string | undefined;
@@ -73,21 +81,22 @@ export async function runTargetLoop(repository: string, state: string, manifest:
           const landed = new Set<string>();
           for (const id of ids) {
             const [goal] = parseTargetQueue(manifestFor(id, admitted.get(id)), settings).goals;
-            if (await git.completed(targetTrailers(goal))) landed.add(id);
+            if (await git.completed(targetTrailers(goal, source.markdown.get(id)?.contractHash))) landed.add(id);
           }
           return landed;
         },
-        async runGoal(id, admitted) {
+        async runGoal(id, admitted, guidance) {
           const goalManifest = manifestFor(id, admitted);
           await runTargetQueue(store, stateDir, manifest, settingsPath, {
             read: path => path === settingsPath ? settingsBytes : goalManifest,
             state: (_directory, use) => use(lease),
-          }, true);
+            infer,
+          }, { control: operator, steering: source.steering, markdown: source.markdown.get(id), guidance });
         },
         reportFailure(id, error) {
           console.error(`Goal ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
         },
-      }, planner, files, lease);
+      }, planner, files, lease, operator, id => source.markdown.get(id)?.maxAttempts ?? 2);
     } catch (error) {
       if (!(error instanceof RollbackApplied)) throw error;
       console.error(error.message);

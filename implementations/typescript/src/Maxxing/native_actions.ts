@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, constants, lstatSync, openSync, readdirSync, renameSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  appendEvent, assertGoalId, ensurePrivateDirectory, eventKinds, hasCode, isCommitId, isGoalId, isRecord, isToken,
+  appendEvent, assertGoalId, ensurePrivateDirectory, hasCode, isCommitId, isGoalId, isRecord, isToken,
   pendingApprovals, readEvents, readJsonFile, readTextFile, removeFile, requireDirectory, sanitizeText, stateFiles, writeJsonAtomic,
 } from './native_operator_state.ts';
 import type { PendingApproval } from './native_operator_state.ts';
@@ -10,7 +10,7 @@ import type { PendingApproval } from './native_operator_state.ts';
 // Operator actions only write small state files. A running engine picks them up on its next tick through
 // consumePendingActions, so no action ever waits on or blocks the engine.
 export type PauseRecord = Readonly<{ pausedAt: string; reason?: string }>;
-export type DrainRecord = Readonly<{ requestedAt: string }>;
+export type DrainRecord = Readonly<{ requestedAt: string; reason?: string }>;
 export type RetryRequest = Readonly<{ goalId: string; requestedAt: string; guidance?: string; resetBudget: true }>;
 export type DismissRecord = Readonly<{ goalId: string; dismissedAt: string; reason?: string }>;
 export type ApprovalDecision = 'approve' | 'reject';
@@ -55,7 +55,7 @@ export function readDrain(stateDir: string): DrainRecord | undefined {
   const value = readJsonFile(join(stateDir, stateFiles.drain));
   if (value === undefined) return undefined;
   if (!isRecord(value) || typeof value.requestedAt !== 'string') throw new Error('Invalid drain.json');
-  return Object.freeze({ requestedAt: value.requestedAt });
+  return Object.freeze({ requestedAt: value.requestedAt, ...(typeof value.reason === 'string' ? { reason: value.reason } : {}) });
 }
 
 // Idempotent: pausing an already paused engine keeps the original record.
@@ -66,7 +66,7 @@ export function pauseEngine(stateDir: string, reason?: string, options: Clock = 
   const text = bounded(reason, maxReasonBytes);
   const record: PauseRecord = Object.freeze({ pausedAt: timestamp(options), ...(text ? { reason: text } : {}) });
   writeJsonAtomic(join(stateDir, stateFiles.paused), record);
-  appendEvent(stateDir, { kind: eventKinds.operatorPause, summary: text ? `Paused: ${text}` : 'Paused', ts: record.pausedAt });
+  appendEvent(stateDir, { kind: 'action.applied', category: 'pause', summary: 'Pause requested', ts: record.pausedAt });
   return record;
 }
 
@@ -75,18 +75,19 @@ export function resumeEngine(stateDir: string, options: Clock = {}): Readonly<{ 
   requireDirectory(stateDir);
   const paused = removeFile(join(stateDir, stateFiles.paused));
   const drained = removeFile(join(stateDir, stateFiles.drain));
-  if (paused || drained) appendEvent(stateDir, { kind: eventKinds.operatorResume, summary: 'Resumed', ts: timestamp(options) });
+  if (paused || drained) appendEvent(stateDir, { kind: 'action.applied', category: 'resume', summary: 'Resume requested', ts: timestamp(options) });
   return Object.freeze({ resumed: paused || drained });
 }
 
 // Drain lets the active attempt finish and then stops picking new goals.
-export function drainEngine(stateDir: string, options: Clock = {}): DrainRecord {
+export function drainEngine(stateDir: string, reason?: string, options: Clock = {}): DrainRecord {
   requireDirectory(stateDir);
   const existing = readDrain(stateDir);
   if (existing) return existing;
-  const record: DrainRecord = Object.freeze({ requestedAt: timestamp(options) });
+  const text = bounded(reason, maxReasonBytes);
+  const record: DrainRecord = Object.freeze({ requestedAt: timestamp(options), ...(text ? { reason: text } : {}) });
   writeJsonAtomic(join(stateDir, stateFiles.drain), record);
-  appendEvent(stateDir, { kind: eventKinds.operatorDrain, summary: 'Drain requested', ts: record.requestedAt });
+  appendEvent(stateDir, { kind: 'action.applied', category: 'drain', summary: 'Drain requested', ts: record.requestedAt });
   return record;
 }
 
@@ -97,7 +98,7 @@ export function requestGoalRetry(stateDir: string, goalId: string, guidance?: st
   const record: RetryRequest = Object.freeze({ goalId, requestedAt: timestamp(options), ...(text ? { guidance: text } : {}), resetBudget: true });
   writeJsonAtomic(goalFile(stateDir, stateFiles.retryRequests, goalId), record);
   removeFile(goalFile(stateDir, stateFiles.dismissed, goalId));
-  appendEvent(stateDir, { kind: eventKinds.operatorRetry, goalId, summary: text ? `Retry requested with guidance` : 'Retry requested', ts: record.requestedAt });
+  appendEvent(stateDir, { kind: 'action.applied', category: 'retry', goalId, summary: text ? 'Retry requested with guidance' : 'Retry requested', ts: record.requestedAt });
   return record;
 }
 
@@ -108,7 +109,7 @@ export function dismissGoal(stateDir: string, goalId: string, reason?: string, o
   const record: DismissRecord = Object.freeze({ goalId, dismissedAt: timestamp(options), ...(text ? { reason: text } : {}) });
   writeJsonAtomic(goalFile(stateDir, stateFiles.dismissed, goalId), record);
   removeFile(goalFile(stateDir, stateFiles.retryRequests, goalId));
-  appendEvent(stateDir, { kind: eventKinds.operatorDismiss, goalId, summary: text ? `Dismissed: ${text}` : 'Dismissed', ts: record.dismissedAt });
+  appendEvent(stateDir, { kind: 'action.applied', category: 'dismiss', goalId, summary: 'Goal dismissed', ts: record.dismissedAt });
   return record;
 }
 
@@ -138,12 +139,15 @@ export function decideApproval(stateDir: string, goalId: string, input: Approval
     goalId, decision: input.decision, expectedAttemptId: input.expectedAttemptId, expectedCommit: input.expectedCommit,
     ...(feedback ? { feedback } : {}), decidedAt: timestamp(options),
   });
-  writeJsonAtomic(goalFile(stateDir, stateFiles.approvals, goalId), record);
-  if (record.decision === 'reject') appendRejection(stateDir, record);
+  try { writeJsonAtomic(goalFile(stateDir, stateFiles.approvals, goalId), record, true); }
+  catch (error) {
+    if (hasCode(error, 'EEXIST')) throw new StaleApprovalError(`A decision is already recorded for ${goalId}`);
+    throw error;
+  }
   appendEvent(stateDir, {
-    kind: record.decision === 'approve' ? eventKinds.operatorApprove : eventKinds.operatorReject, goalId,
+    kind: 'action.applied', category: record.decision, goalId,
     attemptId: record.expectedAttemptId, commit: record.expectedCommit,
-    summary: record.decision === 'approve' ? 'Approved' : `Rejected${feedback ? `: ${feedback}` : ''}`, ts: record.decidedAt,
+    summary: 'Approval decision submitted', ts: record.decidedAt,
   });
   return record;
 }
@@ -243,7 +247,10 @@ export type PendingActions = Readonly<{
 // Collects operator requests for one engine tick. Retry requests and approvals are consumed; dismissals stay as
 // persistent markers. Approvals apply only when they match the engine's pending attempt and commit exactly; any other
 // approval is stale and discarded. Malformed files are reported and left for a person to inspect.
-export function consumePendingActions(stateDir: string, options: Clock & Readonly<{ pendingApprovals?: ReadonlyMap<string, PendingApproval> }> = {}): PendingActions {
+export function consumePendingActions(stateDir: string, options: Clock & Readonly<{
+  pendingApprovals?: ReadonlyMap<string, PendingApproval>;
+  retryGoal?: string | false;
+}> = {}): PendingActions {
   requireDirectory(stateDir);
   const invalid: InvalidActionFile[] = [];
   const note = (path: string, error: unknown): void => {
@@ -261,12 +268,20 @@ export function consumePendingActions(stateDir: string, options: Clock & Readonl
     draining = readDrain(stateDir);
   } catch (error) {
     note(join(stateDir, stateFiles.drain), error);
+    draining = Object.freeze({ requestedAt: timestamp(options), reason: 'drain.json is malformed' });
   }
 
   const retries: RetryRequest[] = [];
   for (const { goalId, path } of goalEntries(stateDir, stateFiles.retryRequests)) {
     if (!isGoalId(goalId)) {
       note(path, 'invalid goal id in file name');
+      continue;
+    }
+    if (options.retryGoal !== undefined && options.retryGoal !== goalId) {
+      try {
+        const value = readJsonFile(path);
+        if (value !== undefined) retries.push(parseRetryRequest(value, goalId));
+      } catch (error) { note(path, error); }
       continue;
     }
     const claimed = claim(path);
@@ -313,8 +328,9 @@ export function consumePendingActions(stateDir: string, options: Clock & Readonl
     const matches = expected !== undefined && expected.attemptId === record.expectedAttemptId && expected.commit === record.expectedCommit;
     (matches ? approvals : staleApprovals).push(record);
     appendEvent(stateDir, matches
-      ? { kind: eventKinds.approvalDecided, goalId, attemptId: record.expectedAttemptId, commit: record.expectedCommit, outcome: record.decision, summary: `Operator ${record.decision === 'approve' ? 'approved' : 'rejected'} attempt`, ts: timestamp(options) }
-      : { kind: 'approval-stale', goalId, attemptId: record.expectedAttemptId, commit: record.expectedCommit, outcome: record.decision, summary: 'Discarded a stale approval decision', ts: timestamp(options) });
+      ? { kind: 'approval.decided', goalId, attemptId: record.expectedAttemptId, commit: record.expectedCommit, outcome: record.decision, summary: `Operator ${record.decision === 'approve' ? 'approved' : 'rejected'} attempt`, ts: timestamp(options) }
+      : { kind: 'approval.stale', goalId, attemptId: record.expectedAttemptId, commit: record.expectedCommit, outcome: record.decision, summary: 'Discarded a stale approval decision', ts: timestamp(options) });
+    if (matches && record.decision === 'reject') appendRejection(stateDir, record);
   }
 
   return Object.freeze({

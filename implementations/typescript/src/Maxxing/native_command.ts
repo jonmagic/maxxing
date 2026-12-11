@@ -143,17 +143,23 @@ async function confirmGroupGone(
   graceMs = 1000,
 ): Promise<void> {
   const deadline = now() + graceMs;
+  let denied: unknown;
   while (now() < deadline) {
     try {
       probe();
     } catch (error) {
-      if (!hasCode(error, 'ESRCH')) throw error;
-      if (now() < deadline) return;
-      break;
+      if (hasCode(error, 'ESRCH')) {
+        if (now() < deadline) return;
+        break;
+      }
+      if (!hasCode(error, 'EPERM')) throw error;
+      // A denied signal-0 probe does not establish absence; keep waiting for ESRCH.
+      denied = error;
     }
     const remaining = deadline - now();
     if (remaining > 0) await wait(Math.min(10, remaining));
   }
+  if (denied) throw new Error('Could not confirm owned process group cleanup within grace period (kill EPERM)', { cause: denied });
   throw new Error('Could not confirm owned process group cleanup within grace period');
 }
 
@@ -442,6 +448,12 @@ export async function validateCommandFixture(): Promise<void> {
   await confirmGroupGone(() => { if (++probes === 2) throw absent; }, now, wait);
   assert.equal(probes, 2);
   await assert.rejects(confirmGroupGone(() => {}, now, wait), /within grace/);
+  const denied = Object.assign(new Error('probe denied'), { code: 'EPERM' });
+  clock = 0;
+  probes = 0;
+  await confirmGroupGone(() => { throw ++probes === 1 ? denied : absent; }, now, wait);
+  assert.equal(probes, 2);
+  await assert.rejects(confirmGroupGone(() => { throw denied; }, now, wait), /within grace period \(kill EPERM\)/);
   clock = 0;
   probes = 0;
   await assert.rejects(confirmGroupGone(() => {

@@ -16,7 +16,7 @@ export type MarkdownGoalInput = Readonly<{
   priority?: number;
   dependsOn?: readonly string[];
   maxAttempts?: number;
-  approval?: ApprovalMode;
+  approval?: ApprovalMode | 'required';
   hill?: string;
   network?: boolean;
   paths?: readonly string[];
@@ -242,7 +242,7 @@ function firstHeading(body: string): string | undefined {
 // is excluded so reprioritizing or reordering goals never invalidates running or landed work.
 export function markdownContractHash(goal: Pick<MarkdownGoalInput, 'id' | 'title' | 'body' | 'approval' | 'paths' | 'checks' | 'metric'>): string {
   const canonical = {
-    approval: goal.approval ?? 'auto',
+    approval: goal.approval === 'required' ? 'human' : goal.approval ?? 'auto',
     body: normalizeBody(goal.body),
     checks: [...(goal.checks ?? [])].map(check => check.trim()),
     id: goal.id,
@@ -263,7 +263,7 @@ export function normalizeMarkdownGoal(input: MarkdownGoalInput, file: string): M
   if (maxAttempts !== undefined && (typeof maxAttempts !== 'number' || !Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100)) {
     fail('maxAttempts must be an integer from 1 to 100');
   }
-  const approval = input.approval ?? 'auto';
+  const approval = input.approval === 'required' ? 'human' : input.approval ?? 'auto';
   if (approval !== 'auto' && approval !== 'human') fail('approval must be "auto" or "human"');
   const network = input.network ?? false;
   if (typeof network !== 'boolean') fail('network must be true or false');

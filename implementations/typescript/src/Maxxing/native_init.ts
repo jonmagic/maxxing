@@ -15,7 +15,7 @@ export type InitResult = Readonly<{
 }>;
 
 const maxManifestBytes = 256 * 1024;
-const exampleGoalFile = 'maxxing/goals/example-readme-section.md';
+const exampleGoalFile = '.maxxing/goals/example-readme-section.md';
 
 function present(root: string, name: string): boolean {
   return lstatSync(join(root, name), { throwIfNoEntry: false })?.isFile() === true;
@@ -107,12 +107,12 @@ function writeNew(root: string, path: string, text: string, created: string[], s
 }
 
 // Creates one directory level at a time and refuses symlinks, so init never writes outside the target repository.
-function ensureDirectory(root: string, path: string): void {
+function ensureDirectory(root: string, path: string, mode = 0o755): void {
   const absolute = join(root, path);
   const info = lstatSync(absolute, { throwIfNoEntry: false });
   if (info?.isSymbolicLink()) throw new Error(`Refusing to initialize through symlinked directory ${path}`);
   if (info && !info.isDirectory()) throw new Error(`Expected ${path} to be a directory`);
-  if (!info) mkdirSync(absolute, { mode: 0o755 });
+  if (!info) mkdirSync(absolute, { mode });
 }
 
 const ambitionTemplate = (ambition?: string): string => `# Ambition
@@ -124,7 +124,7 @@ const constraintsTemplate = `# Constraints
 
 - Keep changes small, focused, and covered by the existing checks.
 - Do not add dependencies without a goal that asks for them.
-- Do not edit steering files (maxxing.json, maxxing/*.md, AGENTS.md).
+- Changes to steering files (.maxxing/config.json, .maxxing/*.md, AGENTS.md) need operator approval.
 `;
 
 // The example's check prints nothing on success, so its expected stdout is empty and it passes on any platform with grep.
@@ -148,14 +148,16 @@ export function initRepository(targetDir: string, options: InitOptions = {}): In
   const updated: string[] = [];
   const gitignore = lstatSync(join(targetDir, '.gitignore'), { throwIfNoEntry: false });
   if (gitignore && !gitignore.isFile()) throw new Error('.gitignore is not a regular file');
-  ensureDirectory(targetDir, 'maxxing');
-  ensureDirectory(targetDir, 'maxxing/goals');
-  const config = { version: 1, goalsDir: 'maxxing/goals', checks: detected.checks, landing: 'land' };
-  writeNew(targetDir, 'maxxing.json', `${JSON.stringify(config, null, 2)}\n`, created, skipped);
-  writeNew(targetDir, 'maxxing/ambition.md', ambitionTemplate(options.ambition), created, skipped);
-  writeNew(targetDir, 'maxxing/constraints.md', constraintsTemplate, created, skipped);
+  ensureDirectory(targetDir, '.maxxing');
+  ensureDirectory(targetDir, '.maxxing/goals');
+  ensureDirectory(targetDir, '.maxxing/state', 0o700);
+  const config = { version: 1, goalsDir: '.maxxing/goals', checks: detected.checks, landing: 'land' };
+  writeNew(targetDir, '.maxxing/config.json', `${JSON.stringify(config, null, 2)}\n`, created, skipped);
+  writeNew(targetDir, '.maxxing/ambition.md', ambitionTemplate(options.ambition), created, skipped);
+  writeNew(targetDir, '.maxxing/hills.md', '# Hills\n\nList the outcomes that would move the project toward its ambition.\n', created, skipped);
+  writeNew(targetDir, '.maxxing/constraints.md', constraintsTemplate, created, skipped);
   if (options.example) writeNew(targetDir, exampleGoalFile, exampleGoal(), created, skipped);
-  else writeNew(targetDir, 'maxxing/goals/.gitkeep', '', created, skipped);
+  else writeNew(targetDir, '.maxxing/goals/.gitkeep', '', created, skipped);
   appendGitignore(targetDir, created, updated);
   return Object.freeze({
     created: Object.freeze(created), skipped: Object.freeze(skipped), updated: Object.freeze(updated),
@@ -168,14 +170,14 @@ function appendGitignore(root: string, created: string[], updated: string[]): vo
   const info = lstatSync(path, { throwIfNoEntry: false });
   if (info && !info.isFile()) throw new Error('.gitignore is not a regular file');
   if (!info) {
-    writeNew(root, '.gitignore', '.maxxing/\n', created, []);
+    writeNew(root, '.gitignore', '/.maxxing/state/\n', created, []);
     return;
   }
   const text = readFileSync(path, 'utf8');
-  if (text.split(/\r?\n/).some(line => ['.maxxing', '.maxxing/', '/.maxxing', '/.maxxing/'].includes(line.trim()))) return;
+  if (text.split(/\r?\n/).includes('/.maxxing/state/')) return;
   const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
   try {
-    writeSync(fd, `${text.length && !text.endsWith('\n') ? '\n' : ''}.maxxing/\n`);
+    writeSync(fd, `${text.length && !text.endsWith('\n') ? '\n' : ''}/.maxxing/state/\n`);
   } finally {
     closeSync(fd);
   }

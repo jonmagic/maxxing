@@ -15,6 +15,7 @@ export type Route<P extends Provider = Provider> = Readonly<{
 type Check = Readonly<{ args: readonly string[]; expectedOutput: string }>;
 
 export type Goal = Readonly<{
+  approval?: 'auto' | 'human';
   id: string;
   ambitionId: string;
   title: string;
@@ -179,16 +180,23 @@ function route<P extends Provider>(input: unknown, provider: P): Route<P> {
   return Object.freeze({ provider, model: text(fields.model, 128, 'model'), effort: text(fields.effort, 64, 'effort') });
 }
 
+export function readGoalApproval(value: unknown): 'auto' | 'human' | undefined {
+  if (value === undefined || value === 'auto' || value === 'human') return value;
+  if (value === 'required') return 'human';
+  return invalid('approval must be auto or required');
+}
+
 function readGoal(input: unknown): Goal {
-  const fields = object(input, ['id', 'ambitionId', 'title', 'body', 'editableFiles', 'contextFiles', 'checks'], ['language']);
+  const fields = object(input, ['id', 'ambitionId', 'title', 'body', 'editableFiles', 'contextFiles', 'checks'], ['language', 'approval']);
   const language = sourceLanguage(fields.language === undefined ? 'typescript' : fields.language);
+  const approval = readGoalApproval(fields.approval);
   const seen = new Set<string>();
   return Object.freeze({
     id: text(fields.id, 128, 'id'),
     ambitionId: text(fields.ambitionId, 128, 'ambitionId'),
     title: text(fields.title, 512, 'title'),
     body: text(fields.body, 64 * 1024, 'body'),
-    language,
+    language, ...(approval ? { approval } : {}),
     editableFiles: paths(language, fields.editableFiles, 1, seen, true),
     contextFiles: paths(language, fields.contextFiles, 0, seen, false),
     checks: Object.freeze(array(fields.checks, 1, 32, 'check').map(input => {
@@ -321,6 +329,14 @@ export function goalHash(goal: Goal): string {
     editableFiles: goal.editableFiles,
     contextFiles: goal.contextFiles,
     checks: goal.checks.map(({ args, expectedOutput }) => ({ args, expectedOutput })),
+  }), 'utf8').digest('hex');
+}
+
+export function targetGoalHash(goal: Omit<Goal, 'language'>): string {
+  const { id, ambitionId, title, body, editableFiles, contextFiles, checks } = goal;
+  return createHash('sha256').update(JSON.stringify({
+    id, ambitionId, title, body, editableFiles, contextFiles,
+    checks: checks.map(({ args, expectedOutput }) => ({ args, expectedOutput })),
   }), 'utf8').digest('hex');
 }
 
