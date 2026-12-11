@@ -1,0 +1,483 @@
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
+import { join } from 'node:path';
+import { landedGoalIds, readLandings } from './native_landings.ts';
+import type { GitRunner, Landing, LandingHistory } from './native_landings.ts';
+import { loadMarkdownGoals, toTargetGoal } from './native_markdown_goals.ts';
+import type { MarkdownGoal } from './native_markdown_goals.ts';
+import {
+  isCommitId, isGoalId, isRecord, parseEventLines, pendingApprovals, readEvents, readJsonFile, stateFiles,
+} from './native_operator_state.ts';
+import type { EventRecord, PendingApproval } from './native_operator_state.ts';
+
+export { readEvents } from './native_operator_state.ts';
+
+// A goal as the operator sees it, whether it came from a Markdown goal file or a JSON manifest entry.
+export type StatusGoal = Readonly<{
+  id: string;
+  title: string;
+  priority: number;
+  dependsOn: readonly string[];
+  contractHashes: readonly string[];
+  approval: 'auto' | 'human';
+  maxAttempts?: number;
+  hill?: string;
+  source: string;
+}>;
+export type InvalidGoalSource = Readonly<{ file: string; id: string; error: string }>;
+export type StatusGoals = Readonly<{ goals: readonly StatusGoal[]; invalid: readonly InvalidGoalSource[]; error?: string }>;
+
+// The legacy engine hashes the JSON of the target goal with this exact key order.
+export function legacyContractHash(goal: Readonly<{ id: string; ambitionId: string; title: string; body: string;
+  editableFiles: readonly string[]; contextFiles: readonly string[]; checks: readonly Readonly<{ args: readonly string[]; expectedOutput: string }>[] }>): string {
+  const canonical = {
+    id: goal.id, ambitionId: goal.ambitionId, title: goal.title, body: goal.body, editableFiles: goal.editableFiles,
+    contextFiles: goal.contextFiles, checks: goal.checks.map(check => ({ args: check.args, expectedOutput: check.expectedOutput })),
+  };
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
+function fromMarkdown(goal: MarkdownGoal): StatusGoal {
+  const hashes = [goal.contractHash];
+  try {
+    hashes.push(legacyContractHash(toTargetGoal(goal)));
+  } catch {
+    // Goals without paths or checks cannot run through the legacy engine, so only the Markdown hash applies.
+  }
+  return Object.freeze({
+    id: goal.id, title: goal.title, priority: goal.priority, dependsOn: goal.dependsOn, contractHashes: Object.freeze(hashes),
+    approval: goal.approval, ...(goal.maxAttempts === undefined ? {} : { maxAttempts: goal.maxAttempts }),
+    ...(goal.hill === undefined ? {} : { hill: goal.hill }), source: goal.file,
+  });
+}
+
+function stringList(value: unknown): string[] | undefined {
+  return Array.isArray(value) && value.every(item => typeof item === 'string') ? value : undefined;
+}
+
+function checkList(value: unknown): { args: string[]; expectedOutput: string }[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const checks = value.map(item => isRecord(item) && stringList(item.args) && typeof item.expectedOutput === 'string'
+    ? { args: item.args as string[], expectedOutput: item.expectedOutput } : undefined);
+  return checks.every(check => check !== undefined) ? checks as { args: string[]; expectedOutput: string }[] : undefined;
+}
+
+// Reads a JSON manifest leniently: status only needs ids, titles, and dependencies, so it never rejects a manifest the
+// engine would accept. Entries without an id are reported as invalid.
+function fromManifest(path: string): StatusGoals {
+  const value = readJsonFile(path, 4 * 1024 * 1024);
+  if (value === undefined) return Object.freeze({ goals: [], invalid: [], error: `goals source not found: ${path}` });
+  const list = Array.isArray(value) ? value : isRecord(value) && Array.isArray(value.goals) ? value.goals : undefined;
+  if (!list) return Object.freeze({ goals: [], invalid: [], error: `manifest has no goals list: ${path}` });
+  const goals: StatusGoal[] = [];
+  const invalid: InvalidGoalSource[] = [];
+  list.forEach((entry, index) => {
+    if (!isRecord(entry) || !isGoalId(entry.id)) {
+      invalid.push(Object.freeze({ file: path, id: `#${index}`, error: 'goal entry needs a valid id' }));
+      return;
+    }
+    const editableFiles = stringList(entry.editableFiles);
+    const contextFiles = stringList(entry.contextFiles) ?? [];
+    const checks = checkList(entry.checks);
+    const hashes = typeof entry.ambitionId === 'string' && typeof entry.title === 'string' && typeof entry.body === 'string' && editableFiles && checks
+      ? [legacyContractHash({ id: entry.id, ambitionId: entry.ambitionId, title: entry.title, body: entry.body, editableFiles, contextFiles, checks })]
+      : [];
+    goals.push(Object.freeze({
+      id: entry.id, title: typeof entry.title === 'string' ? entry.title : entry.id,
+      priority: typeof entry.priority === 'number' ? entry.priority : 0,
+      dependsOn: Object.freeze(stringList(entry.dependsOn) ?? []), contractHashes: Object.freeze(hashes),
+      approval: entry.approval === 'human' ? 'human' : 'auto',
+      ...(typeof entry.maxAttempts === 'number' ? { maxAttempts: entry.maxAttempts } : {}),
+      ...(typeof entry.ambitionId === 'string' ? { hill: entry.ambitionId } : {}), source: path,
+    }));
+  });
+  return Object.freeze({ goals: Object.freeze(goals), invalid: Object.freeze(invalid) });
+}
+
+// Accepts a directory of Markdown goals or a `.json` manifest. Never throws for a missing or unreadable source.
+export function loadStatusGoals(source: string): StatusGoals {
+  try {
+    if (source.endsWith('.json')) return fromManifest(source);
+    const info = lstatSync(source, { throwIfNoEntry: false });
+    if (!info) return Object.freeze({ goals: [], invalid: [], error: `goals source not found: ${source}` });
+    const set = loadMarkdownGoals(source);
+    return Object.freeze({
+      goals: Object.freeze(set.goals.map(fromMarkdown)),
+      invalid: Object.freeze(set.invalid.map(entry => Object.freeze({ file: entry.file, id: entry.id, error: entry.error }))),
+    });
+  } catch (error) {
+    return Object.freeze({ goals: [], invalid: [], error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+export type ActiveAttempt = Readonly<{
+  pid: number;
+  goalId: string;
+  attemptId: string;
+  attemptNumber: number;
+  strategy?: string;
+  phase?: string;
+  provider?: string;
+  model?: string;
+  startedAt: string;
+  updatedAt: string;
+  baseCommit?: string;
+  state: 'running' | 'stale';
+}>;
+
+export type ProcessProbe = (pid: number) => boolean;
+
+// Signal 0 checks for existence without touching the process. EPERM means it exists but belongs to someone else.
+export function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return isRecord(error) && error.code === 'EPERM';
+  }
+}
+
+function optionalString(value: unknown): string | undefined {
+  return typeof value === 'string' && value ? value : undefined;
+}
+
+export function parseActiveAttempt(value: unknown, isAlive: ProcessProbe): ActiveAttempt | undefined {
+  if (!isRecord(value) || value.version !== 1) return undefined;
+  const { pid, goalId, attemptId, attemptNumber, startedAt, updatedAt } = value;
+  if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || !isGoalId(goalId) || typeof attemptId !== 'string' ||
+    typeof startedAt !== 'string' || typeof updatedAt !== 'string') return undefined;
+  const optional = Object.fromEntries((['strategy', 'phase', 'provider', 'model'] as const)
+    .flatMap(key => optionalString(value[key]) ? [[key, value[key]]] : []));
+  return Object.freeze({
+    pid, goalId, attemptId, attemptNumber: typeof attemptNumber === 'number' ? attemptNumber : 1, ...optional, startedAt, updatedAt,
+    ...(isCommitId(value.baseCommit) ? { baseCommit: value.baseCommit } : {}), state: isAlive(pid) ? 'running' : 'stale',
+  });
+}
+
+export type ProviderStatus = Readonly<{
+  name: string;
+  status: 'ok' | 'degraded' | 'down';
+  consecutiveFailures: number;
+  backoffUntil?: string;
+  lastCategory?: string;
+  backingOff: boolean;
+}>;
+
+export function parseProviderHealth(value: unknown, now: Date): ProviderStatus[] {
+  if (!isRecord(value) || !isRecord(value.providers)) return [];
+  return Object.entries(value.providers).sort(([a], [b]) => a.localeCompare(b)).flatMap(([name, entry]) => {
+    if (!isRecord(entry) || (entry.status !== 'ok' && entry.status !== 'degraded' && entry.status !== 'down')) return [];
+    const backoffUntil = optionalString(entry.backoffUntil);
+    const until = backoffUntil ? Date.parse(backoffUntil) : Number.NaN;
+    return [Object.freeze({
+      name, status: entry.status, consecutiveFailures: typeof entry.consecutiveFailures === 'number' ? entry.consecutiveFailures : 0,
+      ...(backoffUntil ? { backoffUntil } : {}), ...(optionalString(entry.lastCategory) ? { lastCategory: entry.lastCategory as string } : {}),
+      backingOff: Number.isFinite(until) && until > now.getTime(),
+    })];
+  });
+}
+
+export type GoalState = 'landed' | 'dismissed' | 'awaiting-approval' | 'escalated' | 'running' | 'parked' | 'blocked' | 'ready';
+export type NeedsYouKind = 'approval' | 'escalated' | 'needs-human' | 'parked' | 'invalid-goal' | 'stale-attempt' | 'paused';
+export type NeedsYouItem = Readonly<{ kind: NeedsYouKind; goalId?: string; summary: string; command: string }>;
+
+// The single place that names operator CLI commands, so status hints and the CLI cannot drift apart.
+export const operatorCommands = Object.freeze({
+  status: () => 'maxxing status',
+  approve: (goalId: string, attemptId: string, commit: string) => `maxxing approve ${goalId} --attempt ${attemptId} --commit ${commit}`,
+  reject: (goalId: string, attemptId: string, commit: string) => `maxxing reject ${goalId} --attempt ${attemptId} --commit ${commit} --feedback "<what to change>"`,
+  retry: (goalId: string) => `maxxing retry ${goalId} --guidance "<hint for the next attempt>"`,
+  dismiss: (goalId: string) => `maxxing dismiss ${goalId}`,
+  pause: () => 'maxxing pause',
+  resume: () => 'maxxing resume',
+  drain: () => 'maxxing drain',
+  run: () => 'maxxing run',
+  events: (kind?: string) => kind ? `maxxing events --follow --kind ${kind}` : 'maxxing events --follow',
+  edit: (file: string) => `$EDITOR ${file}`,
+});
+
+export type OperatorStatus = Readonly<{
+  version: 1;
+  generatedAt: string;
+  git: Readonly<{ branch?: string; tip?: string; error?: string }>;
+  landed: Readonly<{ count: number; firstTry: number; firstTryRate: number | null }>;
+  active?: ActiveAttempt;
+  goals: Readonly<{
+    total: number; landed: number; queued: number; ready: number; blocked: number; running: number; parked: number;
+    escalated: number; dismissed: number; awaitingApproval: number; needsHuman: number; invalid: number;
+  }>;
+  goalStates: Readonly<Record<string, GoalState>>;
+  engine: Readonly<{ paused: boolean; pausedAt?: string; pauseReason?: string; draining: boolean }>;
+  providers: readonly ProviderStatus[];
+  needsYou: readonly NeedsYouItem[];
+  needsYouOverflow: number;
+  warnings: readonly string[];
+}>;
+
+export type OperatorStatusInput = Readonly<{
+  target: string;
+  stateDir: string;
+  goalsSource?: string;
+  goals?: StatusGoals;
+  now?: Date;
+  isAlive?: ProcessProbe;
+  git?: GitRunner;
+  landings?: LandingHistory;
+  needsYouLimit?: number;
+}>;
+
+function listGoalFiles(directory: string, suffix: string): Set<string> {
+  try {
+    return new Set(readdirSync(directory).filter(name => name.endsWith(suffix)).map(name => name.slice(0, -suffix.length)).filter(isGoalId));
+  } catch {
+    return new Set();
+  }
+}
+
+function safeRead<T>(warnings: string[], label: string, read: () => T, fallback: T): T {
+  try {
+    return read();
+  } catch (error) {
+    warnings.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+    return fallback;
+  }
+}
+
+function readFailureCounts(value: unknown): Map<string, Readonly<{ count: number; reason: string }>> {
+  const failures = new Map<string, Readonly<{ count: number; reason: string }>>();
+  if (!isRecord(value)) return failures;
+  for (const [id, entry] of Object.entries(value)) {
+    if (isRecord(entry) && typeof entry.count === 'number') failures.set(id, { count: entry.count, reason: typeof entry.reason === 'string' ? entry.reason : '' });
+  }
+  return failures;
+}
+
+function needsHumanProposals(value: unknown): Readonly<{ id: string; title: string }>[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap(entry => isRecord(entry) && entry.reason === 'needs-human' && typeof entry.id === 'string'
+    ? [{ id: entry.id, title: typeof entry.title === 'string' ? entry.title : entry.id }] : []);
+}
+
+// The default park threshold matches the existing engine, which parks a goal after two failed attempts.
+export const defaultMaxAttempts = 2;
+
+function firstTryCounts(landings: readonly Landing[], events: readonly EventRecord[]): Readonly<{ count: number; firstTry: number; known: number }> {
+  const byCommit = new Map(events.filter(event => event.kind === 'landed' && event.commit).map(event => [event.commit, event.firstTry]));
+  let firstTry = 0;
+  let known = 0;
+  for (const landing of landings) {
+    const value = byCommit.get(landing.commit);
+    if (typeof value !== 'boolean') continue;
+    known++;
+    if (value) firstTry++;
+  }
+  return { count: landings.length, firstTry, known };
+}
+
+// Builds a status snapshot from whatever is present. Every source is optional: a fresh state directory, a missing
+// goals directory, or a broken repository becomes a warning instead of an exception.
+export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus {
+  const now = input.now ?? new Date();
+  const warnings: string[] = [];
+  const { stateDir } = input;
+  const goalSet = input.goals ?? (input.goalsSource ? loadStatusGoals(input.goalsSource) : Object.freeze({ goals: [], invalid: [] }));
+  if (goalSet.error) warnings.push(goalSet.error);
+  const history = input.landings ?? readLandings(input.target, { ...(input.git ? { git: input.git } : {}) });
+  if (history.error) warnings.push(history.error);
+  if (history.truncated) warnings.push('landing history was truncated; older landings are not counted');
+  const events = safeRead(warnings, 'events.jsonl', () => readEvents(stateDir), []);
+  const active = safeRead(warnings, 'active-attempt.json',
+    () => parseActiveAttempt(readJsonFile(join(stateDir, stateFiles.activeAttempt)), input.isAlive ?? processAlive), undefined);
+  const paused = safeRead(warnings, 'paused.json', () => readJsonFile(join(stateDir, stateFiles.paused)), { pausedAt: 'unknown' });
+  const draining = safeRead(warnings, 'drain.json', () => readJsonFile(join(stateDir, stateFiles.drain)) !== undefined, false);
+  const providers = safeRead(warnings, 'provider-health.json', () => parseProviderHealth(readJsonFile(join(stateDir, stateFiles.providerHealth)), now), []);
+  const failures = safeRead(warnings, 'failures.json', () => readFailureCounts(readJsonFile(join(stateDir, stateFiles.failures))), new Map());
+  const proposals = safeRead(warnings, 'proposals.json', () => needsHumanProposals(readJsonFile(join(stateDir, stateFiles.proposals))), []);
+  const retries = listGoalFiles(join(stateDir, stateFiles.retryRequests), '.json');
+  const dismissed = listGoalFiles(join(stateDir, stateFiles.dismissed), '.json');
+  const escalated = listGoalFiles(join(stateDir, stateFiles.escalations), '.json');
+  const approvals = pendingApprovals(events);
+
+  const goals = goalSet.goals;
+  const landedIds = landedGoalIds(history.landings, goals);
+  const known = new Set(goals.map(goal => goal.id));
+  const states: Record<string, GoalState> = {};
+  for (const goal of goals) {
+    const failure = failures.get(goal.id);
+    const parked = failure !== undefined && failure.count >= (goal.maxAttempts ?? defaultMaxAttempts) && !retries.has(goal.id);
+    const blocked = goal.dependsOn.some(dependency => !landedIds.has(dependency) || !known.has(dependency));
+    states[goal.id] = landedIds.has(goal.id) ? 'landed'
+      : dismissed.has(goal.id) ? 'dismissed'
+        : approvals.has(goal.id) ? 'awaiting-approval'
+          : escalated.has(goal.id) && !retries.has(goal.id) ? 'escalated'
+            : active?.state === 'running' && active.goalId === goal.id ? 'running'
+              : parked ? 'parked'
+                : blocked ? 'blocked' : 'ready';
+  }
+  const count = (state: GoalState): number => Object.values(states).filter(value => value === state).length;
+  const awaiting = [...approvals.values()].filter(approval => states[approval.goalId] !== 'landed' && states[approval.goalId] !== 'dismissed');
+  const humanProposals = proposals.filter(proposal => !known.has(proposal.id) && !dismissed.has(proposal.id));
+  const tally = {
+    total: goals.length, landed: count('landed'), ready: count('ready'), blocked: count('blocked'), running: count('running'),
+    parked: count('parked'), escalated: count('escalated'), dismissed: count('dismissed'), awaitingApproval: count('awaiting-approval'),
+    needsHuman: count('awaiting-approval') + count('escalated') + humanProposals.length, invalid: goalSet.invalid.length,
+  };
+
+  const items = needsYouItems({ awaiting, goals, states, failures, humanProposals, invalid: goalSet.invalid, active, paused, events });
+  const limit = input.needsYouLimit ?? 5;
+  const first = firstTryCounts(history.landings, events);
+  return Object.freeze({
+    version: 1,
+    generatedAt: now.toISOString(),
+    git: Object.freeze({ ...(history.branch ? { branch: history.branch } : {}), ...(history.tip ? { tip: history.tip } : {}), ...(history.error ? { error: history.error } : {}) }),
+    landed: Object.freeze({ count: first.count, firstTry: first.firstTry, firstTryRate: first.known ? Math.round(1000 * first.firstTry / first.known) / 10 : null }),
+    ...(active ? { active } : {}),
+    goals: Object.freeze({ ...tally, queued: tally.ready + tally.blocked + tally.running + tally.parked }),
+    goalStates: Object.freeze(states),
+    engine: Object.freeze({
+      paused: paused !== undefined,
+      ...(isRecord(paused) && typeof paused.pausedAt === 'string' ? { pausedAt: paused.pausedAt } : {}),
+      ...(isRecord(paused) && typeof paused.reason === 'string' ? { pauseReason: paused.reason } : {}),
+      draining,
+    }),
+    providers: Object.freeze(providers),
+    needsYou: Object.freeze(items.slice(0, limit)),
+    needsYouOverflow: Math.max(0, items.length - limit),
+    warnings: Object.freeze(warnings),
+  });
+}
+
+type NeedsYouInput = Readonly<{
+  awaiting: readonly PendingApproval[];
+  goals: readonly StatusGoal[];
+  states: Readonly<Record<string, GoalState>>;
+  failures: ReadonlyMap<string, Readonly<{ count: number; reason: string }>>;
+  humanProposals: readonly Readonly<{ id: string; title: string }>[];
+  invalid: readonly InvalidGoalSource[];
+  active: ActiveAttempt | undefined;
+  paused: unknown;
+  events: readonly EventRecord[];
+}>;
+
+// Ordered by what unblocks the most work soonest: reviews first, then stuck goals, then housekeeping.
+function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
+  const items: NeedsYouItem[] = [];
+  for (const approval of [...input.awaiting].sort((a, b) => a.requestedAt.localeCompare(b.requestedAt))) {
+    items.push({ kind: 'approval', goalId: approval.goalId, summary: `Review ${approval.goalId} at ${approval.commit.slice(0, 12)}`,
+      command: operatorCommands.approve(approval.goalId, approval.attemptId, approval.commit) });
+  }
+  const byPriority = [...input.goals].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
+  const lastEscalation = new Map(input.events.filter(event => event.kind === 'escalated' && event.goalId).map(event => [event.goalId, event.summary]));
+  for (const goal of byPriority.filter(goal => input.states[goal.id] === 'escalated')) {
+    items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id) });
+  }
+  for (const proposal of input.humanProposals) {
+    items.push({ kind: 'needs-human', goalId: proposal.id, summary: `Planner proposal needs review: ${proposal.title}`, command: operatorCommands.dismiss(proposal.id) });
+  }
+  for (const goal of byPriority.filter(goal => input.states[goal.id] === 'parked')) {
+    const reason = input.failures.get(goal.id)?.reason;
+    items.push({ kind: 'parked', goalId: goal.id, summary: `${goal.id} parked${reason ? `: ${reason.split('\n')[0].slice(0, 160)}` : ''}`, command: operatorCommands.retry(goal.id) });
+  }
+  for (const entry of input.invalid) {
+    items.push({ kind: 'invalid-goal', goalId: entry.id, summary: `Fix ${entry.file}: ${entry.error}`, command: operatorCommands.edit(entry.file) });
+  }
+  if (input.active?.state === 'stale') {
+    items.push({ kind: 'stale-attempt', goalId: input.active.goalId, summary: `Engine process ${input.active.pid} for ${input.active.goalId} is not running`, command: operatorCommands.run() });
+  }
+  if (input.paused !== undefined) {
+    const reason = isRecord(input.paused) && typeof input.paused.reason === 'string' ? `: ${input.paused.reason}` : '';
+    items.push({ kind: 'paused', summary: `Engine is paused${reason}`, command: operatorCommands.resume() });
+  }
+  return items.map(item => Object.freeze(item));
+}
+
+function plural(count: number, word: string): string {
+  return `${count} ${word}`;
+}
+
+export function formatOperatorStatus(status: OperatorStatus): string {
+  const lines: string[] = [];
+  const rate = status.landed.firstTryRate === null ? '' : ` (${status.landed.firstTryRate}% first-try)`;
+  const goals = status.goals;
+  lines.push(`Landed ${status.landed.count}${rate}. Running ${goals.running}, ready ${goals.ready}, blocked ${goals.blocked}, ` +
+    `parked ${goals.parked}, needs you ${status.needsYou.length + status.needsYouOverflow}.`);
+  const branch = status.git.branch ?? 'detached';
+  lines.push(status.git.tip ? `Target: ${branch} at ${status.git.tip.slice(0, 12)}` : `Target: ${status.git.error ?? 'unknown'}`);
+  const engine = status.engine.paused ? `paused${status.engine.pauseReason ? ` (${status.engine.pauseReason})` : ''}`
+    : status.engine.draining ? 'draining' : 'active';
+  lines.push(`Engine: ${engine}`);
+  if (status.active) {
+    const attempt = status.active;
+    const detail = [attempt.phase, attempt.strategy, attempt.provider && attempt.model ? `${attempt.provider}/${attempt.model}` : attempt.provider].filter(Boolean).join(', ');
+    lines.push(`Attempt: ${attempt.goalId} #${attempt.attemptNumber} ${attempt.state}${detail ? ` (${detail})` : ''}, updated ${attempt.updatedAt}`);
+  }
+  const troubled = status.providers.filter(provider => provider.status !== 'ok' || provider.backingOff);
+  for (const provider of troubled) {
+    lines.push(`Provider: ${provider.name} ${provider.status}${provider.backingOff && provider.backoffUntil ? ` until ${provider.backoffUntil}` : ''}` +
+      `${provider.lastCategory ? ` (${provider.lastCategory})` : ''}`);
+  }
+  if (status.needsYou.length) {
+    lines.push('', 'Needs you:');
+    for (const item of status.needsYou) lines.push(`  - ${item.summary}`, `    ${item.command}`);
+    if (status.needsYouOverflow) lines.push(`  ...and ${plural(status.needsYouOverflow, 'more')}. Run ${operatorCommands.status()} --json for the full list.`);
+  }
+  if (status.warnings.length) {
+    lines.push('', 'Warnings:');
+    for (const warning of status.warnings) lines.push(`  - ${warning}`);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+// Callers that need every Needs You item can raise needsYouLimit when building the status.
+export function formatOperatorStatusJson(status: OperatorStatus): string {
+  return `${JSON.stringify(status, null, 2)}\n`;
+}
+
+export type FollowEventsOptions = Readonly<{
+  kind?: string | readonly string[];
+  signal?: AbortSignal;
+  intervalMs?: number;
+  fromStart?: boolean;
+  onEvent: (event: EventRecord) => void;
+}>;
+
+// Polls events.jsonl for appended lines. A shorter file means it was rotated or truncated, so reading restarts from the
+// top. Resolves when the signal aborts.
+export async function followEvents(stateDir: string, options: FollowEventsOptions): Promise<void> {
+  const path = join(stateDir, stateFiles.events);
+  const kinds = options.kind === undefined ? undefined : new Set(typeof options.kind === 'string' ? [options.kind] : options.kind);
+  const interval = Math.max(10, options.intervalMs ?? 500);
+  let offset = options.fromStart ? 0 : (lstatSync(path, { throwIfNoEntry: false })?.size ?? 0);
+  const poll = (): void => {
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info?.isFile()) return;
+    if (info.size < offset) offset = 0;
+    if (info.size === offset) return;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const size = Math.min(fstatSync(fd).size - offset, 4 * 1024 * 1024);
+      if (size <= 0) return;
+      const buffer = Buffer.alloc(size);
+      const read = readSync(fd, buffer, 0, size, offset);
+      // Only complete lines are consumed; a line still being written is read again on the next poll.
+      const end = buffer.subarray(0, read).lastIndexOf(0x0a);
+      if (end === -1) return;
+      offset += end + 1;
+      for (const event of parseEventLines(buffer.subarray(0, end).toString('utf8'))) {
+        if (!kinds || kinds.has(event.kind)) options.onEvent(event);
+      }
+    } finally {
+      closeSync(fd);
+    }
+  };
+  while (!options.signal?.aborted) {
+    poll();
+    await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, interval);
+      options.signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        resolve();
+      }, { once: true });
+    });
+  }
+}

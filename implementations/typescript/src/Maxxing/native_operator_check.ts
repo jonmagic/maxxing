@@ -1,0 +1,282 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gitEnvironment, gitExecutable, landedGoalIds, parseLandingLog, readLandings } from './native_landings.ts';
+import type { Landing, LandingHistory } from './native_landings.ts';
+import { appendEvent, stateFiles } from './native_operator_state.ts';
+import type { EventRecord } from './native_operator_state.ts';
+import {
+  buildOperatorStatus, followEvents, formatOperatorStatus, formatOperatorStatusJson, legacyContractHash, loadStatusGoals, readEvents,
+} from './native_status.ts';
+import { buildStory, detectStagnation, failureSignature, formatStory, formatStoryMarkdown, writeStory } from './native_story.ts';
+import { targetTrailers } from './native_target_queue.ts';
+
+const sha = (char: string): string => char.repeat(40);
+const dead = (): boolean => false;
+const alive = (): boolean => true;
+
+function git(cwd: string, args: readonly string[], date = '2026-01-01T00:00:00Z'): string {
+  return execFileSync(gitExecutable, ['-C', cwd, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
+    encoding: 'utf8', timeout: 10_000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...gitEnvironment(), GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+  });
+}
+
+function goalFile(directory: string, id: string, fields: string, body = 'Do the thing.'): void {
+  writeFileSync(join(directory, `${id}.md`), `---\nid: ${id}\ntitle: ${id} title\n${fields}---\n${body}\n`);
+}
+
+function checkLogParsing(): void {
+  const record = (commit: string, time: number, subject: string, trailers: string, numstat = ''): string =>
+    `\x1e${commit}\x1f${time}\x1f${subject}\x1f${trailers}\x1f\n${numstat}`;
+  const output = [
+    record(sha('d'), 400, 'Roll back goal two', `Rollback-Of: ${sha('b')}\n`),
+    record(sha('c'), 300, 'Apply three', `Goal-Id: three\nContract-Hash: ${'1'.repeat(64)}\nAttempt-Id: a-3\n`, '3\t1\tsrc/a.ts\n-\t-\timage.png\n'),
+    record(sha('b'), 200, 'Apply two', 'Goal-Id: two\n', '1\t0\tsrc/b.ts\n'),
+    record(sha('a'), 100, 'Unrelated commit', ''),
+  ].join('');
+  const parsed = parseLandingLog(output);
+  assert.deepEqual(parsed.landings.map(landing => landing.goalId), ['three'], 'rolled-back landings are excluded');
+  assert.deepEqual(parsed.rolledBack, [sha('b')]);
+  assert.equal(parsed.scanned, 4);
+  assert.deepEqual(parsed.landings[0].files, [{ path: 'src/a.ts', added: 3, deleted: 1 }, { path: 'image.png', added: 0, deleted: 0 }]);
+  assert.equal(parsed.landings[0].attemptId, 'a-3');
+
+  const broken = readLandings('/unused', { git: () => { throw new Error('fatal: not a git repository\nmore'); } });
+  assert.equal(broken.error, 'git: fatal: not a git repository');
+  assert.deepEqual(broken.landings, []);
+  assert.match(readLandings('/definitely/missing/path').error ?? '', /not a directory/);
+  assert.throws(() => readLandings('/unused', { ref: 'main..evil', git: () => '' }), /Invalid Git ref/);
+}
+
+function checkLandedMatching(): void {
+  const landing = (goalId: string, contractHash?: string): Landing => ({ commit: sha('e'), time: 1, subject: '', goalId, files: [], ...(contractHash ? { contractHash } : {}) });
+  const landings = [landing('edited', 'a'.repeat(64)), landing('legacy'), landing('plain')];
+  const landed = landedGoalIds(landings, [
+    { id: 'edited', contractHashes: ['b'.repeat(64)] },
+    { id: 'legacy', contractHashes: ['c'.repeat(64)] },
+    { id: 'plain', contractHashes: [] },
+    { id: 'never', contractHashes: [] },
+  ]);
+  assert.deepEqual([...landed].sort(), ['legacy', 'plain'], 'an edited contract is runnable again; hashless landings match by id');
+
+  const goal = { id: 'json-goal', ambitionId: 'hill-a', title: 'T', body: 'B', editableFiles: ['a.ts'], contextFiles: [], checks: [{ args: ['true'], expectedOutput: '' }] };
+  assert.equal(legacyContractHash(goal), targetTrailers(goal)['Contract-Hash'], 'legacy hash matches the target engine');
+}
+
+function checkFreshState(root: string): void {
+  const stateDir = join(root, 'fresh-state');
+  mkdirSync(stateDir);
+  const status = buildOperatorStatus({ target: join(root, 'no-repo'), stateDir, goalsSource: join(root, 'no-goals'), now: new Date('2026-01-01T00:00:00Z') });
+  assert.equal(status.landed.count, 0);
+  assert.equal(status.landed.firstTryRate, null);
+  assert.equal(status.goals.total, 0);
+  assert.equal(status.needsYou.length, 0);
+  assert.ok(status.warnings.some(warning => warning.includes('not a directory')));
+  assert.ok(status.warnings.some(warning => warning.includes('goals source not found')));
+  assert.match(formatOperatorStatus(status), /^Landed 0\. Running 0, ready 0, blocked 0, parked 0, needs you 0\./);
+  const missing = buildOperatorStatus({ target: root, stateDir: join(root, 'missing-state'), landings: { landings: [], rolledBack: [], truncated: false } });
+  assert.equal(missing.engine.paused, false, 'a missing state directory reads as empty');
+}
+
+function checkScenario(root: string): void {
+  const repo = join(root, 'repo');
+  const goals = join(repo, 'maxxing', 'goals');
+  const stateDir = join(root, 'state');
+  mkdirSync(goals, { recursive: true });
+  mkdirSync(stateDir);
+  const contract = 'paths: [src/a.ts]\nchecks: ["true"]\n';
+  goalFile(goals, 'done-goal', `priority: 5\nhill: Speed\n${contract}`);
+  goalFile(goals, 'waits-on-ready', `dependsOn: [ready-goal]\nhill: Speed\n${contract}`);
+  goalFile(goals, 'ready-goal', `priority: 3\n${contract}`);
+  goalFile(goals, 'parked-goal', `maxAttempts: 2\n${contract}`);
+  goalFile(goals, 'retried-goal', contract);
+  goalFile(goals, 'escalated-goal', contract);
+  goalFile(goals, 'review-goal', `approval: human\n${contract}`);
+  goalFile(goals, 'dismissed-goal', contract);
+  goalFile(goals, 'running-goal', contract);
+  writeFileSync(join(goals, 'broken.md'), '---\nid: broken\nunknown: 1\n---\n# Broken\n');
+
+  const loaded = loadStatusGoals(goals);
+  assert.equal(loaded.invalid.length, 1);
+  const done = loaded.goals.find(goal => goal.id === 'done-goal');
+  assert.equal(done?.contractHashes.length, 2, 'markdown and legacy hashes are both known');
+
+  git(root, ['init', '--quiet', '-b', 'main', repo]);
+  writeFileSync(join(repo, 'README.md'), 'fixture\n');
+  git(repo, ['add', 'README.md']);
+  git(repo, ['commit', '--quiet', '-m', 'Initial commit']);
+  mkdirSync(join(repo, 'src'));
+  writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+  git(repo, ['add', 'src/a.ts']);
+  git(repo, ['commit', '--quiet', '-m', `Apply target goal done-goal\n\nGoal-Id: done-goal\nContract-Hash: ${done?.contractHashes[1]}\nAttempt-Id: att-1\nAmbition-Id: speed`], '2026-01-02T00:00:00Z');
+  const landedCommit = git(repo, ['rev-parse', 'HEAD']).trim();
+
+  const history = readLandings(repo);
+  assert.equal(history.error, undefined);
+  assert.equal(history.branch, 'main');
+  assert.equal(history.tip, landedCommit);
+  assert.deepEqual(history.landings.map(landing => [landing.goalId, landing.time]), [['done-goal', Date.parse('2026-01-02T00:00:00Z') / 1000]]);
+  assert.deepEqual(history.landings[0].files, [{ path: 'src/a.ts', added: 1, deleted: 0 }]);
+
+  appendEvent(stateDir, { kind: 'landed', goalId: 'done-goal', commit: landedCommit, firstTry: true, summary: 'Landed' });
+  appendEvent(stateDir, { kind: 'approval-requested', goalId: 'review-goal', attemptId: 'att-9', commit: sha('f'), summary: 'Ready for review' });
+  appendEvent(stateDir, { kind: 'escalated', goalId: 'escalated-goal', summary: 'Checks need network access' });
+  writeFileSync(join(stateDir, stateFiles.failures), JSON.stringify({ 'parked-goal': { count: 2, reason: 'check failed\ntrace' }, 'retried-goal': { count: 3, reason: 'x' } }));
+  writeFileSync(join(stateDir, stateFiles.proposals), JSON.stringify([{ id: 'planner-idea', title: 'New idea', reason: 'needs-human' }]));
+  for (const [directory, id] of [[stateFiles.retryRequests, 'retried-goal'], [stateFiles.dismissed, 'dismissed-goal'], [stateFiles.escalations, 'escalated-goal']]) {
+    mkdirSync(join(stateDir, directory), { recursive: true });
+    writeFileSync(join(stateDir, directory, `${id}.json`), JSON.stringify({ goalId: id }));
+  }
+  writeFileSync(join(stateDir, stateFiles.paused), JSON.stringify({ pausedAt: '2026-01-02T00:00:00Z', reason: 'holiday' }));
+  writeFileSync(join(stateDir, stateFiles.providerHealth), JSON.stringify({ providers: {
+    alpha: { status: 'ok', consecutiveFailures: 0, backoffUntil: '', lastCategory: '', updatedAt: '' },
+    beta: { status: 'down', consecutiveFailures: 4, backoffUntil: '2026-01-03T01:00:00Z', lastCategory: 'rate-limit', updatedAt: '' },
+  } }));
+  const attempt = { version: 1, pid: 424242, goalId: 'running-goal', contractHash: '0'.repeat(64), attemptId: 'att-5', attemptNumber: 2,
+    strategy: 'direct', phase: 'checks', provider: 'alpha', model: 'm1', startedAt: '2026-01-03T00:00:00Z', updatedAt: '2026-01-03T00:05:00Z', baseCommit: landedCommit };
+  writeFileSync(join(stateDir, stateFiles.activeAttempt), JSON.stringify(attempt));
+
+  const now = new Date('2026-01-03T00:10:00Z');
+  const running = buildOperatorStatus({ target: repo, stateDir, goalsSource: goals, now, isAlive: alive });
+  assert.equal(running.active?.state, 'running');
+  assert.deepEqual(running.goalStates, {
+    'dismissed-goal': 'dismissed', 'done-goal': 'landed', 'escalated-goal': 'escalated', 'parked-goal': 'parked', 'ready-goal': 'ready',
+    'retried-goal': 'ready', 'review-goal': 'awaiting-approval', 'running-goal': 'running', 'waits-on-ready': 'blocked',
+  });
+  assert.deepEqual(running.landed, { count: 1, firstTry: 1, firstTryRate: 100 });
+  assert.equal(running.goals.needsHuman, 3);
+  assert.equal(running.goals.invalid, 1);
+  assert.equal(running.engine.paused, true);
+  assert.equal(running.providers.find(provider => provider.name === 'beta')?.backingOff, true);
+  assert.deepEqual(running.needsYou.map(item => item.kind), ['approval', 'escalated', 'needs-human', 'parked', 'invalid-goal']);
+  assert.equal(running.needsYouOverflow, 1, 'the paused reminder overflows the cap of five');
+  assert.equal(running.needsYou[0].command, `maxxing approve review-goal --attempt att-9 --commit ${sha('f')}`);
+  assert.equal(running.needsYou[3].summary, 'parked-goal parked: check failed');
+
+  const stale = buildOperatorStatus({ target: repo, stateDir, goalsSource: goals, now, isAlive: dead, needsYouLimit: 20 });
+  assert.equal(stale.active?.state, 'stale');
+  assert.equal(stale.goalStates['running-goal'], 'ready', 'a dead engine does not hold its goal');
+  assert.deepEqual(stale.needsYou.slice(-2).map(item => item.kind), ['stale-attempt', 'paused']);
+  assert.equal(stale.needsYouOverflow, 0);
+
+  const text = formatOperatorStatus(running);
+  assert.match(text, /^Landed 1 \(100% first-try\)\. Running 1, ready 2, blocked 1, parked 1, needs you 6\./);
+  assert.match(text, /Engine: paused \(holiday\)/);
+  assert.match(text, /Attempt: running-goal #2 running \(checks, direct, alpha\/m1\)/);
+  assert.match(text, /Provider: beta down until 2026-01-03T01:00:00Z \(rate-limit\)/);
+  assert.match(text, /\.\.\.and 1 more\./);
+  assert.deepEqual(JSON.parse(formatOperatorStatusJson(running)), JSON.parse(JSON.stringify(running)));
+
+  writeFileSync(join(stateDir, stateFiles.activeAttempt), '{bad json');
+  const damaged = buildOperatorStatus({ target: repo, stateDir, goalsSource: goals, now, isAlive: alive });
+  assert.equal(damaged.active, undefined);
+  assert.ok(damaged.warnings.some(warning => warning.startsWith('active-attempt.json')));
+
+  const manifest = join(root, 'manifest.json');
+  writeFileSync(manifest, JSON.stringify({ goals: [{ id: 'done-goal', ambitionId: 'speed', title: 'T', body: 'B', editableFiles: ['src/a.ts'], contextFiles: [], checks: [] }, { title: 'no id' }] }));
+  const fromManifest = loadStatusGoals(manifest);
+  assert.deepEqual(fromManifest.goals.map(goal => goal.id), ['done-goal']);
+  assert.equal(fromManifest.invalid.length, 1);
+}
+
+async function checkFollow(root: string): Promise<void> {
+  const stateDir = join(root, 'follow');
+  mkdirSync(stateDir);
+  appendEvent(stateDir, { kind: 'landed', summary: 'before follow' });
+  const seen: string[] = [];
+  const controller = new AbortController();
+  const done = followEvents(stateDir, { kind: ['landed', 'escalated'], intervalMs: 10, signal: controller.signal, onEvent: event => seen.push(event.summary) });
+  const wait = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+  const until = async (count: number): Promise<void> => {
+    for (let i = 0; i < 200 && seen.length < count; i++) await wait(10);
+  };
+  appendEvent(stateDir, { kind: 'landed', summary: 'one' });
+  appendEvent(stateDir, { kind: 'attempt-failed', summary: 'filtered' });
+  const path = join(stateDir, stateFiles.events);
+  appendFileSync(path, '{"version":1,"ts":"2026-01-01T00:00:00Z","kind":"escalated","summ');
+  await until(1);
+  await wait(30);
+  assert.deepEqual(seen, ['one'], 'partial lines wait for their newline');
+  appendFileSync(path, 'ary":"two"}\n');
+  await until(2);
+  truncateSync(path, 0);
+  await wait(30);
+  appendEvent(stateDir, { kind: 'landed', summary: 'after truncate' });
+  await until(3);
+  controller.abort();
+  await done;
+  assert.deepEqual(seen, ['one', 'two', 'after truncate']);
+  assert.deepEqual(readEvents(stateDir, { kind: 'landed', limit: 1 }).map(event => event.summary), ['after truncate']);
+}
+
+function checkStory(root: string): void {
+  const landing = (index: number, files: Landing['files']): Landing => ({
+    commit: String(index).repeat(40).slice(0, 40).replace(/[^0-9a-f]/g, 'a'), time: 1_767_225_600 + index * 86_400, subject: `Apply goal ${index}`,
+    goalId: `goal-${index}`, files,
+  });
+  const churn = [{ path: 'src/core.ts', added: 10, deleted: 10 }];
+  const landings = [6, 5, 4, 3, 2, 1].map(index => landing(index, index === 1 ? [{ path: 'README.md', added: 4, deleted: 0 }] : churn));
+  const history: LandingHistory = { branch: 'main', tip: landings[0].commit, landings, rolledBack: [sha('9')], truncated: false };
+  const events: EventRecord[] = [
+    { version: 1, ts: '2026-01-07T00:00:00Z', kind: 'landed', commit: landings[0].commit, firstTry: false, summary: 'x' },
+    { version: 1, ts: '2026-01-06T00:00:00Z', kind: 'landed', commit: landings[1].commit, firstTry: true, summary: 'x' },
+    ...Array.from({ length: 10 }, (_, index): EventRecord => ({ version: 1, ts: `2026-01-0${3 + (index % 4)}T00:00:00Z`, kind: 'attempt-failed',
+      goalId: `goal-${index % 2}`, category: index < 7 ? 'check-failed' : 'timeout', summary: `Check failed at ${sha('c')} after ${index}s` })),
+  ];
+  const goals = loadStatusGoals(join(root, 'repo', 'maxxing', 'goals'));
+  const first = buildStory({ history, events, goals });
+  const second = buildStory({ history, events, goals });
+  assert.deepEqual(first, second);
+  assert.equal(formatStoryMarkdown(first), formatStoryMarkdown(second), 'the same inputs produce the same story');
+  assert.deepEqual(first.totals, { landings: 6, firstTry: 1, firstTryRate: 50, failedAttempts: 10, rolledBack: 1 });
+  assert.deepEqual(first.velocity, { last7Days: 6, last30Days: 6, perWeek: null });
+  assert.deepEqual(first.failures.categories, [{ name: 'check-failed', count: 7 }, { name: 'timeout', count: 3 }]);
+  assert.deepEqual(first.failures.signatures[0], { signature: 'check failed at <sha> after #s', count: 10, goalIds: ['goal-0', 'goal-1'] });
+  assert.equal(failureSignature('Run 12 failed at ABCDEF1234'), 'run # failed at <sha>');
+  assert.equal(first.stagnation.stagnant, true);
+  assert.deepEqual(first.stagnation.signals, [
+    'last 5 landings all touched src/core.ts',
+    'last 5 landings changed 100 lines with net 0',
+    '10 failed attempts during the last 5 landings',
+  ]);
+  assert.ok(first.hills.some(hill => hill.hill === 'Speed' && hill.total === 2));
+  assert.equal(detectStagnation(landings.slice(0, 4), events).stagnant, false, 'fewer than five landings is never stagnant');
+  const healthy = [1, 2, 3, 4, 5].map(index => landing(index, [{ path: `src/f${index}.ts`, added: 20, deleted: 1 }]));
+  assert.deepEqual(detectStagnation(healthy, []), { stagnant: false, signals: [] });
+
+  const markdown = formatStory(first, 'md');
+  assert.match(markdown, /^# Development story\n\n`main` at `6666666666/);
+  assert.match(markdown, /## Stagnation\n\n- last 5 landings all touched src\/core\.ts/);
+  assert.deepEqual(JSON.parse(formatStory(first, 'json')), JSON.parse(JSON.stringify(first)));
+  assert.throws(() => formatStory(first, 'html' as 'md'), /Unknown story format/);
+  const empty = buildStory({ history: { landings: [], rolledBack: [], truncated: false }, events: [] });
+  assert.match(formatStoryMarkdown(empty), /No Git history\. 0 landings, 0 failed attempts, 0 rolled back\./);
+
+  const out = join(root, 'story.md');
+  writeStory(out, markdown);
+  writeStory(out, markdown);
+  assert.throws(() => writeStory(join(root, 'missing', 'story.md'), markdown), /does not exist/);
+  assert.throws(() => writeStory(root, markdown), /non-regular/);
+}
+
+export async function validateOperatorFixture(): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), 'maxxing-operator-'));
+  try {
+    checkLogParsing();
+    checkLandedMatching();
+    checkFreshState(root);
+    checkScenario(root);
+    await checkFollow(root);
+    checkStory(root);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+if (import.meta.main) {
+  await validateOperatorFixture();
+  console.log('PASS native operator');
+}
