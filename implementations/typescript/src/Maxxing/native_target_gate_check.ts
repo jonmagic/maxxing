@@ -49,7 +49,7 @@ export async function validateTargetGateFixture(): Promise<void> {
   ];
   const expectedOptions = (timeoutMs: number, maxOutputBytes: number) => ({
     cwd: '/snapshot\\root"dir',
-    env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', PWD: '/snapshot\\root"dir', TMPDIR: '/private/temp"gate\\dir' },
+    env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', PWD: '/snapshot\\root"dir', TMPDIR: '/private/temp"gate\\dir', OPENSSL_CONF: '/dev/null' },
     timeoutMs,
     maxOutputBytes,
   });

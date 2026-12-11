@@ -58,7 +58,7 @@ function planTargetDependencyCopies(
 function targetCommandOptions({ snapshotDir, tempDir, timeoutMs, maxOutputBytes }: TargetGateOptions): CommandOptions {
   return {
     cwd: snapshotDir,
-    env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', PWD: snapshotDir, TMPDIR: tempDir },
+    env: { PATH: '/opt/homebrew/bin:/usr/bin:/bin', PWD: snapshotDir, TMPDIR: tempDir, OPENSSL_CONF: '/dev/null' },
     timeoutMs,
     maxOutputBytes,
   };
