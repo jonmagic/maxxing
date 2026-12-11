@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { parseTargetSettings } from './native_target.ts';
 import type { TargetGoal } from './native_target_manifest.ts';
-import { checkoutTargetTree, runTargetQueue } from './native_target_queue.ts';
+import { checkoutTargetTree, runTargetQueue, targetEdits } from './native_target_queue.ts';
 
 export async function validateTargetQueueFixture(): Promise<void> {
   const base = '1'.repeat(40);
@@ -384,7 +384,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
     assert.deepEqual(calls, [
       ...prefix, ...(scenario === 'land' ? ['pin', `trailers:${earlier.id}`] : []),
       'pin', `trailers:${goal.id}`, 'paths', 'blob:src/file.txt', 'blob:notes.txt', 'reserve', 'attempt-1',
-      ...(scenario === 'fallback' ? ['builder:openai', 'fallback', 'attempt-2'] : []),
+      ...(scenario === 'fallback' ? ['builder:openai', 'builder-reply.txt', 'fallback', 'attempt-2'] : []),
       ...(repairs ? [
         'builder:copilot', 'stage', 'pin-stage', 'checkout', 'temp', 'checks', 'gate.json',
         ...(scenario === 'repair-review' ? ['diff', 'candidate.diff', 'reviewer', 'review.json'] : []),
@@ -399,10 +399,15 @@ export async function validateTargetQueueFixture(): Promise<void> {
       ...(didLand || scenario === 'moved' ? ['commit', 'cas:main'] : []),
       ...(didLand ? ['pin', `trailers:${later.id}`] : []),
     ]);
-    const rejectedReceipts = scenario === 'repair-check' ? ['gate.json'] :
+    const rejectedReceipts = scenario === 'fallback' ? ['builder-reply.txt'] :
+      scenario === 'repair-check' ? ['gate.json'] :
       scenario === 'repair-review' ? ['gate.json', 'candidate.diff', 'review.json'] : [];
     assert.equal(receipts.size, rejectedReceipts.length + Number(reachedChecks) + Number(reachedDiff) + Number(reachedReview) + Number(reachedHealth));
     for (const name of rejectedReceipts) assert.ok(receipts.has(`attempt-1/${name}`));
+    if (scenario === 'fallback') {
+      assert.equal(receipts.get('attempt-1/builder-reply.txt')?.toString('utf8'),
+        '{"edits":[{"path":"notes.txt","old":"context","new":"wrong"}]}');
+    }
     for (const [reached, phase, kind, name] of [
       [reachedChecks, 'checks', 'check', 'gate.json'],
       [reachedHealth, 'health', 'health', 'health.json'],
@@ -422,4 +427,10 @@ export async function validateTargetQueueFixture(): Promise<void> {
     if (reachedDiff) assert.deepEqual(receipts.get(`attempt-${attempts}/candidate.diff`), diff);
     if (reachedReview) assert.equal(receipt('review.json'), rawReview);
   }
+
+  const targetOriginals = new Map([['src/file.txt', Buffer.from('line before\n')]]);
+  assert.deepEqual(targetEdits(goal, `\`\`\`json\n${proposal}\n\`\`\``, targetOriginals), expectedEdits);
+  assert.deepEqual(targetEdits(goal, `\`\`\`\n${proposal}\n\`\`\``, targetOriginals), expectedEdits);
+  assert.throws(() => targetEdits(goal, `Here:\n\`\`\`json\n${proposal}\n\`\`\``, targetOriginals), /Invalid native contract/);
+  assert.throws(() => targetEdits(goal, `\`\`\`json\n${proposal}\n\`\`\`\nExtra`, targetOriginals), /Invalid native contract/);
 }

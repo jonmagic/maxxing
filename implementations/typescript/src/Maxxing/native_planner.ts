@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { parseJson, parseQueue, type Goal } from './native_contracts.ts';
+import { parseJson, parseQueue, unwrapJsonFence, type Goal } from './native_contracts.ts';
 import { isEditableSourcePath, sourceProfiles } from './native_profile.ts';
 
 const promptCap = 72000;
@@ -240,7 +240,7 @@ function readProposals(
   if (typeof raw !== 'string') invalid();
   let value: unknown;
   try {
-    value = parseJson(raw);
+    value = parseJson(unwrapJsonFence(raw));
   } catch {
     invalid();
   }
@@ -285,6 +285,14 @@ export function validatePlannerFixture(): void {
   };
   const targetReply = (goal: object) => JSON.stringify({ goals: [goal] });
   assert.deepEqual(planTargetProposals(targetReply(targetGoal), new Set(), targetPaths, scope), { goals: [targetGoal] });
+  assert.deepEqual(planTargetProposals(`\`\`\`json\n${targetReply(targetGoal)}\n\`\`\``, new Set(), targetPaths, scope), { goals: [targetGoal] });
+  assert.deepEqual(planTargetProposals(`\`\`\`\n${targetReply(targetGoal)}\n\`\`\``, new Set(), targetPaths, scope), { goals: [targetGoal] });
+  for (const fenced of [
+    `Note:\n\`\`\`json\n${targetReply(targetGoal)}\n\`\`\``,
+    `\`\`\`json\n${targetReply(targetGoal)}\n\`\`\`\nExtra`,
+  ]) {
+    assert.throws(() => planTargetProposals(fenced, new Set(), targetPaths, scope), /Invalid planner reply/);
+  }
   for (const goal of [
     { ...targetGoal, checks: [{ args: ['echo'], expectedOutput: '' }] },
     { ...targetGoal, editableFiles: ['protected.md'] },
@@ -408,6 +416,10 @@ export function validatePlannerFixture(): void {
   const verbatim = { ...first, dependsOn: [' Legacy ID ', '', ' \t'] };
   const legacyIds = new Set(['', ' \t', ' Legacy ID ']);
   assert.deepEqual(planProposals(encode([verbatim]), legacyIds), { goals: [verbatim] });
+  assert.deepEqual(planProposals(`\`\`\`json\n${one}\n\`\`\``, ids), { goals: [first] });
+  assert.deepEqual(planProposals(`\`\`\`\n${one}\n\`\`\``, ids), { goals: [first] });
+  assert.throws(() => planProposals(`Sure:\n\`\`\`json\n${one}\n\`\`\``, ids), invalidReply);
+  assert.throws(() => planProposals(`\`\`\`json\n${one}\n\`\`\`\nThanks`, ids), invalidReply);
 
   const inventory = [...landingPaths, ...first.editableFiles];
   const [legacyFirst, legacySecond] = [first, second].map(({ contextFiles: _, ...goal }) => goal);

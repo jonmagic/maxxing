@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { readGoalSource } from './native_goal_source.ts';
+import { splitLoopManifest } from './native_loop.ts';
 import {
   formatCheckCommand, fromGoalContract, kebabCase, loadMarkdownGoals, markdownContractHash, parseCheckCommand,
   parseFrontmatter, parseMarkdownGoal, serializeMarkdownGoal, toGoalContract, toTargetGoal,
   validateProposedMarkdownGoals, writeMarkdownGoal,
 } from './native_markdown_goals.ts';
 import type { MarkdownGoalInput } from './native_markdown_goals.ts';
-import { parseTargetGoal } from './native_target_manifest.ts';
+import { parseTargetGoal, parseTargetQueue } from './native_target_manifest.ts';
 
 const sample = `---
 priority: 3
@@ -187,6 +189,75 @@ function checkConversions(): void {
   assert.deepEqual(toTargetGoal(back), target);
 }
 
+function checkConfigRoutes(root: string): void {
+  const repo = join(root, 'routes-repo');
+  const dotMaxxing = join(repo, '.maxxing');
+  const goalsDir = join(dotMaxxing, 'goals');
+  const configPath = join(dotMaxxing, 'config.json');
+  mkdirSync(goalsDir, { recursive: true });
+  writeFileSync(join(goalsDir, 'one.md'), '---\npaths: [src/a.ts]\nchecks: ["true"]\n---\n# One\n\nUpdate file.\n');
+  const settings = { branch: 'main', editable: ['**'], protected: [], checks: [], health: [], landing: 'local' as const };
+  const defaults = {
+    openAiCallsPerDay: 0,
+    openAiBuilder: { provider: 'openai', model: 'gpt-5.3-codex', effort: 'low' },
+    copilotBuilder: { provider: 'copilot', model: 'claude-sonnet-5.5', effort: 'low' },
+    copilotReviewer: { provider: 'copilot', model: 'gpt-5.3-codex', effort: 'low' },
+  };
+
+  // Without .maxxing/config.json, exact built-in defaults apply.
+  const withoutConfig = readGoalSource(goalsDir, readFileSync, true).input as Record<string, unknown>;
+  assert.equal(withoutConfig.openAiCallsPerDay, defaults.openAiCallsPerDay);
+  assert.deepEqual(withoutConfig.openAiBuilder, defaults.openAiBuilder);
+  assert.deepEqual(withoutConfig.copilotBuilder, defaults.copilotBuilder);
+  assert.deepEqual(withoutConfig.copilotReviewer, defaults.copilotReviewer);
+  assert.equal(Object.hasOwn(withoutConfig, 'claudeBuilder'), false);
+
+  // With .maxxing/config.json omitting routes, exact built-in defaults still apply.
+  writeFileSync(configPath, JSON.stringify({ version: 1, landing: 'land' }));
+  const withoutRoutes = readGoalSource(goalsDir, readFileSync, true).input as Record<string, unknown>;
+  assert.deepEqual(withoutRoutes.openAiBuilder, defaults.openAiBuilder);
+  assert.deepEqual(withoutRoutes.copilotBuilder, defaults.copilotBuilder);
+  assert.deepEqual(withoutRoutes.copilotReviewer, defaults.copilotReviewer);
+  assert.equal(Object.hasOwn(withoutRoutes, 'claudeBuilder'), false);
+
+  // Partial override replaces only the configured routes.
+  const partial = {
+    copilotBuilder: { provider: 'copilot', model: 'gpt-5.4-codex', effort: 'medium' },
+  };
+  writeFileSync(configPath, JSON.stringify({ version: 1, routes: partial }));
+  const partialSource = readGoalSource(goalsDir, readFileSync, true).input as Record<string, unknown>;
+  assert.deepEqual(partialSource.openAiBuilder, defaults.openAiBuilder);
+  assert.deepEqual(partialSource.copilotBuilder, partial.copilotBuilder);
+  assert.deepEqual(partialSource.copilotReviewer, defaults.copilotReviewer);
+  assert.equal(Object.hasOwn(partialSource, 'claudeBuilder'), false);
+
+  // Full override supports all four optional routes and validates through parseTargetQueue.
+  const full = {
+    openAiBuilder: { provider: 'openai', model: 'gpt-5.4', effort: 'high' },
+    copilotBuilder: { provider: 'copilot', model: 'claude-opus-4.6', effort: 'medium' },
+    claudeBuilder: { provider: 'claude', model: 'claude-sonnet-5.5', effort: 'medium' },
+    copilotReviewer: { provider: 'copilot', model: 'gpt-5.4-codex', effort: 'high' },
+  };
+  writeFileSync(configPath, JSON.stringify({ version: 1, routes: full }));
+  const fullSource = readGoalSource(goalsDir, readFileSync, true).input;
+  const parsedQueue = parseTargetQueue(Buffer.from(JSON.stringify(splitLoopManifest(fullSource).queue)), settings);
+  assert.deepEqual(parsedQueue.openAiBuilder, full.openAiBuilder);
+  assert.deepEqual(parsedQueue.copilotBuilder, full.copilotBuilder);
+  assert.deepEqual(parsedQueue.claudeBuilder, full.claudeBuilder);
+  assert.deepEqual(parsedQueue.copilotReviewer, full.copilotReviewer);
+
+  // Invalid routes or identical Copilot builder/reviewer models are rejected.
+  for (const routes of [
+    { unknownRoute: full.copilotBuilder },
+    { copilotBuilder: { provider: 'openai', model: 'gpt-5.4', effort: 'low' } },
+    { copilotReviewer: { provider: 'copilot', model: 'gpt-5.4' } },
+    { copilotBuilder: full.copilotReviewer, copilotReviewer: full.copilotReviewer },
+  ]) {
+    writeFileSync(configPath, JSON.stringify({ version: 1, routes }));
+    assert.throws(() => readGoalSource(goalsDir, readFileSync, true), /Invalid native contract/, JSON.stringify(routes));
+  }
+}
+
 export function validateMarkdownGoalsFixture(): void {
   const root = mkdtempSync(join(tmpdir(), 'maxxing-markdown-goals-'));
   try {
@@ -195,6 +266,7 @@ export function validateMarkdownGoalsFixture(): void {
     checkLoaderAndWriter(root);
     checkProposals();
     checkConversions();
+    checkConfigRoutes(root);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

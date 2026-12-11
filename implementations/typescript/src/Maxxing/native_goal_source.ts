@@ -1,10 +1,28 @@
 import { lstatSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { parseJson } from './native_contracts.ts';
+import { basename, dirname, join, resolve } from 'node:path';
+import { parseJson, parseRouteOverrides, type RouteOverrides } from './native_contracts.ts';
 import { findCycle, loadMarkdownGoals, toGoalContract, toTargetGoal, type MarkdownGoal } from './native_markdown_goals.ts';
 import { loadSteering, type Steering } from './native_steering.ts';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const defaultRoutes = {
+  openAiBuilder: { provider: 'openai', model: 'gpt-5.3-codex', effort: 'low' },
+  copilotBuilder: { provider: 'copilot', model: 'claude-sonnet-5.5', effort: 'low' },
+  copilotReviewer: { provider: 'copilot', model: 'gpt-5.3-codex', effort: 'low' },
+} as const;
+
+function readSiblingRoutes(goalsDir: string, read: (path: string) => Buffer): RouteOverrides | undefined {
+  const parent = dirname(resolve(goalsDir));
+  if (basename(parent) !== '.maxxing') return undefined;
+  const configPath = join(parent, 'config.json');
+  if (!lstatSync(configPath, { throwIfNoEntry: false })?.isFile()) return undefined;
+  const raw = parseJson(decoder.decode(read(configPath)));
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid .maxxing/config.json: expected a JSON object');
+  }
+  const fields = raw as Record<string, unknown>;
+  return Object.hasOwn(fields, 'routes') ? parseRouteOverrides(fields.routes) : undefined;
+}
 
 export function loadQueueSteering(source: string): Steering | undefined {
   for (let root = dirname(resolve(source)); ; root = dirname(root)) {
@@ -38,13 +56,21 @@ export function readGoalSource(path: string, read: (path: string) => Buffer, tar
     dependsOn: goal.dependsOn,
   }));
   const objective = steering?.ambition?.text;
+  const routes = readSiblingRoutes(path, read) ?? steering?.config.routes;
+  const openAiBuilder = routes?.openAiBuilder ?? defaultRoutes.openAiBuilder;
+  const copilotBuilder = routes?.copilotBuilder ?? defaultRoutes.copilotBuilder;
+  const copilotReviewer = routes?.copilotReviewer ?? defaultRoutes.copilotReviewer;
+  if (copilotBuilder.model.trim().toLowerCase() === copilotReviewer.model.trim().toLowerCase()) {
+    throw new Error('Invalid native contract: Copilot models must be distinct');
+  }
   return {
     markdown, steering,
     input: {
       openAiCallsPerDay: 0,
-      openAiBuilder: { provider: 'openai', model: 'gpt-5.3-codex', effort: 'low' },
-      copilotBuilder: { provider: 'copilot', model: 'claude-sonnet-5.5', effort: 'low' },
-      copilotReviewer: { provider: 'copilot', model: 'gpt-5.3-codex', effort: 'low' },
+      openAiBuilder,
+      copilotBuilder,
+      ...(routes?.claudeBuilder ? { claudeBuilder: routes.claudeBuilder } : {}),
+      copilotReviewer,
       ...(objective ? { objective } : {}), goals,
     },
   };

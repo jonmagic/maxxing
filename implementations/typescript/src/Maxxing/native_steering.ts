@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
+import { parseRouteOverrides, type RouteOverrides } from './native_contracts.ts';
 import { assertRepoPath, isRecord, readTextFile, sanitizeText } from './native_operator_state.ts';
 
 // Steering lives in the target repository: `maxxing.json` for policy and short Markdown docs that tell workers and
@@ -18,6 +19,7 @@ export type SteeringConfig = Readonly<{
   pathRules: readonly PathRule[];
   protectedPaths: readonly string[];
   selfAutonomy?: Readonly<{ landing: LandingMode }>;
+  routes?: RouteOverrides;
 }>;
 export type SteeringDoc = Readonly<{ path: string; text: string; truncated: boolean }>;
 export type Steering = Readonly<{
@@ -42,7 +44,7 @@ export const landingModes: readonly LandingMode[] = Object.freeze(['land', 'pr',
 const defaults = Object.freeze({
   goalsDir: 'maxxing/goals', ambition: 'maxxing/ambition.md', hills: 'maxxing/hills.md', constraints: 'maxxing/constraints.md',
 });
-const configKeys = new Set(['$schema', 'version', 'goalsDir', 'ambition', 'hills', 'constraints', 'checks', 'landing', 'pathRules', 'protectedPaths', 'selfAutonomy']);
+const configKeys = new Set(['$schema', 'version', 'goalsDir', 'ambition', 'hills', 'constraints', 'checks', 'landing', 'pathRules', 'protectedPaths', 'selfAutonomy', 'routes']);
 const maxDocBytes = 32 * 1024;
 const maxConfigBytes = 64 * 1024;
 
@@ -89,6 +91,7 @@ export function parseSteeringConfig(input: unknown): SteeringConfig {
     if (!isRecord(input.selfAutonomy) || Object.keys(input.selfAutonomy).some(key => key !== 'landing')) invalidConfig('selfAutonomy must be { landing }');
     selfAutonomy = Object.freeze({ landing: landingMode(input.selfAutonomy.landing, 'selfAutonomy.landing') });
   }
+  const routes = input.routes === undefined ? undefined : parseRouteOverrides(input.routes);
   return Object.freeze({
     version: 1,
     goalsDir: configPath(input.goalsDir, 'goalsDir', defaults.goalsDir, true),
@@ -100,6 +103,7 @@ export function parseSteeringConfig(input: unknown): SteeringConfig {
     pathRules: Object.freeze(pathRules),
     protectedPaths: Object.freeze(protectedPaths),
     ...(selfAutonomy ? { selfAutonomy } : {}),
+    ...(routes ? { routes } : {}),
   });
 }
 

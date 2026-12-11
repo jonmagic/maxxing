@@ -25,7 +25,16 @@ import { withQueueState, type QueueState, type RepairState } from './native_stat
 const entry = `${sourceProfiles.typescript.root}${sourceProfiles.typescript.entry}`;
 const executingEntry = fileURLToPath(new URL('./main.ts', import.meta.url));
 const cap = 128 * 1024;
+const builderReplyCap = 16 * 1024;
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+function boundedUtf8(text: string, limit: number): Buffer {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= limit) return bytes;
+  let end = limit;
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+  return bytes.subarray(0, end);
+}
 type Gate = Awaited<ReturnType<typeof runGate>>;
 type Attempt = { id: string; write(name: string, data: Buffer): unknown };
 type State = AttemptState & { reserve(limit: number): boolean | Promise<boolean>; newAttempt(): Attempt | Promise<Attempt>;
@@ -246,6 +255,7 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
       return;
     }
     try { return { attempt, edits: parseEdits(raw) }; } catch (error) {
+      try { await attempt.write('builder-reply.txt', boundedUtf8(raw, builderReplyCap)); } catch {}
       if (!label) throw error;
       attempts?.fail(error);
       diagnose(`${label} proposal failed contract validation; switching to a fresh Copilot attempt`);
@@ -509,6 +519,12 @@ export async function validateQueueFixture(): Promise<void> {
     assert.deepEqual(receipts, responses.length === 2 ? ['review.json', 'review-retry.json'] : ['review.json']);
     assert.equal(reports.length, responses.length - 1);
   }
+  for (const fenced of [
+    '```json\n{"accept":true,"reason":"Verified"}\n```',
+    '```\n{"accept":true,"reason":"Verified"}\n```',
+  ]) {
+    assert.deepEqual(reviewVerdict(fenced), { approved: false });
+  }
   assert.equal(belongsToSnapshot('go', `${sourceProfiles.go.root}main.go`), true);
   assert.equal(belongsToSnapshot('go', entry), false);
   assert.equal(belongsToSnapshot('go', `${sourceProfiles.go.root}AGENTS.md`), false);
@@ -608,6 +624,38 @@ export async function validateQueueFixture(): Promise<void> {
       assert.equal(proposal.attempt.id, expected.filter(call => call.startsWith('attempt-')).at(-1));
     }
     assert.deepEqual(calls, expected);
+  }
+
+  for (const [reply, writeFails, expectedBytes] of [
+    ['not json at all', false, Buffer.from('not json at all', 'utf8')],
+    ['a'.repeat(builderReplyCap - 2) + '\u{1f642}tail', false, Buffer.from('a'.repeat(builderReplyCap - 2), 'utf8')],
+    ['still malformed', true, null],
+  ] as const) {
+    const written = new Map<string, Buffer>();
+    const captureState: State = {
+      reserve: () => false,
+      newAttempt: () => ({
+        id: 'attempt-capture',
+        write(name, data) {
+          if (writeFails) throw new Error('disk full');
+          written.set(name, data);
+        },
+      }),
+    };
+    await assert.rejects(() => chooseProposal(captureState, {
+      openAiCallsPerDay: 0, openAiBuilder: builders.openai, copilotBuilder: builders.copilot,
+    }, false, 'contract', () => {}, () => {
+      throw new Error('invalid builder json');
+    }, async () => reply, () => {}), /invalid builder json/);
+    if (expectedBytes === null) {
+      assert.equal(written.size, 0);
+    } else {
+      const saved = written.get('builder-reply.txt');
+      assert.ok(saved);
+      assert.ok(saved.length <= builderReplyCap);
+      assert.deepEqual(saved, expectedBytes);
+      assert.equal(decoder.decode(saved), expectedBytes.toString('utf8'));
+    }
   }
 
   const binary = Buffer.from([0, 255]);

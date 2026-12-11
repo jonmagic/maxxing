@@ -303,6 +303,7 @@ async function runPlan(
   landed: ReadonlySet<string>, friction: ReturnType<typeof parkedFriction>, pending: readonly unknown[],
   readTree: () => Promise<PlannerTree>,
 ): Promise<{ line: string; proposals?: readonly unknown[] }> {
+  if (friction.length >= 3) return { line: 'plan skipped: escalations-pending' };
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: plannerCooldownMs, emptyPassLimit: 3 });
   if (!decision.allowed) return { line: `plan skipped: ${decision.reason}` };
   const { paths, sizes } = await readTree();

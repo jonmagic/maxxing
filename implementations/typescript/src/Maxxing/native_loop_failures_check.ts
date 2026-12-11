@@ -86,6 +86,35 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     assert.deepEqual(parseFailures(readFailures()), saved);
   }
 
+  const escalations = [goal('esc-1'), goal('esc-2'), goal('esc-3')];
+  const escalationFiles = new Map<string, string>([
+    ['failures.json', JSON.stringify({
+      'esc-1': { count: 2, reason: 'failed one' },
+      'esc-2': { count: 2, reason: 'failed two' },
+      'esc-3': { count: 2, reason: 'failed three' },
+    })],
+  ]);
+  assert.deepEqual(await runLoop(escalations, {
+    readLanded: () => new Set(),
+    runGoal() { assert.fail('Dispatched parked escalated goal'); },
+    reportFailure() { assert.fail('Reported failure without dispatch'); },
+  }, {
+    objective: 'Refresh the guide',
+    reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'medium' },
+    manifestGoals: [],
+    readTip: () => '9'.repeat(40),
+    readTree() { assert.fail('Read tree despite pending escalations cap'); },
+    readObjective: () => 'Refresh the guide',
+    async infer() { assert.fail('Invoked planner despite pending escalations cap'); },
+    now: () => 10_000,
+    readFailures: () => escalationFiles.get('failures.json') ?? null,
+    readState(file) {
+      const raw = escalationFiles.get(file);
+      return raw === undefined ? undefined : JSON.parse(raw);
+    },
+    writeState() { assert.fail('Wrote planner state despite pending escalations cap'); },
+  }), { line: 'plan skipped: escalations-pending', status: 1 });
+
   const unavailable = new NativeInferenceError('fixture provider unavailable');
   const resumed = new Set<string>();
   const providerIO = {

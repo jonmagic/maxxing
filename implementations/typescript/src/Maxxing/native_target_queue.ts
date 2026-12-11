@@ -4,7 +4,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, ope
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CommandStalledError, runCommand } from './native_command.ts';
-import { parseJson, planEdits, targetGoalHash } from './native_contracts.ts';
+import { parseJson, planEdits, targetGoalHash, unwrapJsonFence } from './native_contracts.ts';
 import type { Connectivity } from './native_connectivity.ts';
 import { canRepairCandidate, classifyFailure, EngineFailure, goalAttempts, strategyInstruction, type AttemptState } from './native_failures.ts';
 import { pinTargetGit } from './native_git.ts';
@@ -244,9 +244,9 @@ export async function checkoutTargetTree(store: string, tree: string, snapshot: 
   }
 }
 
-function targetEdits(goal: TargetGoal, raw: string, originals: ReadonlyMap<string, Buffer>): Edits {
+export function targetEdits(goal: TargetGoal, raw: string, originals: ReadonlyMap<string, Buffer>): Edits {
   requireThat(Buffer.byteLength(raw) <= documentCap, 'Target proposal exceeds its byte limit');
-  const reply = parseJson(raw);
+  const reply = parseJson(unwrapJsonFence(raw));
   requireThat(reply && typeof reply === 'object' && 'edits' in reply && Array.isArray(reply.edits), 'Invalid target edits');
   // Give the native planner source paths without restricting the target's layout.
   const aliases = new Map(goal.editableFiles.map((path, i) => [path, `implementations/typescript/src/Maxxing/target_edit_${i}.ts`]));

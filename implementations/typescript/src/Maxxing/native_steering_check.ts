@@ -14,9 +14,17 @@ function checkConfig(): void {
   const config = parseSteeringConfig({
     version: 1, goalsDir: 'goals/', landing: 'pr', checks: ['npm test'],
     pathRules: [{ path: 'src/billing/', landing: 'human' }], protectedPaths: ['SECURITY.md'], selfAutonomy: { landing: 'human' },
+    routes: {
+      copilotBuilder: { provider: 'copilot', model: 'claude-sonnet-5.5', effort: 'medium' },
+      copilotReviewer: { provider: 'copilot', model: 'gpt-5.3-codex', effort: 'low' },
+    },
   });
   assert.equal(config.goalsDir, 'goals');
   assert.deepEqual(config.pathRules, [{ path: 'src/billing/', landing: 'human' }]);
+  assert.deepEqual(config.routes, {
+    copilotBuilder: { provider: 'copilot', model: 'claude-sonnet-5.5', effort: 'medium' },
+    copilotReviewer: { provider: 'copilot', model: 'gpt-5.3-codex', effort: 'low' },
+  });
   for (const [input, pattern] of [
     [{ surprise: true }, /unknown field/],
     [{ version: 2 }, /version/],
@@ -28,6 +36,8 @@ function checkConfig(): void {
     [{ pathRules: [{ path: 'src/**', landing: 'pr' }] }, /pathRules/],
     [{ protectedPaths: ['a\\b'] }, /protectedPaths/],
     [{ selfAutonomy: { landing: 'land', extra: 1 } }, /selfAutonomy/],
+    [{ routes: { bogus: { provider: 'copilot', model: 'm', effort: 'low' } } }, /unexpected field/],
+    [{ routes: { copilotBuilder: { provider: 'openai', model: 'm', effort: 'low' } } }, /expected copilot provider/],
     [[], /object/],
   ] as const) {
     assert.throws(() => parseSteeringConfig(input), pattern, JSON.stringify(input));

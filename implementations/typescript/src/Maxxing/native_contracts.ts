@@ -12,6 +12,13 @@ export type Route<P extends Provider = Provider> = Readonly<{
   effort: string;
 }>;
 
+export type RouteOverrides = Readonly<{
+  openAiBuilder?: Route<'openai'>;
+  copilotBuilder?: Route<'copilot'>;
+  claudeBuilder?: Route<'claude'>;
+  copilotReviewer?: Route<'copilot'>;
+}>;
+
 type Check = Readonly<{ args: readonly string[]; expectedOutput: string }>;
 
 export type Goal = Readonly<{
@@ -65,6 +72,14 @@ function decode(raw: Buffer, limit: number, label: string): string {
   }
   if (!Buffer.from(value, 'utf8').equals(raw)) invalid(`${label} is not canonical UTF-8`);
   return clean(value, limit, label);
+}
+
+export function unwrapJsonFence(raw: string): string {
+  if (typeof raw !== 'string') return raw;
+  const trimmed = raw.trim();
+  const match = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed);
+  if (!match || /^```/m.test(match[1])) return raw;
+  return match[1];
 }
 
 export function parseJson(source: string): unknown {
@@ -174,10 +189,20 @@ function paths(language: SourceLanguage, input: unknown, min: number, seen: Set<
   }));
 }
 
-function route<P extends Provider>(input: unknown, provider: P): Route<P> {
+export function parseRoute<P extends Provider>(input: unknown, provider: P): Route<P> {
   const fields = object(input, ['provider', 'model', 'effort']);
   if (fields.provider !== provider) invalid(`expected ${provider} provider`);
   return Object.freeze({ provider, model: text(fields.model, 128, 'model'), effort: text(fields.effort, 64, 'effort') });
+}
+
+export function parseRouteOverrides(input: unknown): RouteOverrides {
+  const fields = object(input, [], ['openAiBuilder', 'copilotBuilder', 'claudeBuilder', 'copilotReviewer']);
+  return Object.freeze({
+    ...(Object.hasOwn(fields, 'openAiBuilder') ? { openAiBuilder: parseRoute(fields.openAiBuilder, 'openai') } : {}),
+    ...(Object.hasOwn(fields, 'copilotBuilder') ? { copilotBuilder: parseRoute(fields.copilotBuilder, 'copilot') } : {}),
+    ...(Object.hasOwn(fields, 'claudeBuilder') ? { claudeBuilder: parseRoute(fields.claudeBuilder, 'claude') } : {}),
+    ...(Object.hasOwn(fields, 'copilotReviewer') ? { copilotReviewer: parseRoute(fields.copilotReviewer, 'copilot') } : {}),
+  });
 }
 
 export function readGoalApproval(value: unknown): 'auto' | 'human' | undefined {
@@ -217,10 +242,10 @@ export function parseQueue(raw: Buffer, allowEmpty = false): Queue {
   }
   const retryFailedCandidate = fields.retryFailedCandidate === undefined ? false : fields.retryFailedCandidate;
   if (typeof retryFailedCandidate !== 'boolean') invalid('retryFailedCandidate must be boolean');
-  const openAiBuilder = route(fields.openAiBuilder, 'openai');
-  const copilotBuilder = route(fields.copilotBuilder, 'copilot');
-  const claudeBuilder = Object.hasOwn(fields, 'claudeBuilder') ? route(fields.claudeBuilder, 'claude') : undefined;
-  const copilotReviewer = route(fields.copilotReviewer, 'copilot');
+  const openAiBuilder = parseRoute(fields.openAiBuilder, 'openai');
+  const copilotBuilder = parseRoute(fields.copilotBuilder, 'copilot');
+  const claudeBuilder = Object.hasOwn(fields, 'claudeBuilder') ? parseRoute(fields.claudeBuilder, 'claude') : undefined;
+  const copilotReviewer = parseRoute(fields.copilotReviewer, 'copilot');
   if (copilotBuilder.model.trim().toLowerCase() === copilotReviewer.model.trim().toLowerCase()) invalid('Copilot models must be distinct');
   const ids = new Set<string>();
   const spellings = new Map<string, string>();
@@ -244,7 +269,7 @@ export function parseQueue(raw: Buffer, allowEmpty = false): Queue {
 }
 
 export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<string, Buffer>): ReadonlyMap<string, Buffer | null> {
-  const proposal = object(parseJson(reply), ['edits']);
+  const proposal = object(parseJson(unwrapJsonFence(reply)), ['edits']);
   const language = sourceLanguage(goal.language);
   const authorized = new Set(paths(language, goal.editableFiles, 1, new Set(), true));
   const edits = array(proposal.edits, 1, maxPaths, 'edit').map((input): Edit => {
@@ -466,4 +491,23 @@ export function validateContractsFixture(): void {
   assert.throws(() => planEdits(goal, proposal({ ...first, new: first.old }), originals), /no-op/);
   assert.throws(() => planEdits(goal, proposal({ ...first, path: `${root}other.ts` }), originals), /unauthorized/);
   assert.throws(() => planEdits(goal, proposal(first), new Map([[target, Buffer.from([0xc0, 0xaf])]])), /not UTF-8/);
+
+  const bareProposal = proposal(first, second);
+  assert.equal(unwrapJsonFence(bareProposal), bareProposal);
+  assert.equal(unwrapJsonFence(`\`\`\`json\n${bareProposal}\n\`\`\``), bareProposal);
+  assert.equal(unwrapJsonFence(`\`\`\`\n${bareProposal}\n\`\`\``), bareProposal);
+  assert.equal(unwrapJsonFence(`  \n\`\`\`json  \r\n${bareProposal}\r\n\`\`\`\n  `), bareProposal);
+  assert.deepEqual(planEdits(goal, `\`\`\`json\n${bareProposal}\n\`\`\``, originals), expected);
+  assert.deepEqual(planEdits(goal, `\`\`\`\n${bareProposal}\n\`\`\``, originals), expected);
+  for (const invalidFenced of [
+    `Here is the edit:\n\`\`\`json\n${bareProposal}\n\`\`\``,
+    `\`\`\`json\n${bareProposal}\n\`\`\`\nDone.`,
+    `\`\`\`json\n${bareProposal}\n\`\`\` trailing`,
+    `\`\`\`ts\n${bareProposal}\n\`\`\``,
+    `\`\`\`json\n${bareProposal}\n\`\`\`\n\`\`\`json\n${bareProposal}\n\`\`\``,
+    `\`\`\`json\n${bareProposal}`,
+  ]) {
+    assert.equal(unwrapJsonFence(invalidFenced), invalidFenced);
+    assert.throws(() => planEdits(goal, invalidFenced, originals), /Invalid native contract/);
+  }
 }
