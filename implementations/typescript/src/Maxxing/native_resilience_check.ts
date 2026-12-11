@@ -7,8 +7,35 @@ import { openEngineEvents } from './native_events.ts';
 import { classifyFailure, EngineFailure, failureSignature, goalAttempts, isCounted,
   nextStrategy, openFailureHistory, oscillates, strategyInstruction, type AttemptRecord } from './native_failures.ts';
 import { runLoop } from './native_loop.ts';
+import { detectLandedReversal, validateAllowReversalGlobs, type LandedCommitSnapshot } from './native_reversal.ts';
+
+function validateReversalGuard(): void {
+  const live: LandedCommitSnapshot[] = [
+    { commit: 'c1', goalId: 'g1', files: [
+      { path: 'src/a.ts', beforeBlob: 'a0', afterBlob: 'a1' },
+      { path: 'src/b.ts', beforeBlob: 'b0', afterBlob: 'b1' },
+      { path: 'src/new.ts', beforeBlob: null, afterBlob: 'n1' },
+    ] },
+    { commit: 'c2', goalId: 'g2', files: [{ path: 'src/a.ts', beforeBlob: 'a1', afterBlob: 'a2' }] },
+  ];
+  assert.deepEqual(detectLandedReversal(live, new Map([['src/b.ts', 'b0']])),
+    { path: 'src/b.ts', earlierCommit: 'c1', earlierGoalId: 'g1', restoredBlob: 'b0' });
+  assert.equal(detectLandedReversal(live, new Map([['src/a.ts', 'a0']]))?.earlierCommit, 'c1');
+  assert.equal(detectLandedReversal(live, new Map([['src/new.ts', null]]))?.restoredBlob, null);
+  assert.equal(detectLandedReversal(live, new Map([['src/a.ts', 'a3'], ['src/b.ts', 'b2'], ['other.ts', 'a0']])), null);
+  const both = new Map<string, string | null>([['src/a.ts', 'a0'], ['src/b.ts', 'b0']]);
+  assert.equal(detectLandedReversal(live, both, { allowReversal: ['src/a.ts'] })?.path, 'src/b.ts');
+  assert.equal(detectLandedReversal(live, both, { allowReversal: ['src/*.ts'] }), null);
+  assert.equal(detectLandedReversal(live, both, { allowReversal: ['src/**'] }), null);
+  for (const bad of ['*', '**', '**/*', '/*', '', '../a', 'a/../b', '/abs/a.ts']) {
+    assert.throws(() => validateAllowReversalGlobs([bad]));
+  }
+  assert.deepEqual(validateAllowReversalGlobs(['src/**', 'docs/a.md']), ['src/**', 'docs/a.md']);
+  assert.equal(detectLandedReversal(live, both, { approval: 'human' }), null);
+}
 
 export async function validateResilienceFixture(): Promise<void> {
+  validateReversalGuard();
   const root = mkdtempSync(join(tmpdir(), 'maxxing-resilience-'));
   const events = openEngineEvents(root);
   const history = openFailureHistory(root, events);
