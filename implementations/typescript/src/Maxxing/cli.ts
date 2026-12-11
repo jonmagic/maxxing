@@ -4,7 +4,7 @@ const usage = `Usage: maxxing-typescript --help | --version | selfcheck
   run-target BARE_REPO STATE QUEUE_OR_GOALS SETTINGS [--watch]
   init REPO_DIR
   status BARE_REPO [STATE] [QUEUE_OR_GOALS] [--json]
-  events STATE [--follow] [--kind KIND] [--goal ID] [--limit N]
+  events STATE [--follow] [--kind KIND] [--goal ID] [--limit N] [--pretty]
   story BARE_REPO STATE [QUEUE_OR_GOALS] [--format md|json] [--write PATH]
   pause STATE [--reason TEXT] | resume STATE | drain STATE [--reason TEXT]
   retry STATE ID [--guidance TEXT] | dismiss STATE ID [--reason TEXT]

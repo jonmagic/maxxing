@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gitEnvironment, gitExecutable, landedGoalIds, parseLandingLog, readLandings } from './native_landings.ts';
 import type { Landing, LandingHistory } from './native_landings.ts';
+import { formatEventLine } from './native_operator_cli.ts';
 import { appendEvent, stateFiles } from './native_operator_state.ts';
 import type { EventRecord } from './native_operator_state.ts';
 import {
@@ -262,10 +263,20 @@ function checkStory(root: string): void {
   assert.throws(() => writeStory(root, markdown), /non-regular/);
 }
 
+function checkPrettyEvents(): void {
+  const full = formatEventLine({ version: 1, ts: '2026-01-01T00:00:00Z', kind: 'goal.landed', goalId: 'g-1', summary: 'Landed\nfast\u0007!', commit: sha('a') });
+  assert.doesNotMatch(full, /[\u0000-\u001f\u007f-\u009f]/);
+  assert.ok(full.startsWith('2026-01-01T00:00:00Z  goal.landed  g-1  Landed'));
+  assert.ok(full.includes(sha('a')));
+  const minimal = formatEventLine({ version: 1, ts: '2026-01-01T00:00:00Z', kind: 'engine.paused', summary: '' });
+  assert.equal(minimal, '2026-01-01T00:00:00Z  engine.paused  -');
+}
+
 export async function validateOperatorFixture(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'maxxing-operator-'));
   try {
     checkLogParsing();
+    checkPrettyEvents();
     checkLandedMatching();
     checkFreshState(root);
     checkScenario(root);

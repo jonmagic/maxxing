@@ -1,5 +1,16 @@
 import { parseArgs, type ParseArgsConfig } from 'node:util';
-import { isGoalId, requireDirectory } from './native_operator_state.ts';
+import { isGoalId, requireDirectory, type EventRecord } from './native_operator_state.ts';
+
+export function formatEventLine(event: EventRecord): string {
+  const clean = (value: string): string => value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\uFEFF]+/g, ' ').trim();
+  const reason = 'reason' in event ? event.reason : undefined;
+  const details = [event.summary, reason, event.commit]
+    .filter(part => typeof part === 'string')
+    .map(clean)
+    .filter(part => part !== '');
+  const goalId = clean(event.goalId ?? '');
+  return [clean(event.ts), clean(event.kind), goalId || '-', details.join(' ')].join('  ').trimEnd();
+}
 
 export async function dispatchOperator(command: string, args: readonly string[]): Promise<number | undefined> {
   const text = { type: 'string' } as const;
@@ -7,7 +18,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
   const commands: Record<string, { min: number; max: number; options: ParseArgsConfig['options'] }> = {
     init: { min: 1, max: 1, options: {} },
     status: { min: 1, max: 3, options: { json: flag } },
-    events: { min: 1, max: 1, options: { follow: flag, kind: text, goal: text, limit: text } },
+    events: { min: 1, max: 1, options: { follow: flag, kind: text, goal: text, limit: text, pretty: flag } },
     story: { min: 2, max: 3, options: { format: text, write: text } },
     pause: { min: 1, max: 1, options: { reason: text } },
     resume: { min: 1, max: 1, options: {} },
@@ -53,7 +64,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
     const limit = Number(rawLimit);
     if (!/^[1-9]\d*$/.test(rawLimit) || !Number.isSafeInteger(limit)) throw new Error('--limit must be a positive integer');
     const kind = value('kind');
-    const onEvent = (event: unknown) => console.log(JSON.stringify(event));
+    const onEvent = (event: EventRecord) => console.log(values.pretty ? formatEventLine(event) : JSON.stringify(event));
     for (const event of readEvents(first, { kind, goalId, limit })) onEvent(event);
     if (values.follow) {
       const controller = new AbortController();

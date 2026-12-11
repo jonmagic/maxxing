@@ -81,7 +81,7 @@ The examples below omit the `node --no-addons implementations/typescript/src/Max
 | Command | What it does |
 | --- | --- |
 | `status BARE_REPO [STATE] [QUEUE_OR_GOALS] [--json]` | Prints `main SHA` with just a repository. Include `STATE` for the operator view or `--json` for machine-readable status. Without `STATE`, JSON status reads `.maxxing/state` in the current directory. |
-| `events STATE [--follow] [--kind KIND] [--goal ID] [--limit N]` | Reads the recent event journal as JSON Lines; add `--follow` for new events. |
+| `events STATE [--follow] [--kind KIND] [--goal ID] [--limit N] [--pretty]` | Reads recent events as JSON Lines by default. Use `--pretty` for one human-readable line per event and `--follow` to stream new events. |
 | `story BARE_REPO STATE [QUEUE_OR_GOALS] [--format md\|json] [--write PATH]` | Reports the Git landing timeline, failures, and hill progress. Prints Markdown unless you select JSON or write it to a file. |
 | `pause STATE [--reason TEXT]` / `resume STATE` / `drain STATE [--reason TEXT]` | Pauses before the next attempt, clears pause and drain, or finishes active work and stops. A drain cancels an approval wait that has not been decided. |
 | `retry STATE ID [--guidance TEXT]` / `dismiss STATE ID [--reason TEXT]` | Retries a parked or dismissed goal with optional builder guidance, or skips the goal without treating it as landed. |
