@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConnectivity, providerFailure } from './native_connectivity.ts';
 import { openEngineEvents } from './native_events.ts';
-import { classifyFailure, EngineFailure, failureSignature, goalAttempts, isCounted,
+import { canRepairCandidate, classifyFailure, EngineFailure, failureSignature, goalAttempts, isCounted,
   nextStrategy, openFailureHistory, oscillates, strategyInstruction, type AttemptRecord } from './native_failures.ts';
 import { runLoop } from './native_loop.ts';
 import { detectLandedReversal, validateAllowReversalGlobs, type LandedCommitSnapshot } from './native_reversal.ts';
@@ -84,6 +84,14 @@ export async function validateResilienceFixture(): Promise<void> {
     history.escalate('one', contract, 'oscillation');
     assert.equal(read('escalations/one.json').attempts.length, 3);
     assert.match(readFileSync(join(root, 'escalations/one.md'), 'utf8'), /\| attempt-2 \| diagnose \| failed \| hung \|/);
+    const report = readFileSync(join(root, 'escalations/one.md'), 'utf8');
+    assert.ok(saved[0].signature && report.includes(saved[0].signature));
+    assert.ok(report.includes('evidence/attempt-2'));
+    assert.ok(report.includes(`retry ${root} one`));
+    assert.ok(report.includes(`dismiss ${root} one`));
+    assert.equal(classifyFailure(new EngineFailure('landed-reversal', 'fixture')), 'landed-reversal');
+    assert.equal(isCounted('landed-reversal'), true);
+    assert.equal(canRepairCandidate('landed-reversal'), false);
     const second: AttemptRecord = { ...saved[0], attempt: 'other-goal' };
     history.record('two', 'b'.repeat(64), second);
     history.record('two', 'b'.repeat(64), second);

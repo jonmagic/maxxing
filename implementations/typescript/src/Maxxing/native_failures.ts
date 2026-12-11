@@ -6,7 +6,7 @@ import { readLocalState, writeAtomic, type AttemptEvents, type EngineEvents, typ
 const uncounted = ['provider-outage', 'rate-limit', 'network', 'budget-exhausted', 'interrupted',
   'fenced', 'superseded', 'unverified-base'] as const;
 const counted = ['check-failed', 'review-rejected', 'review-invalid', 'health-failed', 'protected-path',
-  'no-change', 'hung', 'livelock', 'timeout', 'rebase-conflict', 'patch-failed', 'oscillation', 'operator-rejected'] as const;
+  'no-change', 'hung', 'livelock', 'timeout', 'rebase-conflict', 'patch-failed', 'oscillation', 'operator-rejected', 'landed-reversal'] as const;
 export type FailureCategory = typeof uncounted[number] | typeof counted[number];
 export const isCounted = (category: FailureCategory) => counted.some(value => value === category);
 export const failureMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -149,6 +149,10 @@ export function openFailureHistory(stateDir: string, events: EngineEvents) {
       const rows = attempts.map(row => `| ${row.attempt} | ${row.strategy} | ${row.outcome} | ${row.category ?? '-'} | ${row.timestamp} |`);
       writeAtomic(join(directory, `${goalId}.md`), [`# Goal ${goalId}`, '', `Parked: ${category}`, '',
         '| Attempt | Strategy | Outcome | Category | Timestamp |', '|---|---|---|---|---|', ...rows, '',
+        '## Evidence', '',
+        ...attempts.map(row => `- ${row.attempt}: ${row.signature ? `signature ${row.signature}, ` : ''}evidence/${row.attempt}`), '',
+        '## Next steps', '',
+        `- \`retry ${stateDir} ${goalId}\``, `- \`dismiss ${stateDir} ${goalId}\``, '',
         ...actions.map(action => `- ${action}`), ''].join('\n'));
       for (const kind of ['goal.parked', 'goal.escalated'] as const) {
         events.emit({ kind, goalId, contractHash, category, summary: 'Goal needs operator guidance' });
