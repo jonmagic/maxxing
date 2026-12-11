@@ -10,12 +10,13 @@ import { sourceProfiles } from './native_profile.ts';
 const source = fileURLToPath(new URL('.', import.meta.url));
 const { root: scope } = sourceProfiles.typescript;
 const cliPath = `${scope}cli.ts`;
+const obsoletePath = `${scope}obsolete.ts`;
 const goalId = 'typescript-fixture-hello';
 const git = '/Library/Developer/CommandLineTools/usr/bin/git';
 const builder = 'fixture-builder';
 const reviewer = 'fixture-reviewer';
 const original = 'export function dispatch(args: readonly string[]): number | Promise<number> {';
-const replacement = `${original}\n  if (args.length === 1 && args[0] === 'fixture-hello') {\n    console.log('hello');\n    return 0;\n  }`;
+const replacement = `${original}\n  if (args.length === 1 && args[0] === 'fixture-hello') {\n    if (process.getBuiltinModule('node:fs').existsSync(new URL('./obsolete.ts', import.meta.url))) return 1;\n    console.log('hello');\n    return 0;\n  }`;
 
 function providerEvents(model: string, content: string): string {
   const timestamp = '2026-01-01T00:00:00Z';
@@ -121,6 +122,7 @@ export async function verifyQueue(): Promise<void> {
     for (const name of readdirSync(source)) {
       if (/^[A-Za-z0-9_][A-Za-z0-9_.-]*\.ts$/.test(name)) copyFileSync(join(source, name), join(seedSource, name));
     }
+    writeFileSync(join(seedSource, 'obsolete.ts'), 'export const obsolete = true;\n');
     await at(seed, 'init', '-q', '--template=', '--initial-branch=main');
     await at(seed, 'add', '--all');
     await at(seed, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'Seed queue fixture');
@@ -133,13 +135,15 @@ export async function verifyQueue(): Promise<void> {
       copilotBuilder: { provider: 'copilot', model: builder, effort: 'low' },
       copilotReviewer: { provider: 'copilot', model: reviewer, effort: 'low' },
       goals: [{ id: goalId, ambitionId: 'guide-refresh', title: 'Teach the fixture to say hello',
-        body: 'Add a fixture-hello command that prints hello.', language: 'typescript',
-        editableFiles: [cliPath], contextFiles: [], checks: [{ args: ['fixture-hello'], expectedOutput: 'hello' }] }],
+        body: 'Add a fixture-hello command that prints hello and delete obsolete.ts.', language: 'typescript',
+        editableFiles: [cliPath, obsoletePath], contextFiles: [], checks: [{ args: ['fixture-hello'], expectedOutput: 'hello' }] }],
     };
     const manifestBytes = Buffer.from(JSON.stringify(settings));
     writeFileSync(manifest, manifestBytes, { mode: 0o600 });
     const hash = goalHash(parseQueue(manifestBytes).goals[0]);
-    const proposal = JSON.stringify({ edits: [{ path: cliPath, old: original, new: replacement }] });
+    const proposal = JSON.stringify({ edits: [
+      { path: cliPath, old: original, new: replacement }, { path: obsoletePath, delete: true },
+    ] });
     writeFileSync(join(home, 'build.jsonl'), providerEvents(builder, proposal), { mode: 0o600 });
     writeFileSync(join(provider, 'copilot'), `${shell}exec /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' /bin/sh "$HOME/provider.sh" "$@"\n`, { mode: 0o700 });
     writeFileSync(join(home, 'provider.sh'), `${shell}/bin/cat >/dev/null
@@ -163,7 +167,8 @@ exec /bin/cat "$HOME/$answer.jsonl"
     await queue(target, state);
     const landed = await tip(target);
     assert.equal(await at(target, 'rev-parse', `${landed}^1`), base);
-    assert.equal(await at(target, 'diff', '--name-only', base, landed), cliPath);
+    assert.equal(await at(target, 'diff', '--name-only', base, landed), `${cliPath}\n${obsoletePath}`);
+    assert.equal(await at(target, 'ls-tree', '--name-only', landed, '--', obsoletePath), '');
     const originalCLI = readFileSync(join(seedSource, 'cli.ts'), 'utf8');
     assert.equal(await at(target, 'show', `${landed}:${cliPath}`), originalCLI.replace(original, replacement).trimEnd());
     assert.equal(await at(target, 'show', '-s', '--format=%(trailers:key=Goal-Id,valueonly)', landed), goalId);
@@ -172,9 +177,17 @@ exec /bin/cat "$HOME/$answer.jsonl"
     assert.match(attempt, /^[0-9a-f]{32}$/);
     const evidence = join(state, 'evidence', attempt);
     assert.deepEqual(receipts(state), [evidence]);
+    assert.match(readFileSync(join(evidence, 'candidate.diff'), 'utf8'), /deleted file mode 100644/);
     passedReceipt(join(evidence, 'gate.json'));
     passedReceipt(join(evidence, 'health.json'));
     assert.equal(readFileSync(join(evidence, 'review.json'), 'utf8'), accepted);
+    assert.equal(existsSync(join(state, 'active-attempt.json')), false);
+    const events = readFileSync(join(state, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const landedEvent = events.find(event => event.kind === 'goal.landed');
+    assert.deepEqual([landedEvent.goalId, landedEvent.contractHash, landedEvent.attemptId,
+      landedEvent.firstTry, landedEvent.commit], [goalId, hash, attempt, true, landed]);
+    assert.deepEqual(events.filter(event => event.kind === 'attempt.phase').map(event => event.summary),
+      ['building', 'checking', 'reviewing', 'health-checking', 'landing'].map(phase => `Attempt phase: ${phase}`));
     assert.equal(readFileSync(calls, 'utf8'), providerCalls);
     assert.equal(await invoke(['status', target], offline), `main ${landed}`);
     console.log('PASS TypeScriptQueueLanding');
@@ -219,7 +232,7 @@ exec /bin/cat "$HOME/$answer.jsonl"
     const rejectedTarget = join(directory, 'rejected.git');
     await seedTarget(rejectedTarget);
     for (const { name, verdict, diagnostic } of [
-      { name: 'malformed', verdict: '{"accept":true}', diagnostic: 'Invalid independent rejection reason' },
+      { name: 'malformed', verdict: '{"accept":true}', diagnostic: 'Invalid independent verdict after reviewer retry' },
       { name: 'rejected', verdict: '{"accept":false,"reason":"Fixture declined."}', diagnostic: 'Fixture declined.' },
     ]) {
       const rejectedState = join(directory, name);
@@ -229,10 +242,12 @@ exec /bin/cat "$HOME/$answer.jsonl"
       const rejectedAttempts = receipts(rejectedState);
       assert.equal(rejectedAttempts.length, 1);
       const [rejected] = rejectedAttempts;
-      assert.deepEqual(readdirSync(rejected).sort(), ['candidate.diff', 'gate.json', 'review.json']);
+      assert.deepEqual(readdirSync(rejected).sort(), [
+        'candidate.diff', 'gate.json', ...(name === 'malformed' ? ['review-retry.json'] : []), 'review.json',
+      ]);
       passedReceipt(join(rejected, 'gate.json'));
       assert.equal(readFileSync(join(rejected, 'review.json'), 'utf8'), verdict);
-      assert.equal(readFileSync(calls, 'utf8'), providerCalls);
+      assert.equal(readFileSync(calls, 'utf8'), providerCalls + (name === 'malformed' ? `${reviewer}\n` : ''));
     }
     console.log('PASS TypeScriptQueueReviewRejection');
   } finally {

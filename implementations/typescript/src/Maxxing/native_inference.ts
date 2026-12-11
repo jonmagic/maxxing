@@ -4,10 +4,18 @@ import { mkdir, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runCommand, type CommandOptions, type CommandResult } from './native_command.ts';
+import { providerFailure } from './native_connectivity.ts';
+import type { FailureCategory } from './native_failures.ts';
 
 type Route = { provider: 'openai' | 'copilot' | 'claude'; model: string; effort: string };
 
-export class NativeInferenceError extends Error {}
+export class NativeInferenceError extends Error {
+  readonly category: FailureCategory;
+  constructor(message: string, category: FailureCategory = 'provider-outage') {
+    super(message);
+    this.category = category;
+  }
+}
 type RecordValue = Record<string, unknown>;
 const outputCap = 1024 * 1024;
 const timeoutSeconds = 600;
@@ -337,11 +345,13 @@ type InferenceSeams = {
 };
 
 function commandOptions(cwd: string, env: CommandOptions['env'], input: string): CommandOptions {
-  return { cwd, env, stdin: Buffer.from(input, 'utf8'), timeoutMs, maxOutputBytes: outputCap };
+  return { cwd, env, stdin: Buffer.from(input, 'utf8'), timeoutMs, silenceTimeoutMs: 180_000, maxOutputBytes: outputCap };
 }
 
 function commandFailure({ termination, code, signal }: CommandResult): string | null {
   if (termination === 'timeout') return `timed out after ${timeoutSeconds} seconds`;
+  if (termination === 'hung' || termination === 'livelock') return termination;
+  if (termination === 'signal') return `killed by signal ${signal}`;
   if (termination !== 'exit') return 'output over the byte limit';
   if (signal !== null) return `killed by signal ${signal}`;
   if (code === null) return 'invalid reply';
@@ -360,6 +370,7 @@ function inferenceWith(seams: InferenceSeams) {
     }
     let workspace: string | undefined;
     let failure: string | null = null;
+    let category: FailureCategory = 'provider-outage';
     try {
       workspace = await seams.createWorkspace();
       const last = join(workspace, 'answer');
@@ -395,6 +406,13 @@ function inferenceWith(seams: InferenceSeams) {
       }
       const result = await seams.command(argv, options);
       failure = commandFailure(result);
+      if (result.termination === 'hung' || result.termination === 'livelock' || result.termination === 'timeout') {
+        category = result.termination;
+      } else if (result.termination === 'signal') {
+        category = 'interrupted';
+      } else if (failure !== null) {
+        category = providerFailure(result.stderr.toString('utf8')) ?? 'provider-outage';
+      }
       requireReply(failure === null);
       const answer = provider === 'claude' ? parseClaudeReply(decoder.decode(result.stdout))
         : provider === 'openai' ? codexAnswer(result.stdout, await seams.readAnswer(last), model)
@@ -407,7 +425,7 @@ function inferenceWith(seams: InferenceSeams) {
       }
       return answer;
     } catch {
-      throw new NativeInferenceError(`Native inference failed: ${provider} ${failure ?? 'invalid reply'}`);
+      throw new NativeInferenceError(`Native inference failed: ${provider} ${failure ?? 'invalid reply'}`, category);
     } finally {
       if (workspace !== undefined) {
         try {
@@ -664,8 +682,8 @@ async function validateClaudeFixture(): Promise<void> {
   assert.equal(parseClaudeReply(stdout), '');
   assert.equal(await infer(route, atLimit), '');
   assert.deepEqual(calls, [
-    [argv, { cwd: '/fixture/work-1', env, stdin: Buffer.from(prompt, 'utf8'), ...limits }],
-    [argv, { cwd: '/fixture/work-2', env: { HOME: '' }, stdin: Buffer.from(atLimit, 'utf8'), ...limits }],
+    [argv, { cwd: '/fixture/work-1', env, stdin: Buffer.from(prompt, 'utf8'), ...limits, silenceTimeoutMs: 180_000 }],
+    [argv, { cwd: '/fixture/work-2', env: { HOME: '' }, stdin: Buffer.from(atLimit, 'utf8'), ...limits, silenceTimeoutMs: 180_000 }],
   ]);
   for (const invalid of [{ model: '--model' }, { model: 'two words' }, { effort: '--high' }, { effort: 'a/b' }]) {
     await assert.rejects(infer({ ...route, ...invalid }, prompt), { name: 'TypeError', message: 'Invalid inference input' });

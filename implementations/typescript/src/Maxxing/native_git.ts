@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runCommand } from './native_command.ts';
 import type { CommandResult } from './native_command.ts';
-import { activeContract, keys, landingGoal, rollbackBlobs, trailerMatch, trailerValue, type HistoryCommit, type Trailers } from './native_git_history.ts';
+import { activeContract, keys, landingContract, rollbackBlobs, trailerMatch, trailerValue, type HistoryCommit, type Trailers } from './native_git_history.ts';
 import { isEditableSourcePath, isSourceGuidePath, isSourcePath, sourceProfiles } from './native_profile.ts';
 import type { SourceLanguage } from './native_profile.ts';
 
@@ -409,9 +409,9 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   }
   async function landing(snapshot: string) {
     if (pinned.parents.length !== 1) return null;
-    const goal = landingGoal(await git(trailerArgs, pinned.message));
+    const contract = landingContract(await git(trailerArgs, pinned.message));
     await unchanged(snapshot);
-    return goal === undefined ? null : { goal, tree: pinned.tree, parent: pinned.parents[0] };
+    return contract === undefined ? null : { ...contract, tree: pinned.tree, parent: pinned.parents[0] };
   }
   return Object.freeze({
     commit,
@@ -432,6 +432,20 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
     },
     async regularPaths(): Promise<string[]> {
       return transaction(async () => [...original].filter(([, entry]) => entry.mode === '100644' || entry.mode === '100755').map(([path]) => path));
+    },
+    async readHealthSources(tree: string, include: (path: string) => boolean): Promise<ReadonlyMap<string, Buffer>> {
+      return transaction(async snapshot => {
+        check(tree === pinned.tree || staged.has(tree), 'health requires the pinned or staged tree');
+        const entries = tree === pinned.tree ? original : await verifiedTree(tree);
+        const sources = new Map<string, Buffer>();
+        for (const [path, entry] of entries) {
+          if (include(path) && (entry.mode === '100644' || entry.mode === '100755')) {
+            sources.set(path, await verified('blob', entry.id));
+          }
+        }
+        await unchanged(snapshot);
+        return sources;
+      });
     },
     async readBlob(path: string): Promise<Buffer> {
       return transaction(async snapshot => {

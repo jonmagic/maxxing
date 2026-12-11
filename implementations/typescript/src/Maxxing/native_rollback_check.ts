@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runCommand } from './native_command.ts';
-import { pinTargetGit } from './native_git.ts';
+import { goalHash, parseQueue } from './native_contracts.ts';
+import { pinGit, pinTargetGit } from './native_git.ts';
+import { runRepositoryLoop } from './native_loop.ts';
 import { parseTargetSettings } from './native_target.ts';
 import { runTargetLoop } from './native_target_loop.ts';
 import { parseTargetQueue } from './native_target_manifest.ts';
@@ -99,6 +101,45 @@ export async function validateRollbackFixture(): Promise<void> {
     assert.equal(await (await pin()).completed(targetTrailers({ ...parsedGoal, title: 'Changed contract' })), false);
     assert.equal(await run(), 0);
     assert.equal(await bareGit('rev-parse', 'main'), human);
+
+    const self = join(root, 'self.git');
+    const selfState = join(root, 'self-state');
+    const selfManifest = join(root, 'self.json');
+    const prefix = 'implementations/typescript/src/Maxxing';
+    const selfSeed = join(root, 'self');
+    const selfSource = join(selfSeed, prefix);
+    mkdirSync(selfSource, { recursive: true });
+    copyFileSync(new URL('./main.ts', import.meta.url), join(selfSource, 'main.ts'));
+    writeFileSync(join(selfSource, 'health.ts'), 'export const healthy = true;\n');
+    const selfQueue = { ...JSON.parse(queue), goals: [{
+      id: 'self-fault', ambitionId: 'fixture', title: 'Self rollback fixture', body: 'Verify the culprit and repair checks.',
+      language: 'typescript', editableFiles: [`${prefix}/health.ts`], contextFiles: [],
+      checks: [{ args: ['--version'], expectedOutput: 'fixture goal output' }],
+    }] };
+    const [selfGoal] = parseQueue(Buffer.from(JSON.stringify(selfQueue))).goals;
+    const selfCheck = (expectedOutput: string) => writeFileSync(selfManifest, JSON.stringify({
+      ...selfQueue, regressionChecks: [{ args: ['--version'], expectedOutput }],
+    }));
+    await git('-C', selfSeed, 'init', '-q', '--template=', '--initial-branch=main');
+    await git('-C', selfSeed, 'add', '--all');
+    await git('-C', selfSeed, 'commit', '-qm', 'Self fixture baseline');
+    await git('init', '--bare', '-q', '--template=', '--initial-branch=main', self);
+    await git(`--git-dir=${self}`, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', selfSeed, 'main:main');
+    const selfBase = await pinGit(self);
+    const unhealthyTree = await selfBase.stage([{ path: `${prefix}/health.ts`, content: Buffer.from('export const healthy = ;\n') }], join(root, 'self-index'));
+    const selfLanding = await selfBase.candidateCommit(unhealthyTree,
+      `Apply self fixture\n\nGoal-Id: ${selfGoal.id}\nContract-Hash: ${goalHash(selfGoal)}\nAttempt-Id: fixture\nAmbition-Id: fixture\n`);
+    await selfBase.compareAndSwap(selfBase.commit, selfLanding);
+    const runSelf = () => runRepositoryLoop(self, selfState, selfManifest, () => { throw new Error('Unexpected builder'); });
+    selfCheck('unmet regression');
+    await assert.rejects(runSelf, /Rollback health rejected the parent/);
+    assert.equal((await pinGit(self)).commit, selfLanding);
+    selfCheck('maxxing-typescript 0.1.0');
+    assert.equal(await runSelf(), 1);
+    const restored = await pinGit(self);
+    assert.equal(restored.tree, selfBase.tree);
+    assert.equal(await restored.completed({ 'Goal-Id': selfGoal.id, 'Contract-Hash': goalHash(selfGoal), 'Ambition-Id': 'fixture' }), false);
+    assert.match(readFileSync(join(selfState, 'events.jsonl'), 'utf8'), /"kind":"rollback.applied"/);
   } finally {
     rmSync(root, { recursive: true });
   }

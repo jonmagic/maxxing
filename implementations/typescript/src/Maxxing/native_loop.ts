@@ -5,17 +5,21 @@ import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { parseJson, parseQueue, type Goal as GoalContract } from './native_contracts.ts';
+import { goalHash, parseJson, parseQueue, type Goal as GoalContract } from './native_contracts.ts';
+import type { EngineEvents } from './native_events.ts';
+import { boundDiagnostic, classifyFailure, EngineFailure, failureMessage, isCounted, type openFailureHistory } from './native_failures.ts';
 import { executable, pinGit } from './native_git.ts';
-import { NativeInferenceError, runInference } from './native_inference.ts';
+import { runInference } from './native_inference.ts';
 import { readMainLanded } from './native_loop_git.ts';
 import { boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, planTargetProposals, proposalsForHumanReview, targetProposal, type ProposedGoal, type TargetPlannerScope } from './native_planner.ts';
 import { passAllowed, recordPass, settlePass, type PassRecord, type PassView } from './native_planner_pass.ts';
 import { sourceProfiles } from './native_profile.ts';
-import { runQueue } from './native_queue.ts';
-import { RepairStalledError } from './native_repair.ts';
+import { checkSelfHealthTree, runQueue } from './native_queue.ts';
+import { recoverBrokenLanding, RollbackApplied } from './native_rollback.ts';
 import { nextAction, reconcile } from './native_scheduler.ts';
 import type { Action, Snapshot } from './native_scheduler.ts';
+import { withQueueState } from './native_state.ts';
+import { checkTargetStoragePaths } from './native_target_manifest.ts';
 
 export { readLandedTrailers } from './native_loop_git.ts';
 
@@ -56,7 +60,7 @@ function isRecord(value: unknown): value is Fields {
 }
 
 const reasonByteLimit = 1000;
-const failureReason = (error: unknown) => error instanceof Error ? error.message : String(error);
+const failureReason = failureMessage;
 
 export function parseFailures(raw: string | null): FailureState {
   if (raw === null) return {};
@@ -82,18 +86,7 @@ export function recordFailure(state: FailureState, id: string, reason: string, a
   const previous = Object.hasOwn(state, id) ? state[id] : undefined;
   const count = previous ? previous.count + (alreadyFailedThisRun ? 0 : 1) : 1;
   if (!Number.isSafeInteger(count)) throw new Error(`Failure count exceeds safe integer range for ${id}`);
-  let start = reason.length;
-  let bytes = 0;
-  while (start > 0) {
-    let next = start - 1;
-    const last = reason.charCodeAt(next);
-    const before = reason.charCodeAt(next - 1);
-    if (last >= 0xdc00 && last <= 0xdfff && before >= 0xd800 && before <= 0xdbff) next--;
-    bytes += Buffer.byteLength(reason.slice(next, start), 'utf8');
-    if (bytes > reasonByteLimit) break;
-    start = next;
-  }
-  return { ...state, [id]: { count, reason: reason.slice(start) } };
+  return { ...state, [id]: { count, reason: boundDiagnostic(reason, reasonByteLimit) } };
 }
 
 export function parkedFriction(state: FailureState): ReadonlyArray<Readonly<{ id: string; reason: string }>> {
@@ -259,7 +252,7 @@ function decideProposalAdmission(
 const hashObjective = (objective: string) => createHash('sha256').update(objective).digest('hex');
 const plannerCooldownMs = 10 * 60 * 1000;
 
-export async function watchRepository(run: () => Promise<number>): Promise<number> {
+export async function watchRepository(run: () => Promise<number>, statusEvent?: (kind: 'engine.paused' | 'engine.resumed') => void | Promise<void>): Promise<number> {
   const stop = new AbortController();
   const finish = () => stop.abort();
   process.once('SIGINT', finish);
@@ -270,22 +263,41 @@ export async function watchRepository(run: () => Promise<number>): Promise<numbe
       try {
         status = await run();
       } catch (error) {
-        if (!(error instanceof NativeInferenceError)) throw error;
-        console.error(error.message);
+        if (isCounted(classifyFailure(error)) && !(error instanceof PlannerPassError)) throw error;
+        console.error(failureReason(error));
         status = 1;
       }
       if (stop.signal.aborted) break;
+      await statusEvent?.('engine.paused');
       try {
         await sleep(plannerCooldownMs, undefined, { signal: stop.signal });
       } catch (error) {
         if (!stop.signal.aborted) throw error;
       }
+      if (!stop.signal.aborted) await statusEvent?.('engine.resumed');
     }
+
     return status;
   } finally {
     process.off('SIGINT', finish);
     process.off('SIGTERM', finish);
   }
+}
+
+class PlannerPassError extends Error {}
+
+export function watchStateEvent(repository: string, state: string) {
+  return async (kind: 'engine.paused' | 'engine.resumed') => {
+    const directory = checkTargetStoragePaths(resolve(repository), state);
+    try {
+      await withQueueState(directory, async lease => {
+        lease.events.emit({ kind, summary: kind === 'engine.paused' ? 'Watch waiting between passes' : 'Watch resuming' });
+      });
+    } catch (error) {
+      if (classifyFailure(error) !== 'fenced') throw error;
+      console.error(`Could not record watch transition: ${failureReason(error)}`);
+    }
+  };
 }
 
 export function plannerTreeRequest(landingTip: string): Readonly<{ tree: string; prefix: string }> {
@@ -335,17 +347,21 @@ async function runPlan(
 
 export async function runLoop(
   goals: readonly Goal[], io: LoopIO, planner?: PlannerIO, state: StateIO | undefined = planner,
+  resilience?: { events: EngineEvents; history: ReturnType<typeof openFailureHistory> },
 ): Promise<Result> {
   let failures = parseFailures(state?.readFailures() ?? null);
   const parked = new Set(parkedFriction(failures).map(({ id }) => id));
   const failedThisRun = new Set<string>();
   function failGoal(id: string, error: unknown) {
-    if (!(error instanceof NativeInferenceError)) {
+    const category = classifyFailure(error);
+    if (isCounted(category)) {
+      const count = Object.hasOwn(failures, id) ? failures[id].count : 0;
       failures = recordFailure(failures, id, failureReason(error), failedThisRun.has(id));
-      if (error instanceof RepairStalledError && failures[id].count < 2) {
-        failures = recordFailure(failures, id, error.message, false);
+      if (category === 'oscillation' && failures[id].count < 2) {
+        failures = recordFailure(failures, id, failureReason(error), false);
       }
       state?.writeState('failures.json', failures);
+      if (count < 2 && failures[id].count >= 2) resilience?.history.escalate(id, undefined, category);
     }
     failedThisRun.add(id);
     parked.add(id);
@@ -436,7 +452,23 @@ export async function runLoop(
       const { pending, added, reserved } = await admitProposals(planner, saved, current, readTree);
       if (added) continue;
       const existing = new Set([...known, ...reserved]);
-      const { line, proposals } = await runPlan(planner, before, last, existing, landed, parkedFriction(failures), pending, readTree);
+      let plan: Awaited<ReturnType<typeof runPlan>>;
+      let activity: ReturnType<EngineEvents['begin']> | undefined;
+      try {
+        plan = await runPlan({ ...planner, infer(route, prompt) {
+          activity = resilience?.events.begin({ goalId: 'planner', contractHash: before.ambitionHash,
+            attemptId: randomUUID(), attemptNumber: 1, strategy: 'direct', phase: 'planning',
+            provider: route.provider, model: route.model, baseCommit: before.landingTip });
+          return planner.infer(route, prompt);
+        } }, before, last, existing, landed, parkedFriction(failures), pending, readTree);
+        resilience?.events.emit({ kind: 'plan.finished', outcome: 'finished', summary: 'Planner pass finished' });
+      } catch (error) {
+        resilience?.events.emit({ kind: 'plan.finished', outcome: 'failed', category: classifyFailure(error), summary: 'Planner pass failed' });
+        throw new PlannerPassError(failureReason(error), { cause: error });
+      } finally {
+        activity?.close();
+      }
+      const { line, proposals } = plan;
       if (proposals && (await admitProposals(planner, proposals, true, readTree)).added) continue;
       return { ...finishLoop(action, snapshot), line };
     }
@@ -538,43 +570,91 @@ export function repositoryLoopState(state: string, readText = readTextFile): Sta
 
 export async function runRepositoryLoop(bareRepo: string, state: string, manifest: string, launch: () => object): Promise<number> {
   const repository = resolve(bareRepo);
+  const stateDir = checkTargetStoragePaths(repository, state);
   const { goals, objective, queue, regressionChecks } = splitLoopManifest(readJsonFile(manifest));
   const parsedQueue = parseQueue(Buffer.from(JSON.stringify(queue)), objective !== undefined);
   const manifestGoals = new Map(parsedQueue.goals.map(goal => [goal.id, goal]));
-  const files = repositoryLoopState(state);
-  const planner: PlannerIO | undefined = objective === undefined ? undefined : {
-    ...files,
-    objective,
-    ambitionId: parsedQueue.goals[0]?.ambitionId ?? 'guide-refresh',
-    reviewer: plannerReviewer(parsedQueue),
-    manifestGoals: parsedQueue.goals,
-    regressionChecks,
-    readTip: async () => (await pinGit(repository)).commit,
-    readTree: request => readPlannerTree(repository, request),
-    readObjective: () => splitLoopManifest(readJsonFile(manifest)).objective,
-    infer: runInference,
-    now: Date.now,
-  };
+  const files = repositoryLoopState(stateDir);
+  const trustedEntry = readFileSync(new URL('./main.ts', import.meta.url));
   const directory = mkdtempSync(join(tmpdir(), 'maxxing-loop-'));
   try {
     const path = join(directory, 'manifest.json');
-    const result = await runLoop(goals, {
-      readLanded: (landingTip, goalIds, admitted) => readMainLanded(repository, goalIds, id => {
+    const result = await withQueueState(stateDir, async lease => {
+      lease.events.emit({ kind: 'engine.started', summary: 'Native loop started' });
+      const planner: PlannerIO | undefined = objective === undefined ? undefined : {
+        ...files,
+        objective,
+        ambitionId: parsedQueue.goals[0]?.ambitionId ?? 'guide-refresh',
+        reviewer: plannerReviewer(parsedQueue),
+        manifestGoals: parsedQueue.goals,
+        regressionChecks,
+        readTip: async () => (await pinGit(repository)).commit,
+        readTree: request => readPlannerTree(repository, request),
+        readObjective: () => splitLoopManifest(readJsonFile(manifest)).objective,
+        infer: (route, prompt) => lease.connectivity.call(route, () => runInference(route, prompt)),
+        now: Date.now,
+      };
+      let healthyTip: string | undefined;
+      const lookup = (id: string, admitted: ReadonlyMap<string, Fields>) => {
         const goal = manifestGoals.get(id);
         if (goal !== undefined) return goal;
         const contract = admitted.get(id);
-        if (contract === undefined) throw new Error(`Missing goal contract ${id}`);
-        return parseQueue(Buffer.from(singleGoalManifest({ ...queue, goals: [contract] }, id))).goals[0];
-      }, landingTip),
-      async runGoal(id, admitted) {
-        const dispatchQueue = admitted === undefined ? queue : { ...queue, goals: [admitted] };
-        writeFileSync(path, singleGoalManifest(dispatchQueue, id), { mode: 0o600 });
-        await runQueue(bareRepo, state, path, launch());
-      },
-      reportFailure(id, error) {
-        console.error(`Goal ${id} failed: ${failureReason(error)}`);
-      },
-    }, planner, files);
+        return contract && parseQueue(Buffer.from(singleGoalManifest({ ...queue, goals: [contract] }, id))).goals[0];
+      };
+      const readLanded: LoopIO['readLanded'] = async (landingTip, goalIds, admitted) => {
+        const git = await pinGit(repository);
+        if (landingTip !== undefined && git.commit !== landingTip) throw new EngineFailure('superseded', 'Target changed while reading landed goals');
+        if (git.commit !== healthyTip) {
+          const landing = await git.landing();
+          const goal = landing && lookup(landing.goal, admitted);
+          if (landing && goal && landing.contractHash === goalHash(goal)) {
+            const culprit = goal.language === 'typescript' ? git : await pinGit(repository, goal.language);
+            if (culprit.commit !== git.commit) throw new EngineFailure('superseded', 'Landing changed before baseline health');
+            const attempt = lease.newAttempt();
+            const activity = lease.events.begin({ goalId: goal.id, contractHash: goalHash(goal), attemptId: attempt.id,
+              attemptNumber: 1, strategy: 'direct', phase: 'health-checking', provider: 'local', model: 'local', baseCommit: git.commit });
+            try {
+              const recovered = await recoverBrokenLanding(culprit, (tree, phase) => {
+                if (phase === 'rollback') activity.phase('rolling-back');
+                // The culprit's acceptance check is not a regression check: its parent predates the change.
+                return checkSelfHealthTree(repository, stateDir, culprit, tree, {
+                  language: goal.language,
+                  checks: phase === 'baseline' ? [...goal.checks, ...(regressionChecks ?? [])] : regressionChecks ?? [],
+                }, trustedEntry, attempt, phase);
+              }, lease.events, landing);
+              if (recovered) throw new RollbackApplied(recovered);
+            } finally { activity.close(); }
+          }
+          healthyTip = git.commit;
+        }
+        return readMainLanded(repository, goalIds, id => {
+          const goal = lookup(id, admitted);
+          if (!goal) throw new Error(`Missing goal contract ${id}`);
+          return goal;
+        }, git.commit);
+      };
+      try {
+        return await runLoop(goals, {
+          readLanded,
+          async runGoal(id, admitted) {
+            const dispatchQueue = admitted === undefined ? queue : { ...queue, goals: [admitted] };
+            writeFileSync(path, singleGoalManifest(dispatchQueue, id), { mode: 0o600 });
+            await runQueue(bareRepo, stateDir, path, launch(), lease);
+          },
+          reportFailure(id, error) {
+            console.error(`Goal ${id} failed: ${failureReason(error)}`);
+          },
+        }, planner, files, lease);
+      } catch (error) {
+        if (!(error instanceof RollbackApplied)) throw error;
+        console.error(error.message);
+        const { goal } = error.recovery;
+        const failures = recordFailure(parseFailures(files.readFailures()), goal, error.message, false);
+        files.writeState('failures.json', failures);
+        if (failures[goal].count >= 2) lease.history.escalate(goal, undefined, 'health-failed');
+        return { line: `wait rollback ${goal}`, status: 1 };
+      }
+    });
     console.log(result.line);
     return result.status;
   } finally {

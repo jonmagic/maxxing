@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openConnectivity, providerFailure } from './native_connectivity.ts';
+import { openEngineEvents } from './native_events.ts';
+import { classifyFailure, EngineFailure, failureSignature, goalAttempts, isCounted,
+  nextStrategy, openFailureHistory, oscillates, strategyInstruction, type AttemptRecord } from './native_failures.ts';
+import { runLoop } from './native_loop.ts';
+
+export async function validateResilienceFixture(): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), 'maxxing-resilience-'));
+  const events = openEngineEvents(root);
+  const history = openFailureHistory(root, events);
+  const heartbeat = join(root, 'active-attempt.json');
+  const read = (name: string) => JSON.parse(readFileSync(join(root, name), 'utf8'));
+  const base = '3'.repeat(40);
+  const contract = 'a'.repeat(64);
+  const route = { provider: 'copilot', model: 'fixture-builder' } as const;
+  try {
+    const goal = goalAttempts({ events, history }, 'one', contract, base);
+    assert.equal(goal.strategy(), 'direct');
+    goal.begin('attempt-1', goal.strategy(), route);
+    goal.current()?.phase('checking');
+    const active = read('active-attempt.json');
+    assert.deepEqual(Object.keys(active).sort(), ['version', 'pid', 'goalId', 'contractHash', 'attemptId', 'attemptNumber',
+      'strategy', 'phase', 'provider', 'model', 'startedAt', 'updatedAt', 'baseCommit'].sort());
+    assert.equal(active.phase, 'checking');
+    assert.equal(active.pid, process.pid);
+    assert.equal(active.attemptNumber, 1);
+    assert.equal(active.baseCommit, base);
+    assert.ok(Date.parse(active.updatedAt) >= Date.parse(active.startedAt));
+    events.emit({ kind: 'check.finished', summary: 'Authorization: Bearer fixture-private-value\n' + 'x'.repeat(400) });
+    const failureA = "Expected x at /private/tmp/maxxing-check-ABCDE1/path, revision abcdef1234, 2026-01-01T12:00:00Z";
+    const failureB = "Expected x at /private/tmp/maxxing-check-ABCDE2/path, revision abcdef9999, 2026-01-02T12:20:00Z";
+    assert.equal(failureSignature('check-failed', failureA), failureSignature('check-failed', failureB));
+    goal.fail(new EngineFailure('check-failed', failureA), '1'.repeat(40));
+    assert.equal(existsSync(heartbeat), false);
+
+    const resumed = goalAttempts({ events, history }, 'one', contract, base);
+    assert.equal(resumed.strategy(), 'diagnose');
+    assert.match(strategyInstruction(resumed.strategy())!, /baseline behavior before modifying tests/);
+    assert.equal(resumed.diagnostic(), failureA);
+    resumed.begin('attempt-2', resumed.strategy(), route);
+    assert.equal(read('active-attempt.json').attemptNumber, 2);
+    resumed.fail(new EngineFailure('hung', 'no output'), '2'.repeat(40));
+    assert.equal(resumed.strategy(), 'alternative');
+    assert.match(strategyInstruction(resumed.strategy())!, /Do not run long-running commands or watch mode/);
+    resumed.begin('attempt-3', resumed.strategy(), route);
+    assert.throws(() => resumed.fail(new EngineFailure('check-failed', failureB), '1'.repeat(40)), /oscillates/);
+    assert.equal(existsSync(heartbeat), false);
+    const saved = history.read(contract).attempts;
+    assert.equal(nextStrategy(saved), 'alternative');
+    assert.ok(oscillates(saved.map(({ tree: _, ...row }) => row)));
+    assert.ok(oscillates(saved.map(({ signature: _, ...row }) => row)));
+
+    history.escalate('one', contract, 'oscillation');
+    assert.equal(read('escalations/one.json').attempts.length, 3);
+    assert.match(readFileSync(join(root, 'escalations/one.md'), 'utf8'), /\| attempt-2 \| diagnose \| failed \| hung \|/);
+    const second: AttemptRecord = { ...saved[0], attempt: 'other-goal' };
+    history.record('two', 'b'.repeat(64), second);
+    history.record('two', 'b'.repeat(64), second);
+    const [file, ...duplicates] = readdirSync(join(root, 'improvements'));
+    assert.match(file, /^improve-[a-f0-9]{20}\.json$/);
+    assert.deepEqual(duplicates, []);
+    assert.deepEqual(read(`improvements/${file}`).goals.sort(), ['one', 'two']);
+
+    let now = Date.UTC(2026, 0, 1);
+    const health = openConnectivity(root, events, () => now);
+    assert.equal(providerFailure('HTTP 429 Too Many Requests'), 'rate-limit');
+    assert.equal(providerFailure('getaddrinfo ENOTFOUND'), 'network');
+    let calls = 0;
+    for (let index = 0; index < 8; index++) {
+      const reject = () => health.call(route, async () => {
+        calls++;
+        throw new EngineFailure('rate-limit', 'Provider limited requests');
+      });
+      await assert.rejects(reject, /limited requests/);
+      const row = read('provider-health.json').providers.copilot;
+      assert.equal(row.consecutiveFailures, index + 1);
+      assert.equal(row.status, index < 2 ? 'degraded' : 'down');
+      assert.equal(row.lastCategory, 'rate-limit');
+      assert.equal(Date.parse(row.backoffUntil) - now, Math.min(15_000 * 2 ** index, 600_000));
+      await assert.rejects(reject, /cooling down/);
+      assert.equal(calls, index + 1);
+      now = Date.parse(row.backoffUntil);
+    }
+    const landed = new Set<string>();
+    const writes: string[] = [];
+    await runLoop([{ id: 'one', dependsOn: [] }, { id: 'two', dependsOn: [] }], {
+      readLanded: () => landed,
+      runGoal(id) {
+        if (id === 'one') throw new EngineFailure('network', 'Offline');
+        landed.add(id);
+      },
+      reportFailure() {},
+    }, undefined, { readFailures: () => null, readState: () => undefined, writeState: file => { writes.push(file); } });
+    assert.deepEqual([...landed], ['two']);
+    assert.deepEqual(writes, []);
+    assert.equal(await health.call(route, async () => 'ok'), 'ok');
+    assert.equal(read('provider-health.json').providers.copilot.consecutiveFailures, 0);
+    assert.equal(isCounted(classifyFailure(new EngineFailure('timeout', 'stalled'))), true);
+    for (const category of ['budget-exhausted', 'interrupted', 'fenced', 'superseded', 'unverified-base'] as const) {
+      assert.equal(isCounted(classifyFailure(new EngineFailure(category, 'fixture'))), false);
+    }
+    const raw = readFileSync(join(root, 'events.jsonl'), 'utf8');
+    assert.doesNotMatch(raw, /fixture-private-value|Expected x/);
+    const rows = raw.trim().split('\n').map(line => JSON.parse(line));
+    assert.ok(rows.every(row => row.version === 1 && row.summary.length <= 240 && Date.parse(row.ts)));
+    assert.equal(rows.filter(row => row.kind === 'goal.improved').length, 1);
+    assert.deepEqual(rows.filter(row => row.kind === 'attempt.failed').map(row => row.category), ['check-failed', 'hung', 'check-failed']);
+    assert.equal(readdirSync(root).some(name => name.endsWith('.tmp')), false);
+  } finally {
+    rmSync(root, { recursive: true });
+  }
+}

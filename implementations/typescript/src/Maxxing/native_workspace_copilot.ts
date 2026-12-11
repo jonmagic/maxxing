@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { runCommand } from './native_command.ts';
+import { CommandStalledError, runCommand, workspaceProgress } from './native_command.ts';
+import { providerFailure } from './native_connectivity.ts';
 import type { Route } from './native_contracts.ts';
+import { EngineFailure } from './native_failures.ts';
+import { executable } from './native_git.ts';
 
 const timeoutSeconds = 600;
 const launcher = [
@@ -63,9 +66,19 @@ export async function runCopilotWorkspaceBuilder(workspace: string, session: str
   try {
     const result = await runCommand(args, {
       cwd: session, env, stdin: Buffer.from(`${token}\n`), timeoutMs: (timeoutSeconds + 20) * 1000, maxOutputBytes: 2 * 1024 * 1024,
+      silenceTimeoutMs: 240_000,
+      progress: workspaceProgress(workspace, executable, {
+        PATH: '/usr/bin:/bin', LC_ALL: 'C', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+        GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: 'file', GIT_TERMINAL_PROMPT: '0',
+      }, 180_000),
     });
     if (result.termination !== 'exit' || result.code !== 0) {
-      throw new Error(`Workspace Copilot failed (${result.termination}, ${result.code ?? result.signal ?? 'no status'})`);
+      if (result.termination === 'hung' || result.termination === 'livelock' || result.termination === 'timeout') {
+        throw new CommandStalledError(result.termination);
+      }
+      throw new EngineFailure(providerFailure(result.stderr.toString('utf8')) ??
+        (result.termination === 'signal' ? 'interrupted' : 'provider-outage'),
+      `Workspace Copilot failed (${result.termination}, ${result.code ?? result.signal ?? 'no status'})`);
     }
   } catch (error) {
     const cleanup = await runCommand([...docker, 'rm', '--force', name], {

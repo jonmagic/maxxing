@@ -43,13 +43,13 @@ export function trailerMatch(block: Buffer, expected: Trailers): boolean {
   });
 }
 
-export function landingGoal(block: Buffer): string | undefined {
+export function landingContract(block: Buffer): { goal: string; contractHash: string } | undefined {
   const fields = trailerFields(block);
   for (const key of [...keys, 'Attempt-Id'] as const) {
     const value = unique(fields, key);
     if (value === undefined || !trailerValue(key, value)) return undefined;
   }
-  if (!fields.has('rollback-of')) return unique(fields, 'Goal-Id');
+  if (!fields.has('rollback-of')) return { goal: unique(fields, 'Goal-Id')!, contractHash: unique(fields, 'Contract-Hash')! };
 }
 
 export async function activeContract(head: string, expected: Trailers, read: (id: string) => Promise<HistoryCommit>): Promise<boolean> {
@@ -65,7 +65,7 @@ export async function activeContract(head: string, expected: Trailers, read: (id
       const culprit = unique(fields, 'Rollback-Of');
       requireThat(culprit && parents.length === 1 && parents[0] === culprit, 'invalid Rollback-Of ancestry');
       const landing = await read(culprit);
-      requireThat(landingGoal(landing.trailers) && landing.parents.length === 1 && landing.tree !== tree &&
+      requireThat(landingContract(landing.trailers) && landing.parents.length === 1 && landing.tree !== tree &&
         (await read(landing.parents[0])).tree === tree, 'Rollback-Of did not restore the landing parent');
       undone.add(culprit);
     } else if (trailerMatch(trailers, expected) && !undone.has(id)) {

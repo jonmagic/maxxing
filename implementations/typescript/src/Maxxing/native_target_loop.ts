@@ -1,24 +1,17 @@
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parseJson } from './native_contracts.ts';
+import { EngineFailure } from './native_failures.ts';
 import { pinTargetGit } from './native_git.ts';
 import { runInference } from './native_inference.ts';
 import { parseFailures, readPlannerTree, recordFailure, repositoryLoopState, runLoop, singleGoalManifest, splitLoopManifest, type PlannerIO } from './native_loop.ts';
-import { recoverBrokenLanding } from './native_rollback.ts';
+import { recoverBrokenLanding, RollbackApplied } from './native_rollback.ts';
 import { withQueueState } from './native_state.ts';
 import { parseTargetSettings, pathAllowed } from './native_target.ts';
 import { checkTargetStoragePaths, parseTargetQueue } from './native_target_manifest.ts';
 import { checkTargetTipHealth, readTargetDocument, runTargetQueue, targetTrailers } from './native_target_queue.ts';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-
-class RollbackApplied extends Error {
-  readonly recovery: NonNullable<Awaited<ReturnType<typeof recoverBrokenLanding>>>;
-  constructor(recovery: RollbackApplied['recovery']) {
-    super(`Rolled back unhealthy landing ${recovery.landing} as ${recovery.commit}`);
-    this.recovery = recovery;
-  }
-}
 
 export async function runTargetLoop(repository: string, state: string, manifest: string, settingsPath: string): Promise<number> {
   const store = realpathSync.native(resolve(repository));
@@ -36,37 +29,45 @@ export async function runTargetLoop(repository: string, state: string, manifest:
   const scope = (path: string) => pathAllowed(settings, path);
   const pin = () => pinTargetGit(store, scope);
   const files = repositoryLoopState(stateDir, path => decoder.decode(readTargetDocument(path)));
-  const planner: PlannerIO | undefined = objective === undefined ? undefined : {
-    ...files,
-    objective,
-    reviewer: parsed.copilotReviewer,
-    manifestGoals: [],
-    ambitionId: parsed.goals[0]?.ambitionId ?? 'target-objective',
-    target: { scope, checks: settings.checks },
-    readTip: async () => (await pin()).commit,
-    readTree: request => readPlannerTree(store, request),
-    readObjective: () => readTargetDocument(manifest).equals(manifestBytes) &&
-      readTargetDocument(settingsPath).equals(settingsBytes) ? objective : undefined,
-    infer: runInference,
-    now: Date.now,
-  };
   const manifestFor = (id: string, admitted?: Record<string, unknown>) =>
     Buffer.from(singleGoalManifest(admitted === undefined ? queue : { ...queue, goals: [admitted] }, id));
-
   const result = await withQueueState(stateDir, async lease => {
+    lease.events.emit({ kind: 'engine.started', summary: 'Native target loop started' });
+    const planner: PlannerIO | undefined = objective === undefined ? undefined : {
+      ...files,
+      objective,
+      reviewer: parsed.copilotReviewer,
+      manifestGoals: [],
+      ambitionId: parsed.goals[0]?.ambitionId ?? 'target-objective',
+      target: { scope, checks: settings.checks },
+      readTip: async () => (await pin()).commit,
+      readTree: request => readPlannerTree(store, request),
+      readObjective: () => readTargetDocument(manifest).equals(manifestBytes) &&
+        readTargetDocument(settingsPath).equals(settingsBytes) ? objective : undefined,
+      infer: (route, prompt) => lease.connectivity.call(route, () => runInference(route, prompt)),
+      now: Date.now,
+    };
     let healthyTip: string | undefined;
     try {
       return await runLoop(goals, {
         async readLanded(landingTip, ids, admitted) {
           const git = await pin();
-          if (landingTip !== undefined && git.commit !== landingTip) throw new Error('Target changed while reading landed goals');
+          if (landingTip !== undefined && git.commit !== landingTip) throw new EngineFailure('superseded', 'Target changed while reading landed goals');
           if (git.commit !== healthyTip) {
-            let attempt: ReturnType<typeof lease.newAttempt> | undefined;
-            const recovered = await recoverBrokenLanding(git, (tree, phase) => {
-              attempt ??= lease.newAttempt();
-              return checkTargetTipHealth(store, stateDir, settings, tree, attempt, phase);
-            });
-            if (recovered) throw new RollbackApplied(recovered);
+            const landing = await git.landing();
+            if (landing) {
+              const attempt = lease.newAttempt();
+              const activity = lease.events.begin({ goalId: landing.goal, contractHash: landing.contractHash,
+                attemptId: attempt.id, attemptNumber: 1, strategy: 'direct', phase: 'health-checking',
+                provider: 'local', model: 'local', baseCommit: git.commit });
+              try {
+                const recovered = await recoverBrokenLanding(git, (tree, phase) => {
+                  if (phase === 'rollback') activity.phase('rolling-back');
+                  return checkTargetTipHealth(store, stateDir, settings, tree, attempt, phase);
+                }, lease.events, landing);
+                if (recovered) throw new RollbackApplied(recovered);
+              } finally { activity.close(); }
+            }
             healthyTip = git.commit;
           }
           const landed = new Set<string>();
@@ -81,16 +82,19 @@ export async function runTargetLoop(repository: string, state: string, manifest:
           await runTargetQueue(store, stateDir, manifest, settingsPath, {
             read: path => path === settingsPath ? settingsBytes : goalManifest,
             state: (_directory, use) => use(lease),
-          });
+          }, true);
         },
         reportFailure(id, error) {
           console.error(`Goal ${id} failed: ${error instanceof Error ? error.message : String(error)}`);
         },
-      }, planner, files);
+      }, planner, files, lease);
     } catch (error) {
       if (!(error instanceof RollbackApplied)) throw error;
       console.error(error.message);
-      files.writeState('failures.json', recordFailure(parseFailures(files.readFailures()), error.recovery.goal, error.message, false));
+      const { goal } = error.recovery;
+      const failures = recordFailure(parseFailures(files.readFailures()), goal, error.message, false);
+      files.writeState('failures.json', failures);
+      if (failures[goal].count >= 2) lease.history.escalate(goal, undefined, 'health-failed');
       return { line: `wait rollback ${error.recovery.goal}`, status: 1 };
     }
   });

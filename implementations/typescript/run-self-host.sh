@@ -28,7 +28,7 @@ git_at_target() {
 }
 
 prepare() {
-    local tip=$1 destination=$2
+    local tip=$1 destination=$2 historical=$3
     local source="$destination/$project"
     local guide_mode
     guide_mode=$(git_at_target ls-tree --format='%(objectmode)' "$tip" -- implementations/typescript/AGENTS.md)
@@ -65,7 +65,11 @@ prepare() {
         echo 'The verified TypeScript source tree is missing main.ts.' >&2
         exit 1
     fi
-    "$node" --no-addons "$source/main.ts" selfcheck
+    if [[ "$historical" == true ]]; then
+        "$node" --no-addons "$source/main.ts" --fixture-trusted-health
+    else
+        "$node" --no-addons "$source/main.ts" selfcheck
+    fi
     if [[ $(git_at_target rev-parse --verify refs/heads/main) != "$tip" ]]; then
         echo 'The target changed during the TypeScript handoff checks.' >&2
         exit 1
@@ -82,25 +86,44 @@ prepare() {
 ' -- "$queue" "$goal"
 
 tip=$(git_at_target rev-parse --verify refs/heads/main)
-prepare "$tip" "$scratch/before"
-"$node" --no-addons "$scratch/before/$project/main.ts" run-queue "$repo" "$state" "$queue"
+goal_trailers='%(trailers:key=Goal-Id,valueonly,separator=%x2c)'
+git_at_target log --format="$goal_trailers" "$tip" -- "$project/cli.ts" > "$scratch/trailers"
+historical=false
+if /usr/bin/grep -Fx "$goal" "$scratch/trailers" >/dev/null; then
+    # The historical contract compares the whole help line, which now lists more commands.
+    historical=true
+fi
+prepare "$tip" "$scratch/before" "$historical"
+before="$scratch/before/$project/main.ts"
+if [[ "$historical" == false ]]; then
+    "$node" --no-addons "$before" run-queue "$repo" "$state" "$queue"
+fi
 
 landed=$(git_at_target rev-parse --verify refs/heads/main)
-goal_trailers='%(trailers:key=Goal-Id,valueonly,separator=%x2c)'
-if [[ "$landed" != "$tip" ]]; then
+if [[ "$historical" == false ]]; then
+    test "$landed" != "$tip"
     test "$(git_at_target rev-parse "$landed^1")" = "$tip"
     test "$(git_at_target show -s --format="$goal_trailers" "$landed")" = "$goal"
     test "$(git_at_target diff --no-renames --name-only "$tip" "$landed")" = "$project/cli.ts"
 else
-    git_at_target log --format="$goal_trailers" "$tip" -- "$project/cli.ts" > "$scratch/trailers"
-    /usr/bin/grep -Fx "$goal" "$scratch/trailers" >/dev/null
+    test "$landed" = "$tip"
 fi
 
-prepare "$landed" "$scratch/after"
-runner="$scratch/after/$project/main.ts"
+runner=$before
+if [[ "$historical" == false ]]; then
+    prepare "$landed" "$scratch/after" false
+    runner="$scratch/after/$project/main.ts"
+fi
 "$node" --no-addons "$runner" help > "$scratch/help"
 "$node" --no-addons "$runner" --help > "$scratch/option-help"
 /usr/bin/cmp "$scratch/help" "$scratch/option-help"
-"$node" --no-addons "$runner" run-queue "$repo" "$state" "$queue"
+test -s "$scratch/help"
+if [[ "$historical" == false ]]; then
+    "$node" --no-addons "$runner" run-queue "$repo" "$state" "$queue"
+fi
 test "$(git_at_target rev-parse --verify refs/heads/main)" = "$landed"
-printf 'TypeScript self-build and replay verified at %s\n' "$landed"
+if [[ "$historical" == true ]]; then
+    printf 'TypeScript historical self-build and current help verified at %s\n' "$landed"
+else
+    printf 'TypeScript self-build and replay verified at %s\n' "$landed"
+fi

@@ -4,11 +4,17 @@ import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { BigIntStats } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { openConnectivity, type Connectivity } from './native_connectivity.ts';
+import { openEngineEvents, type EngineEvents } from './native_events.ts';
+import { openFailureHistory } from './native_failures.ts';
 
 export type QueueState = {
   reserve(limit: number): boolean;
   newAttempt(): { id: string; write(name: string, bytes: Buffer): void };
   repair: RepairState;
+  events: EngineEvents;
+  connectivity: Connectivity;
+  history: ReturnType<typeof openFailureHistory>;
 };
 export type RepairState = { read(): Buffer | undefined; write(bytes: Buffer): void };
 
@@ -200,7 +206,12 @@ export async function withQueueState<T>(directory: string, action: (state: Queue
       try {
         fsyncSync(rootFd);
         const repair = join(root, 'repairs.json');
+        const events = openEngineEvents(root);
+        events.clearStale();
         const result = await action({
+          events,
+          connectivity: openConnectivity(root, events),
+          history: openFailureHistory(root, events),
           repair: {
             read() {
               verify();

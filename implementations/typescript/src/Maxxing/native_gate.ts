@@ -251,14 +251,18 @@ export async function runGate({ snapshot, sources, checks, trustedEntry, trusted
   const trustedPath = join(trustedDirectory, 'main.mts');
   return cleanup(async () => {
     writeFileSync(trustedPath, trusted, { flag: 'wx', mode: 0o400 });
-    return runSteps(syntax, explicit, step => scratchCommand((mount, env) => {
+    const execute = (step: Step, mount: string, env: Record<string, string>) => {
       const fork = step.kind === 'selfcheck';
       const stagedEntry = fork ? trustedPath : step.kind === 'check' ? entry : undefined;
       const policy = profile(node, mount, stagedEntry, step.kind === 'check' ? candidate : undefined, protectedPaths, fork);
       return runCommand(commandArgs(node, policy, step, stagedEntry), {
         cwd: mount, env, stdin: step.input, timeoutMs: fork ? 25000 : 5000, maxOutputBytes: outputLimit,
       });
-    }));
+    };
+    // Syntax steps only run the trusted parser on stdin; candidate code never executes here.
+    return scratchCommand((mount, env) => runSteps(syntax, explicit, step => step.kind === 'syntax'
+      ? execute(step, mount, env)
+      : scratchCommand((isolatedMount, isolatedEnv) => execute(step, isolatedMount, isolatedEnv))));
   }, () => {
     try { unlinkSync(trustedPath); } catch (error) {
       if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;

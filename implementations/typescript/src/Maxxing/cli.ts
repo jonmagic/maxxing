@@ -16,8 +16,8 @@ async function runTarget(args: readonly string[]): Promise<number> {
     const { runTargetLoop } = await import('./native_target_loop.ts');
     const run = () => runTargetLoop(args[1], args[2], args[3], args[4]);
     if (args[5] !== '--watch') return await run();
-    const { watchRepository } = await import('./native_loop.ts');
-    return await watchRepository(run);
+    const { watchRepository, watchStateEvent } = await import('./native_loop.ts');
+    return await watchRepository(run, watchStateEvent(args[1], args[2]));
   } catch (error) {
     console.error(`Target queue failed: ${error instanceof Error ? error.message : String(error)}`);
     return 1;
@@ -125,7 +125,14 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
   if (args.length === 1 && args[0] === '--fixture-native-watchdog') {
     return import('./native_watchdog_check.ts').then(async ({ validateWatchdogFixture }) => {
       await validateWatchdogFixture();
-      console.log('PASS TypeScriptWatchdogGrandchildCleanup');
+      console.log('PASS TypeScriptWatchdogCleanupAndStalls');
+      return 0;
+    });
+  }
+  if (args.length === 1 && args[0] === '--fixture-native-resilience') {
+    return import('./native_resilience_check.ts').then(async ({ validateResilienceFixture }) => {
+      await validateResilienceFixture();
+      console.log('PASS TypeScriptResilienceState');
       return 0;
     });
   }

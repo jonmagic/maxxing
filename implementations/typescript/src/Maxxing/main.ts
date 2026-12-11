@@ -186,7 +186,10 @@ async function main(args: string[]): Promise<number> {
           console.log('PASS TypeScriptRollbackAndReplay');
           const { validateWatchdogFixture } = await import('./native_watchdog_check.ts');
           await validateWatchdogFixture();
-          console.log('PASS TypeScriptWatchdogGrandchildCleanup');
+          console.log('PASS TypeScriptWatchdogCleanupAndStalls');
+          const { validateResilienceFixture } = await import('./native_resilience_check.ts');
+          await validateResilienceFixture();
+          console.log('PASS TypeScriptResilienceState');
           const { validateRepairFixture } = await import('./native_repair_check.ts');
           await validateRepairFixture();
           console.log('PASS TypeScriptRepairStallAndOscillation');
@@ -231,9 +234,9 @@ async function main(args: string[]): Promise<number> {
       pendingLaunch = { token, entry: { path, bytes: readFileSync(path) } };
       return token;
     };
-    const { runRepositoryLoop, watchRepository } = await import('./native_loop.ts');
+    const { runRepositoryLoop, watchRepository, watchStateEvent } = await import('./native_loop.ts');
     const run = () => runRepositoryLoop(store, state, manifest, launch);
-    return watch ? watchRepository(run) : run();
+    return watch ? watchRepository(run, watchStateEvent(store, state)) : run();
   }
   const { dispatch } = await import('./cli.ts');
   return dispatch(args);

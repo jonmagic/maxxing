@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import { constants as bufferConstants } from 'node:buffer';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
+import type { Readable, Writable } from 'node:stream';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { types } from 'node:util';
 
@@ -10,6 +12,8 @@ export type CommandOptions = {
   env: Record<string, string>;
   stdin?: Buffer;
   timeoutMs: number;
+  silenceTimeoutMs?: number;
+  progress?: WorkspaceProgress;
   maxOutputBytes: number;
   ownedGroup?: boolean;
   extraFds?: number[];
@@ -20,8 +24,14 @@ export type CommandResult = {
   stderr: Buffer;
   code: number | null;
   signal: NodeJS.Signals | null;
-  termination: 'exit' | 'signal' | 'timeout' | 'output_limit';
+  termination: 'exit' | 'signal' | 'timeout' | 'output_limit' | 'hung' | 'livelock';
 };
+
+type WorkspaceProgress = Readonly<{
+  fingerprint: () => Promise<string>;
+  intervalMs: number;
+  windowMs: number;
+}>;
 
 function rejectProxy(value: unknown): void {
   if (types.isProxy(value)) throw new TypeError('Command arguments cannot be proxies');
@@ -92,7 +102,18 @@ function snapshot(argv: readonly string[], options: CommandOptions) {
   if (ownedGroup !== undefined && typeof ownedGroup !== 'boolean') throw new TypeError('Invalid ownedGroup');
   const fds = ownValue(source, 'extraFds');
   const extraFds = fds === undefined ? [] : copyArray(fds, 16, fd => integer(fd, 0, 0x7fffffff));
-  return { args, cwd, env, stdin, timeoutMs, maxOutputBytes, ownedGroup: ownedGroup ?? true, extraFds };
+  const silence = ownValue(source, 'silenceTimeoutMs');
+  const silenceTimeoutMs = silence === undefined ? undefined : integer(silence, 1, 0x7fffffff);
+  const rawProgress = ownValue(source, 'progress');
+  let progress: WorkspaceProgress | undefined;
+  if (rawProgress !== undefined) {
+    const config = record(rawProgress);
+    const fingerprint = ownValue(config, 'fingerprint');
+    if (typeof fingerprint !== 'function' || types.isProxy(fingerprint)) throw new TypeError('Invalid progress fingerprint');
+    const intervalMs = integer(ownValue(config, 'intervalMs'), 1, 0x7fffffff);
+    progress = { fingerprint, intervalMs, windowMs: integer(ownValue(config, 'windowMs'), intervalMs, 0x7fffffff) };
+  }
+  return { args, cwd, env, stdin, timeoutMs, maxOutputBytes, ownedGroup: ownedGroup ?? true, extraFds, silenceTimeoutMs, progress };
 }
 
 function requireDarwin(platform: string): void {
@@ -119,8 +140,9 @@ async function confirmGroupGone(
   probe: () => void,
   now: () => number = () => performance.now(),
   wait: (ms: number) => Promise<unknown> = sleep,
+  graceMs = 1000,
 ): Promise<void> {
-  const deadline = now() + 100;
+  const deadline = now() + graceMs;
   while (now() < deadline) {
     try {
       probe();
@@ -130,36 +152,115 @@ async function confirmGroupGone(
       break;
     }
     const remaining = deadline - now();
-    if (remaining > 0) await wait(Math.min(5, remaining));
+    if (remaining > 0) await wait(Math.min(10, remaining));
   }
   throw new Error('Could not confirm owned process group cleanup within grace period');
 }
 
+// The command never inherits the owner's control or receipt pipes. The guard
+// stays outside any sandbox applied by the command.
+const watchdog = `
+  import { spawn } from 'node:child_process';
+  import { writeSync } from 'node:fs';
+  import { performance } from 'node:perf_hooks';
+  import { createInterface } from 'node:readline';
+  const deadline = performance.now() + Number(process.argv[1]);
+  const kill = () => {
+    for (;;) {
+      try { process.kill(-process.pid, 'SIGKILL'); return; }
+      catch (error) { if (error.code !== 'EINTR') throw error; }
+    }
+  };
+  const tick = () => {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) kill();
+    else setTimeout(tick, Math.min(0x7fffffff, Math.ceil(remaining)));
+  };
+  const finish = result => {
+    try { writeSync(3, JSON.stringify(result)); } finally { kill(); }
+  };
+  tick();
+  process.stdin.on('end', kill).on('error', kill);
+  createInterface({ input: process.stdin, terminal: false }).once('line', line => {
+    try {
+      const { args, env, fds } = JSON.parse(line);
+      // Suppress Node's implicit inheritance from the guard.
+      if (!Object.hasOwn(env, 'NODE_V8_COVERAGE')) Object.defineProperty(env, 'NODE_V8_COVERAGE', { value: undefined });
+      const child = spawn(args[0], args.slice(1), {
+        env, stdio: [4, 1, 2, ...Array.from({ length: fds }, (_, index) => index + 5)],
+      });
+      child.once('error', error => finish({ error: error.code ?? 'UNKNOWN' }));
+      child.once('exit', (code, signal) => finish({ code, signal }));
+    } catch (error) { finish({ error: error.code ?? 'UNKNOWN' }); }
+  });
+`;
+
+export class CommandStalledError extends Error {
+  readonly category: 'hung' | 'livelock' | 'timeout';
+
+  constructor(category: CommandStalledError['category']) {
+    super(`Native command ${category}`);
+    this.category = category;
+  }
+}
+
+export function workspaceProgress(cwd: string, git: string, env: Record<string, string>,
+  windowMs: number, intervalMs = Math.min(windowMs, 5000)): WorkspaceProgress {
+  return {
+    intervalMs, windowMs,
+    async fingerprint() {
+      const hash = createHash('sha256');
+      for (const args of [
+        ['rev-parse', 'HEAD'],
+        ['status', '--porcelain=v1', '-z', '--untracked-files=all'],
+        ['diff', '--no-ext-diff', '--no-textconv', '--binary', 'HEAD', '--'],
+      ]) {
+        const result = await runCommand([git, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], {
+          cwd, env, timeoutMs: 5000, maxOutputBytes: 8 * 1024 * 1024,
+        });
+        if (result.termination !== 'exit' || result.code !== 0) throw new Error('Could not fingerprint workspace Git state');
+        hash.update(result.stdout).update('\0');
+      }
+      return hash.digest('hex');
+    },
+  };
+}
+
 export async function runCommand(argv: readonly string[], options: CommandOptions): Promise<CommandResult> {
   requireDarwin(process.platform);
-  const { args, cwd, env, stdin, timeoutMs, maxOutputBytes, ownedGroup, extraFds } = snapshot(argv, options);
+  const { args, cwd, env, stdin, timeoutMs, maxOutputBytes, ownedGroup, extraFds, silenceTimeoutMs, progress } = snapshot(argv, options);
   const deadline = performance.now() + timeoutMs;
-  const child = spawn(args[0], args.slice(1), {
-    cwd, env, shell: false, detached: ownedGroup,
-    stdio: ['pipe', 'pipe', 'pipe', ...extraFds],
-  });
+  const child = ownedGroup
+    ? spawn(process.execPath, ['--no-addons', '--input-type=module', '--eval', watchdog, String(timeoutMs + 500)], {
+        cwd, env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' }, detached: true,
+        stdio: ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', ...extraFds],
+      })
+    : spawn(args[0], args.slice(1), { cwd, env, stdio: ['pipe', 'pipe', 'pipe', ...extraFds] });
   const pid = child.pid;
   const stdout = child.stdout!;
   const stderr = child.stderr!;
-  const input = child.stdin!;
+  const owner = child.stdin!;
+  const input = ownedGroup ? child.stdio[4] as Writable : owner;
+  const statusPipe = ownedGroup ? child.stdio[3] as Readable : undefined;
 
   return new Promise<CommandResult>((resolve, reject) => {
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let used = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let reason: 'timeout' | 'output_limit' | undefined;
+    let progressTimer: ReturnType<typeof setTimeout> | undefined;
+    let lastOutput = performance.now();
+    let reason: Exclude<CommandResult['termination'], 'exit' | 'signal'> | undefined;
     let failure: Error | undefined;
     let killAttempted = false;
     let exited = false;
+    let status = '';
+    let previousFingerprint: string | undefined;
+    let lastProgress = lastOutput;
+    let outputSinceSample = 0;
 
     function kill(): void {
-      if (killAttempted || pid === undefined || (!ownedGroup && exited)) return;
+      if (killAttempted || pid === undefined || exited) return;
       killAttempted = true;
       try {
         signalTarget(ownedGroup ? -pid : pid, 'SIGKILL');
@@ -172,20 +273,42 @@ export async function runCommand(argv: readonly string[], options: CommandOption
 
     function closePipes(): void {
       input.destroy();
+      owner.destroy();
       stdout.destroy();
       stderr.destroy();
     }
 
-    function stop(why: 'timeout' | 'output_limit'): void {
+    function stop(why: NonNullable<typeof reason>): void {
       reason ??= why;
       kill();
       closePipes();
     }
 
     function tick(): void {
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) stop('timeout');
-      else timer = setTimeout(tick, Math.min(0x7fffffff, Math.ceil(remaining)));
+      const now = performance.now();
+      const silenceDeadline = silenceTimeoutMs === undefined ? Infinity : lastOutput + silenceTimeoutMs;
+      if (now >= deadline) stop('timeout');
+      else if (now >= silenceDeadline) stop('hung');
+      else timer = setTimeout(tick, Math.min(0x7fffffff, Math.ceil(Math.min(deadline, silenceDeadline) - now)));
+    }
+
+    async function sampleProgress(): Promise<void> {
+      if (!progress || exited || reason || failure) return;
+      try {
+        const next = await progress.fingerprint();
+        if (exited || reason || failure) return;
+        const now = performance.now();
+        if (previousFingerprint !== next) lastProgress = now;
+        else if (outputSinceSample > 0 && now - lastProgress >= progress.windowMs) {
+          stop('livelock');
+          return;
+        }
+        outputSinceSample = 0;
+        previousFingerprint = next;
+        progressTimer = setTimeout(() => { void sampleProgress(); }, progress.intervalMs);
+      } catch (error) {
+        if (!exited && !reason) fail(new Error('Workspace progress observation failed', { cause: error }));
+      }
     }
 
     function collect(target: Buffer[], chunk: Buffer): void {
@@ -194,6 +317,8 @@ export async function runCommand(argv: readonly string[], options: CommandOption
         stop('timeout');
         return;
       }
+      lastOutput = performance.now();
+      outputSinceSample += chunk.length;
       const length = Math.min(chunk.length, maxOutputBytes - used);
       if (length > 0) target.push(length === chunk.length ? chunk : Buffer.from(chunk.subarray(0, length)));
       used += length;
@@ -210,13 +335,13 @@ export async function runCommand(argv: readonly string[], options: CommandOption
     child.once('exit', () => {
       exited = true;
       input.destroy();
-      if (ownedGroup) kill();
+      owner.destroy();
     });
     child.once('close', (code, signal) => {
       clearTimeout(timer);
-      if (!reason && performance.now() >= deadline) reason = 'timeout';
+      clearTimeout(progressTimer);
+      if (!reason && !status && performance.now() >= deadline) reason = 'timeout';
       exited = true;
-      if (ownedGroup) kill();
       closePipes();
       void (async () => {
         if (ownedGroup && pid !== undefined) {
@@ -228,6 +353,12 @@ export async function runCommand(argv: readonly string[], options: CommandOption
           }
         }
         if (failure) throw failure;
+        if (ownedGroup && !reason) {
+          if (!status) throw new Error('Native command watchdog exited without a command receipt');
+          const receipt = JSON.parse(status);
+          if ('error' in receipt) throw Object.assign(new Error(`Could not spawn native command (${receipt.error})`), { code: receipt.error });
+          ({ code, signal } = receipt);
+        }
         return {
           stdout: Buffer.concat(out), stderr: Buffer.concat(err), code, signal,
           termination: reason ?? (signal === null ? 'exit' : 'signal'),
@@ -238,11 +369,18 @@ export async function runCommand(argv: readonly string[], options: CommandOption
     stderr.on('data', chunk => collect(err, chunk));
     stdout.on('error', fail);
     stderr.on('error', fail);
-    input.on('error', error => {
-      if (!hasCode(error, 'EPIPE')) fail(error);
-    });
+    statusPipe?.setEncoding('utf8').on('data', chunk => { status += chunk; }).on('error', fail);
+    const ignoreClosed = (error: Error) => {
+      if (!hasCode(error, 'EPIPE') && !hasCode(error, 'ECONNRESET')) fail(error);
+    };
+    input.on('error', ignoreClosed);
+    if (ownedGroup) owner.on('error', ignoreClosed);
     tick();
-    if (!reason) input.end(stdin);
+    if (!reason) {
+      if (ownedGroup) owner.write(JSON.stringify({ args, env, fds: extraFds.length }) + '\n');
+      input.end(stdin);
+      if (progress) void sampleProgress();
+    }
   });
 }
 
@@ -308,6 +446,6 @@ export async function validateCommandFixture(): Promise<void> {
   probes = 0;
   await assert.rejects(confirmGroupGone(() => {
     if (++probes === 2) throw absent;
-  }, now, async () => { clock = 101; }), /within grace/);
+  }, now, async () => { clock = 101; }, 100), /within grace/);
   assert.equal(probes, 1);
 }

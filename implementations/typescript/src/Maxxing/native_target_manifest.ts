@@ -57,7 +57,7 @@ function identifier(input: unknown, label: string): string {
   return text(input, 128, label);
 }
 
-function route<P extends 'openai' | 'copilot'>(input: unknown, provider: P): Route<P> {
+function route<P extends 'openai' | 'copilot' | 'claude'>(input: unknown, provider: P): Route<P> {
   const fields = object(input, ['provider', 'model', 'effort']);
   if (fields.provider !== provider) invalid(`expected ${provider} provider`);
   return Object.freeze({ provider, model: text(fields.model, 128, 'model'), effort: text(fields.effort, 64, 'effort') });
@@ -98,7 +98,7 @@ export function parseTargetGoal(input: unknown, settings: TargetSettings,
 export function parseTargetQueue(raw: Buffer, settings: TargetSettings, allowEmpty = false): TargetQueue {
   const fields = object(parseJson(decode(raw)), [
     'openAiCallsPerDay', 'openAiBuilder', 'copilotBuilder', 'copilotReviewer', 'goals',
-  ], ['retryFailedCandidate']);
+  ], ['retryFailedCandidate', 'claudeBuilder']);
   const { openAiCallsPerDay } = fields;
   if (typeof openAiCallsPerDay !== 'number' || !Number.isInteger(openAiCallsPerDay) || openAiCallsPerDay < 0 || openAiCallsPerDay > 10) {
     invalid('openAiCallsPerDay must be an integer from 0 to 10');
@@ -108,6 +108,7 @@ export function parseTargetQueue(raw: Buffer, settings: TargetSettings, allowEmp
   const openAiBuilder = route(fields.openAiBuilder, 'openai');
   const copilotBuilder = route(fields.copilotBuilder, 'copilot');
   const copilotReviewer = route(fields.copilotReviewer, 'copilot');
+  const claudeBuilder = fields.claudeBuilder === undefined ? undefined : route(fields.claudeBuilder, 'claude');
   if (copilotBuilder.model.trim().toLowerCase() === copilotReviewer.model.trim().toLowerCase()) invalid('Copilot models must be distinct');
   const pathRules = { ...settings, editable: ['**'], protected: [] };
   const ids = new Set<string>();
@@ -125,7 +126,8 @@ export function parseTargetQueue(raw: Buffer, settings: TargetSettings, allowEmp
     }
     return goal;
   }));
-  return Object.freeze({ openAiCallsPerDay, retryFailedCandidate, openAiBuilder, copilotBuilder, copilotReviewer, goals });
+  return Object.freeze({ openAiCallsPerDay, retryFailedCandidate, openAiBuilder, copilotBuilder, copilotReviewer, goals,
+    ...(claudeBuilder && { claudeBuilder }) });
 }
 
 function within(root: string, path: string): boolean {

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { failureSignature } from './native_failures.ts';
 import type { RepairState } from './native_state.ts';
 
 type Attempt = { id: string; write(name: string, bytes: Buffer): unknown };
@@ -41,7 +42,7 @@ export function guardRepair(state: RepairState | undefined, base: string, contra
       if (previous) await stop(attempt, previous, 'candidate');
     },
     async reject(tree: string, attempt: Attempt, signature: string) {
-      const failure = digest(signature.replace(/\bmaxxing-(?:target-queue|native)-[A-Za-z0-9]{6}\b/g, 'maxxing-scratch'));
+      const failure = failureSignature('candidate', signature);
       const previous = entries.find(entry => entry.key === key && entry.failure === failure);
       const next = { key, tree, failure, attempt: attempt.id };
       if (!isRejection(next)) throw new Error('Invalid repair rejection');
