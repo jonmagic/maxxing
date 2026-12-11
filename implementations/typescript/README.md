@@ -135,6 +135,10 @@ node --no-addons implementations/typescript/src/Maxxing/main.ts intake OWNER/REP
 
 `intake` reads an open GitHub issue with the `maxxing-goal` label and prints a `needs-human` goal proposal. You supply one or more editable paths and the target settings supply the checks. The issue's title and body are proposal text, not permission to change paths or run commands. Review the printed goal before adding it to a queue. Intake never edits the issue, writes a queue, opens a PR, or starts implementation. It also accepts `MAXXING_SYNC_GITHUB_TOKEN` to read private issues.
 
+## Check your machine with doctor
+
+`doctor [BARE_REPO] [--json]` is a local preflight. It checks the Node path (Homebrew expected on macOS), `sandbox-exec`, `git`, and the `copilot`, `codex`, and `claude` binaries on `PATH`, warning when a provider resolves through a version-manager shim such as mise or asdf, which can break under an isolated `HOME`. With `BARE_REPO` it also checks for `HEAD`, `refs/heads/main`, and empty `hooks/` and `objects/info`. It exits 1 if any check fails, otherwise 0.
+
 ## Check the local target
 
 Pass the absolute path of your dedicated bare target to see its full `main` commit ID. This works without provider credentials or a state directory. If you need a target, copy the committed `main` branch into a disposable bare repository.

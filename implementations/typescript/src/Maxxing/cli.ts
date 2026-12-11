@@ -11,7 +11,8 @@ const usage = `Usage: maxxing-typescript --help | --version | selfcheck
   approve STATE ID --attempt ATTEMPT --commit SHA [--note TEXT]
   reject STATE ID --attempt ATTEMPT --commit SHA [--reason TEXT]
   pull BARE_REPO STATE SETTINGS REMOTE | push BARE_REPO STATE SETTINGS REMOTE
-  intake OWNER/REPO ISSUE SETTINGS EDITABLE_PATH...`;
+  intake OWNER/REPO ISSUE SETTINGS EDITABLE_PATH...
+  doctor [BARE_REPO] [--json]`;
 
 const operatorFixtures = {
   'markdown-goals': async () => (await import('./native_markdown_goals_check.ts')).validateMarkdownGoalsFixture(),
@@ -204,6 +205,19 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
   }
   if (args.length === 2 && args[0] === 'status') {
     return status(args[1]);
+  }
+  if (command === 'doctor') {
+    const json = args.includes('--json');
+    const rest = args.slice(1).filter(arg => arg !== '--json');
+    if (rest.length > 1 || rest.some(arg => arg.startsWith('--'))) {
+      console.error(usage);
+      return 2;
+    }
+    return import('./native_doctor.ts').then(({ runDoctor, formatDoctor, formatDoctorJson }) => {
+      const result = runDoctor(rest[0]);
+      console.log(json ? formatDoctorJson(result) : formatDoctor(result));
+      return result.ok ? 0 : 1;
+    });
   }
   const fixture = command?.match(/^--fixture-native-(.+)$/)?.[1];
   if (args.length === 1 && fixture && Object.hasOwn(operatorFixtures, fixture)) {

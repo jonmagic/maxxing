@@ -13,6 +13,8 @@ import {
 } from './native_status.ts';
 import { buildStory, detectStagnation, failureSignature, formatStory, formatStoryMarkdown, writeStory } from './native_story.ts';
 import { targetTrailers } from './native_target_queue.ts';
+import { formatDoctor, formatDoctorJson, runDoctor } from './native_doctor.ts';
+import type { DoctorProbes } from './native_doctor.ts';
 
 const sha = (char: string): string => char.repeat(40);
 const dead = (): boolean => false;
@@ -272,6 +274,34 @@ function checkPrettyEvents(): void {
   assert.equal(minimal, '2026-01-01T00:00:00Z  engine.paused  -');
 }
 
+function checkDoctor(): void {
+  const present = new Set(['/usr/bin/sandbox-exec']);
+  const tools: Record<string, string> = { git: '/usr/bin/git', copilot: '/opt/homebrew/bin/copilot', codex: '/opt/homebrew/bin/codex', claude: '/opt/homebrew/bin/claude' };
+  const probes = (overrides: Partial<DoctorProbes> = {}): DoctorProbes => ({
+    platform: 'darwin', execPath: '/opt/homebrew/bin/node', exists: path => present.has(path), which: name => tools[name], list: () => undefined, ...overrides,
+  });
+  const good = runDoctor(undefined, probes());
+  assert.equal(good.ok, true);
+  assert.ok(good.checks.every(check => check.status === 'pass'));
+
+  const shimmed = runDoctor(undefined, probes({ which: name => name === 'codex' ? '/home/u/.local/share/mise/shims/codex' : tools[name] }));
+  assert.equal(shimmed.ok, true);
+  assert.equal(shimmed.checks.find(check => check.name === 'provider:codex')?.status, 'warn');
+
+  const noSandbox = runDoctor(undefined, probes({ exists: () => false }));
+  assert.equal(noSandbox.ok, false);
+  assert.equal(noSandbox.checks.find(check => check.name === 'sandbox-exec')?.status, 'fail');
+  assert.match(formatDoctor(noSandbox), /FAIL sandbox-exec/);
+
+  const repo = runDoctor('/bare.git', probes({ exists: path => path === '/bare.git' || path === '/bare.git/HEAD' || present.has(path), list: path => path.endsWith('hooks') ? ['pre-commit'] : undefined }));
+  assert.equal(repo.checks.find(check => check.name === 'bare-repo')?.status, 'fail');
+  assert.equal(repo.checks.find(check => check.name === 'bare-repo-hooks')?.status, 'fail');
+
+  const parsed = JSON.parse(formatDoctorJson(shimmed));
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.checks[0].name, 'node');
+}
+
 export async function validateOperatorFixture(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'maxxing-operator-'));
   try {
@@ -282,6 +312,7 @@ export async function validateOperatorFixture(): Promise<void> {
     checkScenario(root);
     await checkFollow(root);
     checkStory(root);
+    checkDoctor();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
