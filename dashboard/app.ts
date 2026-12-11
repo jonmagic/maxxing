@@ -13,6 +13,8 @@ let serverId = '';
 let connection: 'connecting' | 'live' | 'polling' | 'offline' = 'connecting';
 let clockOffset = 0;
 let showAllTriage = false;
+type Activity = 'active' | 'attention' | 'idle';
+let activityFilter: 'all' | Activity = 'all';
 // Re-rendering replaces the page, so what a viewer opened is remembered here.
 const opened = new Set<string>();
 let inspecting: { target: string; goal: string } | undefined;
@@ -183,6 +185,28 @@ function engineControls(run: RunStatus): HTMLElement {
   return el('div', 'controls', '', buttons);
 }
 
+function activityOf(run: RunStatus): Activity {
+  if (run.error || run.needsYou.length > 0) return 'attention';
+  return run.engine.state === 'active' || run.engine.state === 'draining' ? 'active' : 'idle';
+}
+
+function hillProgress(run: RunStatus): HTMLElement {
+  const total = run.goals.length;
+  const landed = run.goals.filter(goal => goal.state === 'landed').length;
+  return el('p', 'muted hill', `Hill progress: ${landed}/${total} goals landed (${total ? Math.round((landed / total) * 100) : 0}%)`);
+}
+
+function filterBar(current: Status): HTMLElement {
+  const options: Array<['all' | Activity, string]> = [['all', 'All'], ['active', 'Active'], ['attention', 'Needs attention'], ['idle', 'Idle']];
+  return el('div', 'controls filters', '', options.map(([value, label]) => {
+    const count = value === 'all' ? current.runs.length : current.runs.filter(run => activityOf(run) === value).length;
+    const node = el('button', activityFilter === value ? 'primary' : '', `${label} (${count})`);
+    node.setAttribute('data-filter', value);
+    node.addEventListener('click', () => { activityFilter = value; render(current); });
+    return node;
+  }));
+}
+
 function runCard(run: RunStatus, time: number): HTMLElement {
   if (run.error) {
     return el('section', 'card', '', [
@@ -195,6 +219,7 @@ function runCard(run: RunStatus, time: number): HTMLElement {
       el('h2', '', run.name), pill(run.engine.state),
       ...(controls.has('pause') && token ? [engineControls(run)] : []),
     ]),
+    hillProgress(run),
     el('div', '', '', [el('h3', '', 'Now & next'), nowAndNext(run)]),
     el('div', '', '', [el('h3', '', 'Recent ships'), ships(run, time)]),
     el('div', '', '', [el('h3', '', 'Velocity & friction'), friction(run)]),
@@ -249,13 +274,15 @@ function summary(current: Status): HTMLElement {
 function render(current: Status): void {
   status = current;
   clockOffset = current.time - Date.now();
+  const visible = current.runs.filter(run => activityFilter === 'all' || activityOf(run) === activityFilter);
   const cards = current.runs.length
-    ? current.runs.map(run => runCard(run, current.time))
+    ? (visible.length ? visible.map(run => runCard(run, current.time)) : [el('p', 'muted', 'No projects match this filter.')])
     : [el('p', 'muted', 'No targets configured. Start the dashboard with --target BARE_REPO STATE MANIFEST.')];
   main.replaceChildren(
     summary(current),
     ...(note ? [el('p', 'muted', note)] : []),
     ...[triageSection(current)].filter((node): node is HTMLElement => node !== undefined),
+    ...(current.runs.length ? [filterBar(current)] : []),
     el('div', 'cards', '', cards),
     el('section', '', '', [
       el('h2', '', 'Recent landings'),

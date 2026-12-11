@@ -356,3 +356,64 @@ test('browser renders operator-visible text as text, not markup', async () => {
   assert.ok(page.includes(payload));
   assert.ok(!tags(main).includes('img'));
 });
+
+test('unit: dashboard cards show hill progress and activity filters hide projects', async () => {
+  class Node {
+    tag = ''; className = ''; id = ''; title = ''; textContent = ''; children: Node[] = []; attributes = new Map<string, string>();
+    style: Record<string, string> = {}; listeners: Array<() => void> = [];
+    append(...nodes: Node[]) { this.children.push(...nodes); }
+    replaceChildren(...nodes: Node[]) { this.children = nodes; }
+    addEventListener(_name: string, fn: () => void) { this.listeners.push(fn); }
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+    getAttribute(name: string) { return this.attributes.get(name) ?? null; }
+    hasAttribute(name: string) { return this.attributes.has(name); }
+    removeAttribute(name: string) { this.attributes.delete(name); }
+  }
+  const all = (node: Node): Node[] => [node, ...node.children.flatMap(all)];
+  const text = (node: Node): string => all(node).map(item => item.textContent).join(' | ');
+  const main = new Node();
+  const drawer = new Node();
+  const document = {
+    hidden: false,
+    querySelector: (selector: string) => selector === 'main' ? main : selector === '#drawer' ? drawer : null,
+    querySelectorAll: () => [],
+    createElement: (tag: string) => Object.assign(new Node(), { tag }),
+    createTextNode: (value: string) => Object.assign(new Node(), { tag: '#text', textContent: value }),
+    addEventListener() {},
+  };
+  const goal = (id: string, state: string) => ({ id, title: id, state, failures: 0, commit: null, reason: null, revised: false, dismissed: false, retryRequested: false });
+  const run = (id: string, state: string, goals: unknown[], active: unknown = null) => ({
+    id, name: id, error: null, notices: [], landings: [], escalations: [], approvals: [], needsYou: [], goals,
+    engine: { state, paused: null, draining: null, active, providers: [], events: [] },
+    stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] },
+  });
+  const working = { goalId: 'g2', phase: 'checking', attemptNumber: 1, strategy: 'direct', provider: 'p', model: '', startedAt: null };
+  const status = {
+    host: 'host', time: Date.now(), generatedAt: '', serverId: 'one', load: [0, 0, 0], landings: [],
+    repo: { branch: 'main', commit: 'abc', subject: 's', time: Date.now(), ahead: null, changes: 0 },
+    runs: [
+      run('busy-project', 'active', [goal('g1', 'landed'), goal('g2', 'ready')], working),
+      run('quiet-project', 'idle', [goal('g3', 'landed'), goal('g4', 'landed')]),
+    ],
+    triage: { engines: 2, activeEngines: 1, landed: 3, firstTryRate: null, needsYou: 0, items: [] },
+  };
+  const source = stripTypeScriptTypes(readFileSync(join(here, 'app.ts'), 'utf8'), { mode: 'strip' }).replaceAll('import.meta.url', "'http://localhost/app.js'");
+  runInNewContext(source, {
+    document, URL, JSON, Date, setInterval: () => 0, clearInterval() {}, location: { reload() {} },
+    fetch: async () => ({ ok: true, json: async () => status }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  let page = text(main);
+  assert.ok(page.includes('Hill progress: 1/2 goals landed (50%)'));
+  assert.ok(page.includes('Hill progress: 2/2 goals landed (100%)'));
+  assert.ok(page.includes('busy-project') && page.includes('quiet-project'));
+  const choose = (value: string) => all(main).find(node => node.getAttribute('data-filter') === value)!.listeners[0]();
+  choose('active');
+  page = text(main);
+  assert.ok(page.includes('busy-project') && !page.includes('quiet-project'));
+  choose('idle');
+  page = text(main);
+  assert.ok(!page.includes('busy-project') && page.includes('quiet-project'));
+  choose('attention');
+  assert.ok(text(main).includes('No projects match this filter.'));
+});
