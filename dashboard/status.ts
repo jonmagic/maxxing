@@ -1,41 +1,131 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { lstat, open, readdir } from 'node:fs/promises';
 import { homedir, hostname, loadavg } from 'node:os';
 import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 
 export type GoalState = 'landed' | 'ready' | 'waiting' | 'failed' | 'parked';
 
-export type GoalStatus = { id: string; title: string; state: GoalState; failures: number; commit: string | null };
-
-export type TargetRun = { store: string; state: string; manifest: string };
-export type RunStatus = {
-  name: string;
-  goals: GoalStatus[];
-  landings: Landing[];
+export type GoalStatus = {
+  id: string; title: string; state: GoalState; failures: number; commit: string | null; reason: string | null;
+  // The goal id landed before, but under a different contract, so it is not counted as landed.
+  revised: boolean; dismissed: boolean; retryRequested: boolean;
 };
 
-export type Landing = { commit: string; goal: string; time: number };
+export type TargetRun = { store: string; state: string; manifest: string };
+
+export type EngineState = 'active' | 'draining' | 'paused' | 'backoff' | 'stale' | 'blocked' | 'idle' | 'error';
+export type ActiveAttempt = {
+  goalId: string; attemptId: string; attemptNumber: number; strategy: string; phase: string; provider: string;
+  model: string; startedAt: number | null; updatedAt: number | null; baseCommit: string | null; pid: number; live: boolean;
+};
+export type EngineEvent = {
+  ts: number; kind: string; goalId: string | null; attemptId: string | null; strategy: string | null;
+  outcome: string | null; category: string | null; firstTry: boolean | null; commit: string | null; summary: string;
+};
+export type ProviderHealth = {
+  name: string; status: 'ok' | 'degraded' | 'down'; consecutiveFailures: number; backoffUntil: number | null;
+  lastCategory: string | null; updatedAt: number | null;
+};
+export type AttemptSummary = { attemptNumber: number; strategy: string; outcome: string; category: string; ts: number | null };
+export type Escalation = {
+  goalId: string; category: string; reason: string; updatedAt: number | null; attempts: AttemptSummary[]; suggestedActions: string[];
+};
+export type PendingApproval = { goalId: string; attemptId: string; commit: string; requestedAt: number };
+export type NeedsYou = {
+  target: string; goalId: string; title: string; kind: 'escalation' | 'parked' | 'approval'; category: string;
+  reason: string; updatedAt: number | null; attempts: number; approval: { attemptId: string; commit: string } | null;
+};
+export type Engine = {
+  state: EngineState;
+  paused: { at: number | null; reason: string | null } | null;
+  draining: { at: number | null } | null;
+  active: ActiveAttempt | null;
+  providers: ProviderHealth[];
+  events: EngineEvent[];
+};
+export type RunStats = {
+  landed: number; firstTry: number; firstTryKnown: number; firstTryRate: number | null; failures: { category: string; count: number }[];
+};
+
+export type RunStatus = {
+  id: string;
+  name: string;
+  error: string | null;
+  notices: string[];
+  goals: GoalStatus[];
+  landings: Landing[];
+  engine: Engine;
+  stats: RunStats;
+  needsYou: NeedsYou[];
+  escalations: Escalation[];
+  approvals: PendingApproval[];
+};
+
+export type Landing = { commit: string; goal: string; time: number; subject: string; firstTry: boolean | null };
+
+export type Triage = { engines: number; activeEngines: number; landed: number; firstTryRate: number | null; needsYou: number; items: NeedsYou[] };
 
 export type Status = {
   host: string;
   time: number;
+  generatedAt: string;
+  serverId?: string;
   load: number[];
   repo: { branch: string; commit: string; subject: string; time: number; ahead: number | null; changes: number };
   runs: RunStatus[];
   landings: Landing[];
+  triage: Triage;
+};
+
+export type Detail = {
+  target: string; goal: string; title: string; state: GoalState | 'unknown'; reason: string | null;
+  escalation: Escalation | null; approval: PendingApproval | null; events: EngineEvent[];
 };
 
 type Json = Record<string, unknown>;
+type RawLanding = Landing & { full: string; contractHash: string | null };
 
 const run = promisify(execFile);
 const home = homedir();
 const documentCap = 1024 * 1024;
+const tailBytes = 64 * 1024;
+const tailEvents = 100;
+const feedEvents = 20;
+const targetTimeoutMs = 10000;
+const goalFileCap = 128 * 1024;
+const goalFilesCap = 256;
+const listCap = 50;
+export const idPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/;
+const categoryPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const targetErrors = new Set([
+  'Goal manifest is unreadable', 'Goal manifest is invalid', 'Target repository is unreadable', 'Goal state is unreadable',
+  'Timed out reading target',
+]);
 
 // Status leaves the machine, so shorten the home path and bound every line.
 function tidy(text: string): string {
   return text.replaceAll(home, '~').replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 320);
+}
+
+// Engine-written prose is bounded and stripped of token-shaped strings before it is shown.
+function scrub(value: unknown, cap = 200): string {
+  return tidy(text(value))
+    .replace(/\b(?:gh[pousr]_|github_pat_|sk-|xox[a-z]-)[A-Za-z0-9_-]{8,}/g, '[redacted]')
+    .replace(/\b(bearer|token|password|secret|api[_-]?key)\b(\s*[:=]?\s*)\S+/gi, '$1$2[redacted]')
+    .replace(/\b(?![a-f0-9]{40,64}\b)[A-Za-z0-9+/_-]{40,}={0,2}/g, '[redacted]')
+    .slice(0, cap);
+}
+
+function label(value: unknown, cap = 64): string {
+  return text(value).replace(/[^A-Za-z0-9._:/+@ -]/g, '').slice(0, cap);
+}
+
+function safeCategory(value: unknown): string | null {
+  const category = text(value);
+  return categoryPattern.test(category) ? category : null;
 }
 
 function record(value: unknown): Json {
@@ -50,21 +140,508 @@ function count(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
 }
 
-async function readJson(path: string, optional = false): Promise<unknown> {
+function when(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
+}
+
+function failureCategory(value: unknown): string {
+  const reason = text(value);
+  // Match engine-owned prefixes only. The remainder can contain private diagnostics.
+  if (reason.startsWith('Repair stalled: candidate repeats an earlier rejection')) return 'Repair stalled: candidate repeats an earlier rejection';
+  if (reason.startsWith('Repair stalled: a different candidate has the same failure')) return 'Repair stalled: a different candidate has the same failure';
+  if (/^Invalid independent (verdict|rejection reason)/.test(reason)) return 'Independent reviewer returned an invalid verdict';
+  if (/^(Target checks rejected|Deterministic gate rejected|Candidate rejected: "Deterministic gate rejected)/.test(reason)) return 'Deterministic checks rejected the candidate';
+  if (/^(Target health|Fresh health check|Replay gate) rejected/.test(reason)) return 'Health checks rejected the candidate';
+  if (reason.startsWith('Review rejected:') || reason.startsWith('Candidate rejected:')) return 'Independent review rejected the candidate';
+  if (reason.startsWith('Native inference failed:')) return 'Provider inference failed';
+  if (reason.startsWith('Rolled back unhealthy landing')) return 'Unhealthy landing was rolled back';
+  return 'Goal failed; inspect private engine state';
+}
+
+async function openRegular(path: string, optional: boolean) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
     if (optional && error?.code === 'ENOENT') return undefined;
     throw error;
   });
+  return file;
+}
+
+async function readBounded(path: string, cap: number, optional: boolean): Promise<string | undefined> {
+  const file = await openRegular(path, optional);
   if (!file) return undefined;
   try {
     const meta = await file.stat();
-    if (!meta.isFile() || meta.size > documentCap) throw new Error('Invalid dashboard input');
-    const { bytesRead, buffer } = await file.read(Buffer.alloc(documentCap + 1), 0, documentCap + 1, 0);
+    if (!meta.isFile() || meta.size > cap) throw new Error('Invalid dashboard input');
+    const { bytesRead, buffer } = await file.read(Buffer.alloc(cap + 1), 0, cap + 1, 0);
     if (bytesRead !== meta.size) throw new Error('Dashboard input changed while reading');
-    return JSON.parse(buffer.toString('utf8', 0, bytesRead));
+    return buffer.toString('utf8', 0, bytesRead);
   } finally {
     await file.close();
   }
+}
+
+async function readJson(path: string, optional = false): Promise<unknown> {
+  const raw = await readBounded(path, documentCap, optional);
+  return raw === undefined ? undefined : JSON.parse(raw);
+}
+
+// Engine files beyond the goal list are advisory, so a missing or corrupt one is simply absent.
+async function soft(path: string): Promise<unknown> {
+  return readJson(path, true).catch(() => undefined);
+}
+
+async function listJson(directory: string): Promise<string[]> {
+  const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  return entries.filter(entry => entry.isFile() && entry.name.endsWith('.json') && idPattern.test(entry.name.slice(0, -5)))
+    .map(entry => entry.name.slice(0, -5)).sort().slice(0, listCap);
+}
+
+async function readTail(path: string): Promise<string[]> {
+  const file = await openRegular(path, true).catch(() => undefined);
+  if (!file) return [];
+  try {
+    const meta = await file.stat();
+    if (!meta.isFile()) return [];
+    const start = Math.max(0, meta.size - tailBytes);
+    const buffer = Buffer.alloc(meta.size - start);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
+    const lines = buffer.toString('utf8', 0, bytesRead).split('\n');
+    // A bounded read can begin mid-line.
+    if (start > 0) lines.shift();
+    return lines.filter(line => line.trim() !== '');
+  } finally {
+    await file.close();
+  }
+}
+
+function parseEvent(line: string): EngineEvent | undefined {
+  let value: Json;
+  try { value = record(JSON.parse(line)); } catch { return undefined; }
+  const ts = when(value.ts);
+  const kind = text(value.kind);
+  if (ts === null || !/^[A-Za-z0-9._:-]{1,64}$/.test(kind)) return undefined;
+  const goal = text(value.goalId);
+  const commit = text(value.commit);
+  return {
+    ts, kind, goalId: idPattern.test(goal) ? goal : null, attemptId: label(value.attemptId) || null,
+    strategy: label(value.strategy) || null, outcome: safeCategory(value.outcome), category: safeCategory(value.category),
+    firstTry: typeof value.firstTry === 'boolean' ? value.firstTry : null,
+    commit: /^[a-f0-9]{7,64}$/.test(commit) ? commit : null, summary: scrub(value.summary),
+  };
+}
+
+export async function readEvents(state: string): Promise<EngineEvent[]> {
+  const lines = await readTail(join(state, 'events.jsonl'));
+  return lines.slice(-tailEvents).map(parseEvent).filter((event): event is EngineEvent => event !== undefined);
+}
+
+const isLanded = (event: EngineEvent) => event.commit !== null && /landed$/.test(event.kind) && event.outcome !== 'failed';
+const isFailure = (event: EngineEvent) => /(failed|rejected|error)$/.test(event.kind) || event.outcome === 'failed' || event.outcome === 'rejected';
+
+function alive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    // Another user's process still exists even though this one may not signal it.
+    return (error as { code?: string })?.code === 'EPERM';
+  }
+}
+
+function readActive(value: unknown): ActiveAttempt | null {
+  const file = record(value);
+  if (!idPattern.test(text(file.goalId))) return null;
+  const pid = count(file.pid);
+  const base = text(file.baseCommit);
+  return {
+    goalId: text(file.goalId), attemptId: label(file.attemptId), attemptNumber: count(file.attemptNumber),
+    strategy: label(file.strategy), phase: label(file.phase), provider: label(file.provider), model: label(file.model),
+    startedAt: when(file.startedAt), updatedAt: when(file.updatedAt),
+    baseCommit: /^[a-f0-9]{7,64}$/.test(base) ? base.slice(0, 12) : null, pid, live: alive(pid),
+  };
+}
+
+function readProviders(value: unknown): ProviderHealth[] {
+  return Object.entries(record(record(value).providers)).slice(0, 12).map(([name, raw]): ProviderHealth => {
+    const entry = record(raw);
+    const status = text(entry.status);
+    return {
+      name: label(name, 40), status: status === 'ok' || status === 'degraded' || status === 'down' ? status : 'degraded',
+      consecutiveFailures: count(entry.consecutiveFailures), backoffUntil: when(entry.backoffUntil),
+      lastCategory: safeCategory(entry.lastCategory), updatedAt: when(entry.updatedAt),
+    };
+  });
+}
+
+function readEscalation(id: string, value: unknown): Escalation {
+  const file = record(value);
+  const attempts = Array.isArray(file.attempts) ? file.attempts.slice(-10).map(record) : [];
+  const actions = Array.isArray(file.suggestedActions) ? file.suggestedActions.slice(0, 5) : [];
+  return {
+    goalId: id, category: safeCategory(file.category) ?? 'unknown', reason: scrub(file.reason), updatedAt: when(file.updatedAt),
+    attempts: attempts.map(attempt => ({
+      attemptNumber: count(attempt.attemptNumber), strategy: label(attempt.strategy, 40),
+      outcome: safeCategory(attempt.outcome) ?? 'unknown', category: safeCategory(attempt.category) ?? 'unknown', ts: when(attempt.ts),
+    })),
+    suggestedActions: actions.map(action => scrub(action, 120)).filter(action => action !== ''),
+  };
+}
+
+function pendingApprovals(events: EngineEvent[]): PendingApproval[] {
+  const pending = new Map<string, PendingApproval>();
+  for (const event of events) {
+    if (event.goalId === null) continue;
+    if (event.kind === 'approval.requested' && event.attemptId !== null && event.commit !== null) {
+      pending.set(event.goalId, { goalId: event.goalId, attemptId: event.attemptId, commit: event.commit, requestedAt: event.ts });
+    } else if (event.kind === 'approval.decided' || event.kind === 'approval.cancelled' || isLanded(event)
+      || (event.kind === 'action.applied' && (event.category === 'approve' || event.category === 'reject'))) {
+      pending.delete(event.goalId);
+    }
+  }
+  return [...pending.values()];
+}
+
+const landingFormat = '%h%x1f%H%x1f%P%x1f%ct%x1f%(trailers:key=Goal-Id,valueonly,separator=%x2c)%x1f%(trailers:key=Rollback-Of,valueonly,separator=%x2c)%x1f%(trailers:key=Contract-Hash,valueonly,separator=%x2c)%x1f%s%x1e';
+
+function readLandings(log: string): RawLanding[] {
+  const rows = log.split('\x1e').map(entry => entry.replace(/^\n/, '').split('\x1f'))
+    .filter(fields => fields.length === 8);
+  const rolledBack = new Set(rows.filter(([, , parents, , goal, rollback]) =>
+    goal === '' && /^[a-f0-9]{40}$/.test(rollback) && parents === rollback).map(([, , , , , rollback]) => rollback));
+  return rows.filter(([, full, , , goal, rollback]) =>
+    rollback === '' && !rolledBack.has(full) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(goal))
+    .map(([commit, full, , time, goal, , contract, subject]) => ({
+      commit, full, goal: tidy(goal), time: Number(time) * 1000, subject: tidy(subject),
+      contractHash: /^[a-f0-9]{64}$/.test(contract) ? contract : null, firstTry: null,
+    }));
+}
+
+function publicLanding({ full: _full, contractHash: _hash, ...landing }: RawLanding): Landing {
+  return landing;
+}
+
+const sha = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
+
+// Engines hash a goal's contract in more than one canonical form, so a landing matches if any form does.
+function contractHashes(goal: Json, source?: string): Set<string> {
+  const hashes = new Set<string>();
+  const explicit = text(goal.contractHash);
+  if (/^[a-f0-9]{64}$/.test(explicit)) hashes.add(explicit);
+  if (source !== undefined) {
+    hashes.add(sha(source));
+    const body = text(goal.body);
+    hashes.add(sha(body));
+    hashes.add(sha(body.trim()));
+  }
+  const checks = Array.isArray(goal.checks)
+    ? goal.checks.map(record).map(({ args, expectedOutput }) => ({ args, expectedOutput })) : [];
+  hashes.add(sha(JSON.stringify({
+    id: goal.id, ambitionId: goal.ambitionId, title: goal.title, body: goal.body,
+    editableFiles: goal.editableFiles, contextFiles: goal.contextFiles, checks,
+  })));
+  hashes.add(sha(JSON.stringify({
+    id: goal.id, ambitionId: goal.ambitionId, body: goal.body, language: goal.language ?? 'typescript',
+    editableFiles: goal.editableFiles, contextFiles: goal.contextFiles, checks,
+  })));
+  hashes.add(sha(JSON.stringify(goal)));
+  return hashes;
+}
+
+type LoadedGoal = { goal: Json; source?: string };
+
+function frontmatter(source: string): { fields: Json; body: string } {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n([\s\S]*))?$/.exec(source);
+  if (!match) return { fields: {}, body: source };
+  const fields: Json = {};
+  let list: string[] | undefined;
+  const unquote = (value: string) => value.trim().replace(/^(["'])(.*)\1$/, '$2');
+  for (const line of match[1].split(/\r?\n/)) {
+    const item = /^\s+-\s+(.*)$/.exec(line) ?? /^-\s+(.*)$/.exec(line);
+    if (item && list) { list.push(unquote(item[1])); continue; }
+    const pair = /^([A-Za-z][A-Za-z0-9_-]*):\s*(.*)$/.exec(line);
+    if (!pair) continue;
+    const [, key, value] = pair;
+    if (value === '') { list = []; fields[key] = list; continue; }
+    list = undefined;
+    const inline = /^\[(.*)\]$/.exec(value.trim());
+    fields[key] = inline ? inline[1].split(',').map(unquote).filter(entry => entry !== '') : unquote(value);
+  }
+  return { fields, body: match[2] ?? '' };
+}
+
+function markdownGoal(file: string, source: string): LoadedGoal | undefined {
+  const { fields, body } = frontmatter(source);
+  const id = text(fields.id) || file.replace(/\.md$/, '');
+  if (!idPattern.test(id)) return undefined;
+  const heading = /^#\s+(.+)$/m.exec(body)?.[1];
+  const depends = fields.dependsOn ?? fields['depends-on'] ?? fields.depends_on;
+  return {
+    source,
+    goal: {
+      id, title: text(fields.title) || heading || id, body,
+      dependsOn: Array.isArray(depends) ? depends : typeof depends === 'string' && depends !== '' ? [depends] : [],
+      contractHash: text(fields.contractHash) || text(fields['contract-hash']),
+    },
+  };
+}
+
+async function isDirectory(path: string): Promise<boolean> {
+  return (await lstat(path).catch(() => undefined))?.isDirectory() ?? false;
+}
+
+async function markdownGoals(root: string): Promise<{ goals: LoadedGoal[]; skipped: number }> {
+  const nested = join(root, 'maxxing', 'goals');
+  const directory = await isDirectory(nested) ? nested : root;
+  const entries = await readdir(directory, { withFileTypes: true });
+  const names = entries.filter(entry => entry.isFile() && entry.name.endsWith('.md')).map(entry => entry.name).sort();
+  const goals: LoadedGoal[] = [];
+  let skipped = Math.max(0, names.length - goalFilesCap);
+  for (const name of names.slice(0, goalFilesCap)) {
+    const source = await readBounded(join(directory, name), goalFileCap, false).catch(() => undefined);
+    const goal = source === undefined ? undefined : markdownGoal(name, source);
+    if (goal) goals.push(goal); else skipped++;
+  }
+  return { goals, skipped };
+}
+
+async function loadGoals(manifest: string): Promise<{ goals: LoadedGoal[]; skipped: number }> {
+  if (await isDirectory(manifest)) return markdownGoals(manifest);
+  const queue = await readJson(manifest);
+  const configured = record(queue).goals;
+  if (!Array.isArray(configured)) throw new Error('Goal manifest is invalid');
+  return { goals: configured.map(goal => ({ goal: record(goal) })), skipped: 0 };
+}
+
+async function stage<T>(message: string, work: Promise<T>): Promise<T> {
+  return work.catch(error => {
+    throw new Error(targetErrors.has(error?.message) ? error.message : message);
+  });
+}
+
+async function readLog(store: string): Promise<RawLanding[]> {
+  const { stdout } = await run('/usr/bin/git', [`--git-dir=${store}`, 'log', '--no-notes', '--no-show-signature',
+    '--grep=^Goal-Id:', '--grep=^Rollback-Of:', `--format=${landingFormat}`, 'refs/heads/main', '--'], {
+    env: { GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
+      GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
+    maxBuffer: documentCap, timeout: 5000,
+  });
+  return readLandings(stdout);
+}
+
+function emptyEngine(state: EngineState): Engine {
+  return { state, paused: null, draining: null, active: null, providers: [], events: [] };
+}
+
+function summarize(events: EngineEvent[], goals: GoalStatus[], landed: number): RunStats {
+  const done = events.filter(isLanded);
+  const known = done.filter(event => event.firstTry !== null);
+  const firstTry = known.filter(event => event.firstTry).length;
+  const counts = new Map<string, number>();
+  for (const event of events.filter(isFailure)) {
+    const category = event.category ?? 'unknown';
+    counts.set(category, (counts.get(category) ?? 0) + 1);
+  }
+  if (counts.size === 0) {
+    for (const goal of goals) if (goal.reason) counts.set(goal.reason, (counts.get(goal.reason) ?? 0) + 1);
+  }
+  return {
+    landed, firstTry, firstTryKnown: known.length, firstTryRate: known.length ? firstTry / known.length : null,
+    failures: [...counts].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([category, total]) => ({ category, count: total })),
+  };
+}
+
+function engineState(active: ActiveAttempt | null, paused: boolean, draining: boolean, providers: ProviderHealth[],
+  needsYou: number, ready: number, now: number): EngineState {
+  if (active?.live) return draining ? 'draining' : 'active';
+  if (paused) return 'paused';
+  if (providers.some(provider => provider.status === 'down' && provider.backoffUntil !== null && provider.backoffUntil > now)) return 'backoff';
+  if (active) return 'stale';
+  if (draining) return 'draining';
+  return needsYou > 0 && ready === 0 ? 'blocked' : 'idle';
+}
+
+async function runStatusInner({ store, state, manifest }: TargetRun, id: string, name: string): Promise<RunStatus> {
+  const [{ goals: configured, skipped }, admitted, failureState, landings, files] = await Promise.all([
+    stage('Goal manifest is unreadable', loadGoals(manifest)),
+    stage('Goal state is unreadable', readJson(join(state, 'admitted.json'), true)),
+    stage('Goal state is unreadable', readJson(join(state, 'failures.json'), true)),
+    stage('Target repository is unreadable', readLog(store)),
+    readFiles(state),
+  ]);
+  if (admitted !== undefined && !Array.isArray(admitted)) throw new Error('Goal manifest is invalid');
+  const failures = record(failureState);
+  const seen = new Set<string>();
+  const loaded = [...configured, ...(admitted ?? []).map((goal): LoadedGoal => ({ goal: record(goal) }))]
+    .filter(({ goal }) => !seen.has(text(goal.id)) && seen.add(text(goal.id)));
+
+  const events = files.events;
+  for (const landing of landings) {
+    const match = events.find(event => isLanded(event) && event.firstTry !== null
+      && (landing.full.startsWith(event.commit!) || event.commit!.startsWith(landing.commit)));
+    if (match) landing.firstTry = match.firstTry;
+  }
+  const byGoal = new Map<string, RawLanding[]>();
+  for (const landing of landings) byGoal.set(landing.goal, [...byGoal.get(landing.goal) ?? [], landing]);
+  // A landing counts when its contract matches. Landings without a hash predate contract hashes and match by id.
+  const landingOf = new Map<string, RawLanding>();
+  const revised = new Set<string>();
+  for (const { goal, source } of loaded) {
+    const id = text(goal.id);
+    const candidates = byGoal.get(id) ?? [];
+    const hashes = contractHashes(goal, source);
+    const match = candidates.find(landing => landing.contractHash === null || hashes.has(landing.contractHash));
+    if (match) landingOf.set(id, match);
+    else if (candidates.length > 0) revised.add(id);
+  }
+  const goals = loaded.map(({ goal }): GoalStatus => {
+    const id = text(goal.id);
+    const landed = landingOf.get(id);
+    const failure = record(Object.hasOwn(failures, id) ? failures[id] : undefined);
+    const failedRuns = count(failure.count);
+    const blocked = Array.isArray(goal.dependsOn) && goal.dependsOn.some(dependency => !landingOf.has(String(dependency)));
+    return { id: tidy(id), title: tidy(text(goal.title)), commit: landed?.commit ?? null, failures: failedRuns,
+      reason: !landed && failedRuns > 0 ? tidy(failureCategory(failure.reason)) : null,
+      revised: revised.has(id), dismissed: files.dismissed.has(id), retryRequested: files.retry.has(id),
+      state: landed ? 'landed' : failedRuns >= 2 ? 'parked' : blocked ? 'waiting' : failedRuns > 0 ? 'failed' : 'ready' };
+  });
+
+  const titles = new Map(goals.map(goal => [goal.id, goal]));
+  const open = (goalId: string) => titles.get(goalId)?.state !== 'landed' && !files.dismissed.has(goalId) && !files.retry.has(goalId);
+  const needsYou: NeedsYou[] = [];
+  for (const escalation of files.escalations) {
+    if (!open(escalation.goalId)) continue;
+    needsYou.push({ target: id, goalId: escalation.goalId, title: titles.get(escalation.goalId)?.title ?? escalation.goalId,
+      kind: 'escalation', category: escalation.category, reason: escalation.reason, updatedAt: escalation.updatedAt,
+      attempts: escalation.attempts.length, approval: null });
+  }
+  for (const goal of goals) {
+    if (goal.state !== 'parked' || !open(goal.id) || files.escalations.some(escalation => escalation.goalId === goal.id)) continue;
+    needsYou.push({ target: id, goalId: goal.id, title: goal.title, kind: 'parked', category: 'parked', reason: goal.reason ?? '',
+      updatedAt: null, attempts: goal.failures, approval: null });
+  }
+  const approvals = pendingApprovals(events).filter(approval => !files.approvals.has(approval.goalId) && titles.get(approval.goalId)?.state !== 'landed');
+  for (const approval of approvals) {
+    needsYou.push({ target: id, goalId: approval.goalId, title: titles.get(approval.goalId)?.title ?? approval.goalId,
+      kind: 'approval', category: 'approval', reason: 'Waiting for your decision on a verified candidate.',
+      updatedAt: approval.requestedAt, attempts: 0, approval: { attemptId: approval.attemptId, commit: approval.commit } });
+  }
+  needsYou.splice(listCap);
+
+  const now = Date.now();
+  const ready = goals.filter(goal => goal.state === 'ready' && !goal.dismissed).length;
+  const engine: Engine = {
+    state: engineState(files.active, files.paused !== null, files.draining !== null, files.providers, needsYou.length, ready, now),
+    paused: files.paused, draining: files.draining, active: files.active, providers: files.providers,
+    events: events.slice(-feedEvents).reverse(),
+  };
+  const landed = goals.filter(goal => goal.state === 'landed').length;
+  return {
+    id, name, error: null, notices: skipped > 0 ? [`${skipped} goal ${skipped === 1 ? 'file was' : 'files were'} skipped`] : [],
+    goals, landings: landings.slice(0, 12).map(publicLanding), engine, stats: summarize(events, goals, landed), needsYou,
+    escalations: files.escalations, approvals,
+  };
+}
+
+async function readFiles(state: string) {
+  const [active, pausedFile, drainFile, health, events, escalationIds, dismissed, retry, approvals] = await Promise.all([
+    soft(join(state, 'active-attempt.json')), soft(join(state, 'paused.json')), soft(join(state, 'drain.json')),
+    soft(join(state, 'provider-health.json')), readEvents(state), listJson(join(state, 'escalations')),
+    listJson(join(state, 'dismissed')), listJson(join(state, 'retry-requests')), listJson(join(state, 'approvals')),
+  ]);
+  const escalations = (await Promise.all(escalationIds.slice(0, 20).map(async goalId =>
+    readEscalation(goalId, await soft(join(state, 'escalations', `${goalId}.json`))))))
+    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  const paused = pausedFile === undefined ? null : { at: when(record(pausedFile).pausedAt), reason: scrub(record(pausedFile).reason) || null };
+  const draining = drainFile === undefined ? null : { at: when(record(drainFile).requestedAt) };
+  return {
+    active: active === undefined ? null : readActive(active), paused, draining, providers: readProviders(health), events, escalations,
+    dismissed: new Set(dismissed), retry: new Set(retry), approvals: new Set(approvals),
+  };
+}
+
+function timeout<T>(work: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout;
+  const limit = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Timed out reading target')), targetTimeoutMs); });
+  return Promise.race([work, limit]).finally(() => clearTimeout(timer));
+}
+
+async function runStatus(target: TargetRun, id: string): Promise<RunStatus> {
+  const name = tidy(basename(target.store).replace(/\.git$/, ''));
+  try {
+    return await timeout(runStatusInner(target, id, name));
+  } catch (error) {
+    // Only fixed messages reach the page, never paths or Git output.
+    const message = targetErrors.has((error as Error)?.message) ? (error as Error).message : 'Target status is unavailable';
+    return {
+      id, name, error: message, notices: [], goals: [], landings: [], engine: emptyEngine('error'),
+      stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] }, needsYou: [], escalations: [], approvals: [],
+    };
+  }
+}
+
+// Ids are the target's name, with a suffix when two targets share one.
+export function targetIds(targets: readonly TargetRun[]): string[] {
+  const used = new Map<string, number>();
+  return targets.map(target => {
+    const name = tidy(basename(target.store).replace(/\.git$/, '')).replace(/[^A-Za-z0-9._-]/g, '-') || 'target';
+    const seen = used.get(name) ?? 0;
+    used.set(name, seen + 1);
+    return seen === 0 ? name : `${name}-${seen + 1}`;
+  });
+}
+
+function triage(runs: RunStatus[]): Triage {
+  const known = runs.reduce((total, run) => total + run.stats.firstTryKnown, 0);
+  const firstTry = runs.reduce((total, run) => total + run.stats.firstTry, 0);
+  const items = runs.flatMap(run => run.needsYou).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  return {
+    engines: runs.length,
+    activeEngines: runs.filter(run => run.engine.state === 'active' || run.engine.state === 'draining').length,
+    landed: runs.reduce((total, run) => total + run.stats.landed, 0),
+    firstTryRate: known ? firstTry / known : null,
+    needsYou: items.length, items: items.slice(0, listCap),
+  };
+}
+
+export async function collectStatus(repo: string, targets: readonly TargetRun[] = []): Promise<Status> {
+  const ids = targetIds(targets);
+  const [repoState, settled, log] = await Promise.all([
+    repoStatus(repo), Promise.allSettled(targets.map((target, index) => runStatus(target, ids[index]))),
+    git(repo, ['log', '-80', `--format=${landingFormat}`]),
+  ]);
+  // runStatus already contains its own failures, so a rejection here is a defect that must still stay on one card.
+  const runs = settled.map((result, index) => result.status === 'fulfilled' ? result.value : {
+    id: ids[index], name: ids[index], error: 'Target status is unavailable', notices: [], goals: [], landings: [],
+    engine: emptyEngine('error'), stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] },
+    needsYou: [], escalations: [], approvals: [],
+  });
+  const now = Date.now();
+  return {
+    host: hostname(), time: now, generatedAt: new Date(now).toISOString(), load: loadavg(), repo: repoState, runs,
+    landings: readLandings(log).slice(0, 12).map(publicLanding), triage: triage(runs),
+  };
+}
+
+export async function collectDetail(targets: readonly TargetRun[], status: Status, targetId: string, goalId: string): Promise<Detail | undefined> {
+  const index = status.runs.findIndex(candidate => candidate.id === targetId);
+  const target = targets[index];
+  const found = status.runs[index];
+  if (!target || !found || !idPattern.test(goalId)) return undefined;
+  const goal = found.goals.find(candidate => candidate.id === goalId);
+  const escalation = found.escalations.find(candidate => candidate.goalId === goalId) ?? null;
+  const approval = found.approvals.find(candidate => candidate.goalId === goalId) ?? null;
+  if (!goal && !escalation && !approval) return undefined;
+  const events = (await readEvents(target.state)).filter(event => event.goalId === goalId).slice(-30).reverse();
+  return {
+    target: found.id, goal: goalId, title: goal?.title ?? goalId, state: goal?.state ?? 'unknown', reason: goal?.reason ?? null,
+    escalation, approval, events,
+  };
 }
 
 async function git(repo: string, args: string[]): Promise<string> {
@@ -87,52 +664,4 @@ async function repoStatus(repo: string): Promise<Status['repo']> {
     branch, commit, subject: tidy(subject ?? ''), time: Number(time) * 1000, ahead,
     changes: changes === '' ? 0 : changes.split('\n').length,
   };
-}
-
-const landingFormat = '%h%x1f%H%x1f%P%x1f%ct%x1f%(trailers:key=Goal-Id,valueonly,separator=%x2c)%x1f%(trailers:key=Rollback-Of,valueonly,separator=%x2c)%x1e';
-
-function readLandings(log: string): Landing[] {
-  const rows = log.split('\x1e').map(entry => entry.replace(/^\n/, '').split('\x1f'))
-    .filter(fields => fields.length === 6);
-  const rolledBack = new Set(rows.filter(([, , parents, , goal, rollback]) =>
-    goal === '' && /^[a-f0-9]{40}$/.test(rollback) && parents === rollback).map(([, , , , , rollback]) => rollback));
-  return rows.filter(([, full, , , goal, rollback]) =>
-    rollback === '' && !rolledBack.has(full) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(goal))
-    .map(([commit, , , time, goal]) => ({ commit, goal: tidy(goal), time: Number(time) * 1000 }));
-}
-
-async function runStatus({ store, state, manifest }: TargetRun): Promise<RunStatus> {
-  const [queue, admitted, failureState, { stdout }] = await Promise.all([
-    readJson(manifest), readJson(join(state, 'admitted.json'), true), readJson(join(state, 'failures.json'), true),
-    run('/usr/bin/git', [`--git-dir=${store}`, 'log', '--no-notes', '--no-show-signature',
-      '--grep=^Goal-Id:', '--grep=^Rollback-Of:', `--format=${landingFormat}`, 'refs/heads/main', '--'], {
-      env: { GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1',
-        GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
-      maxBuffer: documentCap, timeout: 5000,
-    }),
-  ]);
-  const configured = record(queue).goals;
-  if (!Array.isArray(configured) || (admitted !== undefined && !Array.isArray(admitted))) {
-    throw new Error('Invalid dashboard goal list');
-  }
-  const landings = readLandings(stdout);
-  const byGoal = new Map(landings.slice().reverse().map(landing => [landing.goal, landing]));
-  const failures = record(failureState);
-  const goals = [...configured, ...(admitted ?? [])].map(record).map((goal): GoalStatus => {
-    const id = text(goal.id);
-    const landed = byGoal.get(id);
-    const failedRuns = count(Object.hasOwn(failures, id) ? record(failures[id]).count : undefined);
-    const blocked = Array.isArray(goal.dependsOn) && goal.dependsOn.some(dependency => !byGoal.has(dependency));
-    return { id: tidy(id), title: tidy(text(goal.title)), commit: landed?.commit ?? null, failures: failedRuns,
-      state: landed ? 'landed' : failedRuns >= 2 ? 'parked' : blocked ? 'waiting' : failedRuns > 0 ? 'failed' : 'ready' };
-  });
-  return { name: tidy(basename(store).replace(/\.git$/, '')), goals, landings: landings.slice(0, 12) };
-}
-
-export async function collectStatus(repo: string, targets: readonly TargetRun[] = []): Promise<Status> {
-  const [repoState, runs, log] = await Promise.all([
-    repoStatus(repo), Promise.all(targets.map(runStatus)),
-    git(repo, ['log', '-80', `--format=${landingFormat}`]),
-  ]);
-  return { host: hostname(), time: Date.now(), load: loadavg(), repo: repoState, runs, landings: readLandings(log).slice(0, 12) };
 }

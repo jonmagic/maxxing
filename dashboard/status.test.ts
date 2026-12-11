@@ -1,17 +1,30 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { createDashboard } from './http.ts';
+import type { Dashboard } from './http.ts';
 import { collectStatus } from './status.ts';
+import type { Status, TargetRun } from './status.ts';
 
-test('engine rollback reopens a goal; human revert leaves it landed', async () => {
+const here = dirname(fileURLToPath(import.meta.url));
+const sha = (value: string) => createHash('sha256').update(value).digest('hex');
+
+type Fixture = { root: string; repo: string; target: TargetRun; git: (...args: string[]) => string; land: (goal: string, hash?: string) => string };
+
+// Each fixture is a disposable checkout, bare target store, and state directory.
+function fixture(manifest: unknown = { goals: [{ id: 'example', title: 'Example' }] }, name = 'target'): Fixture {
   const root = mkdtempSync(join(tmpdir(), 'maxxing-dashboard-'));
   const repo = join(root, 'checkout');
-  const store = join(root, 'target.git');
-  const manifest = join(root, 'queue.json');
-  const state = join(root, 'unused-state');
+  const store = join(root, `${name}.git`);
+  const state = join(root, 'state');
+  const path = join(root, 'queue.json');
   function git(...args: string[]): string {
     return execFileSync('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', ...args], {
       cwd: root, encoding: 'utf8', env: {
@@ -21,28 +34,305 @@ test('engine rollback reopens a goal; human revert leaves it landed', async () =
       },
     }).trim();
   }
-  try {
-    git('init', '-q', '--template=', '--initial-branch=main', repo);
-    git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'Baseline');
-    writeFileSync(join(repo, 'status.txt'), 'landed\n');
-    git('-C', repo, 'add', 'status.txt');
-    git('-C', repo, 'commit', '-q', '-m', 'Land goal', '-m', 'Goal-Id: example');
-    const landing = git('-C', repo, 'rev-parse', 'HEAD');
+  git('init', '-q', '--template=', '--initial-branch=main', repo);
+  git('-C', repo, 'commit', '-q', '--allow-empty', '-m', 'Baseline');
+  mkdirSync(state);
+  writeFileSync(path, typeof manifest === 'string' ? manifest : JSON.stringify(manifest));
+  const sync = () => {
+    rmSync(store, { recursive: true, force: true });
     git('clone', '--quiet', '--bare', '--template=', repo, store);
-    writeFileSync(manifest, JSON.stringify({ goals: [{ id: 'example', title: 'Example' }] }));
-    const status = () => collectStatus(repo, [{ store, state, manifest }]);
+  };
+  sync();
+  const land = (goal: string, hash?: string) => {
+    writeFileSync(join(repo, `${goal}.txt`), `${hash ?? ''}\n`);
+    git('-C', repo, 'add', '.');
+    git('-C', repo, 'commit', '-q', '-m', `Land ${goal}`, '-m', `Goal-Id: ${goal}${hash ? `\nContract-Hash: ${hash}` : ''}`);
+    sync();
+    return git('-C', repo, 'rev-parse', 'HEAD');
+  };
+  return { root, repo, target: { store, state, manifest: path }, git, land };
+}
 
+const clean = (...fixtures: Fixture[]) => { for (const item of fixtures) rmSync(item.root, { recursive: true, force: true }); };
+const write = (item: Fixture, file: string, document: unknown) => {
+  mkdirSync(dirname(join(item.target.state, file)), { recursive: true });
+  writeFileSync(join(item.target.state, file), typeof document === 'string' ? document : JSON.stringify(document));
+};
+
+test('engine rollback reopens a goal; human revert leaves it landed', async () => {
+  const item = fixture();
+  try {
+    const landing = item.land('example');
+    const status = () => collectStatus(item.repo, [item.target]);
     assert.equal((await status()).runs[0].goals[0].state, 'landed');
-    git('-C', repo, 'revert', '--no-edit', landing);
+    item.git('-C', item.repo, 'revert', '--no-edit', landing);
     assert.equal((await status()).landings[0].goal, 'example');
 
-    const baselineTree = git('-C', repo, 'rev-parse', `${landing}^1^{tree}`);
-    const rollback = git(`--git-dir=${store}`, 'commit-tree', baselineTree, '-p', landing, '-m', 'Restore baseline', '-m', `Rollback-Of: ${landing}`);
-    git(`--git-dir=${store}`, 'update-ref', 'refs/heads/main', rollback, landing);
+    const baselineTree = item.git('-C', item.repo, 'rev-parse', `${landing}^1^{tree}`);
+    const rollback = item.git(`--git-dir=${item.target.store}`, 'commit-tree', baselineTree, '-p', landing, '-m', 'Restore baseline', '-m', `Rollback-Of: ${landing}`);
+    item.git(`--git-dir=${item.target.store}`, 'update-ref', 'refs/heads/main', rollback, landing);
     const snapshot = await status();
     assert.equal(snapshot.runs[0].goals[0].state, 'ready');
     assert.deepEqual(snapshot.runs[0].landings, []);
   } finally {
-    rmSync(root, { recursive: true });
+    clean(item);
   }
+});
+
+test('landing follows the Contract-Hash, falling back to Goal-Id only for legacy commits', async () => {
+  const goal = { id: 'example', title: 'Example', body: 'Original contract' };
+  const item = fixture({ goals: [goal] });
+  try {
+    item.land('example', sha('some other contract'));
+    let [run] = (await collectStatus(item.repo, [item.target])).runs;
+    assert.equal(run.goals[0].state, 'ready');
+    assert.equal(run.goals[0].revised, true);
+
+    item.land('example', sha(JSON.stringify(goal)));
+    [run] = (await collectStatus(item.repo, [item.target])).runs;
+    assert.equal(run.goals[0].state, 'landed');
+    assert.equal(run.goals[0].revised, false);
+  } finally {
+    clean(item);
+  }
+  const legacy = fixture();
+  try {
+    legacy.land('example');
+    assert.equal((await collectStatus(legacy.repo, [legacy.target])).runs[0].goals[0].state, 'landed');
+  } finally {
+    clean(legacy);
+  }
+});
+
+test('one broken target degrades only its own card', async () => {
+  const good = fixture(undefined, 'good');
+  const corrupt = fixture('{ not json', 'corrupt');
+  const missing = fixture(undefined, 'missing');
+  try {
+    good.land('example');
+    rmSync(missing.target.store, { recursive: true });
+    const status = await collectStatus(good.repo, [good.target, corrupt.target, missing.target]);
+    assert.equal(status.runs.length, 3);
+    assert.equal(status.runs[0].error, null);
+    assert.equal(status.runs[0].goals[0].state, 'landed');
+    for (const run of status.runs.slice(1)) {
+      assert.equal(run.engine.state, 'error');
+      assert.match(run.error ?? '', /^[A-Za-z ]+$/);
+    }
+    assert.doesNotMatch(JSON.stringify(status), new RegExp(good.root.replaceAll('/', '\\/')));
+  } finally {
+    clean(good, corrupt, missing);
+  }
+});
+
+test('Markdown goal directories load next to JSON manifests', async () => {
+  const item = fixture();
+  try {
+    const goals = join(item.root, 'project', 'maxxing', 'goals');
+    mkdirSync(goals, { recursive: true });
+    writeFileSync(join(goals, 'alpha.md'), '---\nid: alpha\ntitle: Alpha goal\n---\nDo alpha.\n');
+    writeFileSync(join(goals, 'beta.md'), '---\ntitle: Beta goal\ndependsOn:\n  - alpha\n---\nDo beta.\n');
+    item.land('alpha');
+    const target = { ...item.target, manifest: join(item.root, 'project') };
+    const [run] = (await collectStatus(item.repo, [target])).runs;
+    assert.deepEqual(run.goals.map(goal => [goal.id, goal.title, goal.state]), [['alpha', 'Alpha goal', 'landed'], ['beta', 'Beta goal', 'ready']]);
+  } finally {
+    clean(item);
+  }
+});
+
+test('an active attempt is live only while its process exists', async () => {
+  const item = fixture();
+  try {
+    const finished = spawnSync(process.execPath, ['-e', '']).pid;
+    const attempt = (pid: number) => ({
+      version: 1, pid, goalId: 'example', contractHash: sha('x'), attemptId: 'a1', attemptNumber: 2, strategy: 'direct',
+      phase: 'checking', provider: 'alpha', model: 'm1', startedAt: new Date(Date.now() - 90000).toISOString(),
+      updatedAt: new Date().toISOString(), baseCommit: 'abcdef1',
+    });
+    write(item, 'active-attempt.json', attempt(process.pid));
+    let [run] = (await collectStatus(item.repo, [item.target])).runs;
+    assert.equal(run.engine.state, 'active');
+    assert.equal(run.engine.active?.live, true);
+    assert.equal(run.engine.active?.phase, 'checking');
+
+    write(item, 'active-attempt.json', attempt(finished));
+    [run] = (await collectStatus(item.repo, [item.target])).runs;
+    assert.equal(run.engine.state, 'stale');
+    assert.equal(run.engine.active?.live, false);
+
+    rmSync(join(item.target.state, 'active-attempt.json'));
+    write(item, 'paused.json', { pausedAt: new Date().toISOString(), reason: 'Operator pause' });
+    [run] = (await collectStatus(item.repo, [item.target])).runs;
+    assert.equal(run.engine.state, 'paused');
+    write(item, 'provider-health.json', { providers: { alpha: { status: 'down', consecutiveFailures: 3, backoffUntil: Date.now() + 60000, lastCategory: 'rate-limit' } } });
+    rmSync(join(item.target.state, 'paused.json'));
+    [run] = (await collectStatus(item.repo, [item.target])).runs;
+    assert.equal(run.engine.state, 'backoff');
+  } finally {
+    clean(item);
+  }
+});
+
+async function serve(item: Fixture, controls = { pause: false, task: false }): Promise<{ dashboard: Dashboard; url: string }> {
+  const dashboard = createDashboard({
+    repo: item.repo, targets: [item.target], base: '', page: '<html><head></head><body></body></html>', script: 'void 0',
+    controls, host: '127.0.0.1',
+  });
+  await new Promise<void>(resolve => dashboard.server.listen(0, '127.0.0.1', resolve));
+  const address = dashboard.server.address();
+  return { dashboard, url: `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}` };
+}
+
+test('status, events, and detail endpoints stay bounded and validated', async () => {
+  const item = fixture();
+  const secret = `ghp_${'a'.repeat(36)}`;
+  write(item, 'escalations/example.json', {
+    goalId: 'example', reason: `The provider returned ${secret}`, category: 'check-failed', updatedAt: new Date().toISOString(),
+    attempts: [{ attemptNumber: 1, strategy: 'direct', outcome: 'failed', category: 'check-failed', ts: new Date().toISOString() }],
+  });
+  write(item, 'events.jsonl', `${JSON.stringify({ version: 1, ts: new Date().toISOString(), kind: 'attempt.failed', goalId: 'example', category: 'check-failed', summary: 'Check failed' })}\n`);
+  const { dashboard, url } = await serve(item);
+  try {
+    const status = await (await fetch(`${url}/status.json`)).json() as Status;
+    assert.equal(status.serverId, dashboard.serverId);
+    assert.equal(status.triage.needsYou, 1);
+    assert.equal(status.runs[0].needsYou[0].goalId, 'example');
+
+    const detail = await fetch(`${url}/api/detail?target=target&goal=example`);
+    assert.equal(detail.status, 200);
+    const body = await detail.text();
+    assert.doesNotMatch(body, /ghp_/);
+    assert.equal(JSON.parse(body).escalation.attempts.length, 1);
+    assert.equal((await fetch(`${url}/api/detail?target=..%2Fetc&goal=example`)).status, 400);
+    assert.equal((await fetch(`${url}/api/detail?target=target&goal=..%2F..%2Fpasswd`)).status, 404);
+    assert.equal((await fetch(`${url}/api/detail?target=target&goal=missing`)).status, 404);
+
+    const stream = await fetch(`${url}/events`);
+    assert.equal(stream.headers.get('content-type'), 'text/event-stream; charset=utf-8');
+    const reader = stream.body!.getReader();
+    let seen = '';
+    while (!seen.includes('event: snapshot')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      seen += new TextDecoder().decode(value);
+    }
+    await reader.cancel();
+    assert.match(seen, /event: hello\ndata: {"serverId":"[a-f0-9]+"}/);
+    assert.match(seen, /event: snapshot/);
+  } finally {
+    dashboard.close();
+    clean(item);
+  }
+});
+
+test('steering is read only by default and every write is checked', async () => {
+  const item = fixture();
+  write(item, 'events.jsonl', `${JSON.stringify({ version: 1, ts: new Date().toISOString(), kind: 'approval.requested', goalId: 'example', attemptId: 'a1', commit: 'abc1234', summary: 'Candidate ready' })}\n`);
+  const readOnly = await serve(item);
+  const post = (url: string, action: string, body: unknown, token?: string) => fetch(`${url}/api/actions/${action}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { 'x-maxxing-token': token } : {}) }, body: JSON.stringify(body),
+  });
+  try {
+    assert.equal((await post(readOnly.url, 'pause', { target: 'target' })).status, 403);
+    assert.doesNotMatch(await (await fetch(`${readOnly.url}/`)).text(), /maxxing-token/);
+    assert.equal(existsSync(join(item.target.state, 'paused.json')), false);
+  } finally {
+    readOnly.dashboard.close();
+  }
+
+  const { dashboard, url } = await serve(item, { pause: true, task: true });
+  try {
+    const page = await (await fetch(`${url}/`)).text();
+    const token = /name="maxxing-token" content="([a-f0-9]{48})"/.exec(page)?.[1];
+    assert.ok(token);
+    assert.equal((await post(url, 'pause', { target: 'target' })).status, 403);
+    assert.equal((await post(url, 'pause', { target: 'target' }, 'wrong')).status, 403);
+    assert.equal((await post(url, 'pause', { target: 'missing' }, token)).status, 400);
+
+    assert.equal((await post(url, 'pause', { target: 'target', reason: 'Lunch' }, token)).status, 200);
+    assert.equal(JSON.parse(readFileSync(join(item.target.state, 'paused.json'), 'utf8')).reason, 'Lunch');
+    assert.equal(((await (await fetch(`${url}/status.json`)).json()) as Status).runs[0].engine.state, 'paused');
+    assert.equal((await post(url, 'resume', { target: 'target' }, token)).status, 200);
+    assert.equal(existsSync(join(item.target.state, 'paused.json')), false);
+
+    const stale = await post(url, 'approve', { target: 'target', goal: 'example', expectedAttemptId: 'old', expectedCommit: 'abc1234' }, token);
+    assert.equal(stale.status, 409);
+    assert.equal(existsSync(join(item.target.state, 'approvals', 'example.json')), false);
+    const ok = await post(url, 'approve', { target: 'target', goal: 'example', expectedAttemptId: 'a1', expectedCommit: 'abc1234' }, token);
+    assert.equal(ok.status, 200);
+    assert.equal(JSON.parse(readFileSync(join(item.target.state, 'approvals', 'example.json'), 'utf8')).decision, 'approve');
+    assert.equal((await post(url, 'approve', { target: 'target', goal: 'example', expectedAttemptId: 'a1', expectedCommit: 'abc1234' }, token)).status, 409);
+
+    assert.equal((await post(url, 'retry', { target: 'target', goal: 'example', guidance: `Try again\n${'x'.repeat(900)}` }, token)).status, 200);
+    const retry = JSON.parse(readFileSync(join(item.target.state, 'retry-requests', 'example.json'), 'utf8'));
+    assert.equal(retry.resetBudget, true);
+    assert.ok(retry.guidance.length <= 500 && !retry.guidance.includes('\n'));
+    assert.equal((await post(url, 'dismiss', { target: 'target', goal: '../x' }, token)).status, 400);
+
+    const events = readFileSync(join(item.target.state, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    assert.deepEqual(events.filter(event => event.kind === 'action.applied').map(event => event.category), ['pause', 'resume', 'approve', 'retry']);
+  } finally {
+    dashboard.close();
+    clean(item);
+  }
+
+  const limited = fixture();
+  const pauseOnly = await serve(limited, { pause: true, task: false });
+  try {
+    const token = /content="([a-f0-9]{48})"/.exec(await (await fetch(`${pauseOnly.url}/`)).text())?.[1];
+    const response = await post(pauseOnly.url, 'retry', { target: 'target', goal: 'example' }, token);
+    assert.equal(response.status, 403);
+  } finally {
+    pauseOnly.dashboard.close();
+    clean(limited);
+  }
+});
+
+test('browser renders operator-visible text as text, not markup', async () => {
+  class Node {
+    tag = ''; className = ''; id = ''; title = ''; textContent = ''; children: Node[] = []; attributes = new Map<string, string>();
+    style: Record<string, string> = {};
+    append(...nodes: Node[]) { this.children.push(...nodes); }
+    replaceChildren(...nodes: Node[]) { this.children = nodes; }
+    addEventListener() {}
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+    getAttribute(name: string) { return this.attributes.get(name) ?? null; }
+    hasAttribute(name: string) { return this.attributes.has(name); }
+    removeAttribute(name: string) { this.attributes.delete(name); }
+    get lastChild() { return this.children.at(-1) ?? null; }
+  }
+  const text = (node: Node): string => [node.textContent, ...node.children.map(text)].join(' ');
+  const tags = (node: Node): string[] => [node.tag, ...node.children.flatMap(tags)];
+  const main = new Node();
+  const drawer = new Node();
+  const document = {
+    hidden: false,
+    querySelector: (selector: string) => selector === 'main' ? main : selector === '#drawer' ? drawer : null,
+    querySelectorAll: () => [],
+    createElement: (tag: string) => Object.assign(new Node(), { tag }),
+    createTextNode: (value: string) => Object.assign(new Node(), { tag: '#text', textContent: value }),
+    addEventListener() {},
+  };
+  const payload = '<img src=x onerror=alert(1)>';
+  const run = {
+    id: 'target', name: payload, error: null, notices: [], landings: [], escalations: [], approvals: [], needsYou: [],
+    goals: [{ id: 'example', title: 'Example', state: 'parked', failures: 3, commit: null, reason: payload, revised: false, dismissed: false, retryRequested: false }],
+    engine: { state: 'idle', paused: null, draining: null, active: null, providers: [], events: [{ ts: Date.now(), kind: 'attempt.failed', goalId: 'example', category: 'check-failed', summary: payload }] },
+    stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [{ category: 'check-failed', count: 3 }] },
+  };
+  const status = {
+    host: 'host', time: Date.now(), generatedAt: '', serverId: 'one', load: [0, 0, 0], landings: [],
+    repo: { branch: 'main', commit: 'abc', subject: payload, time: Date.now(), ahead: null, changes: 0 },
+    runs: [run], triage: { engines: 1, activeEngines: 0, landed: 0, firstTryRate: null, needsYou: 0, items: [] },
+  };
+  const source = stripTypeScriptTypes(readFileSync(join(here, 'app.ts'), 'utf8'), { mode: 'strip' }).replaceAll('import.meta.url', "'http://localhost/app.js'");
+  runInNewContext(source, {
+    document, URL, JSON, Date, setInterval: () => 0, clearInterval() {}, location: { reload() {} },
+    fetch: async () => ({ ok: true, json: async () => status }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const page = text(main);
+  assert.ok(page.includes(payload));
+  assert.ok(!tags(main).includes('img'));
 });

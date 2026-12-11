@@ -1,9 +1,24 @@
-import type { GoalStatus, Landing, RunStatus, Status } from './status.ts';
+import type { Detail, EngineEvent, GoalStatus, Landing, NeedsYou, RunStatus, Status } from './status.ts';
 
-const refreshMs = 2000;
+const pollMs = 3000;
+const triageVisible = 5;
 const main = document.querySelector('main')!;
-const pulse = document.querySelector('#pulse')!;
+const drawer = document.querySelector('#drawer')!;
+const meta = (name: string) => document.querySelector(`meta[name="${name}"]`)?.getAttribute('content') ?? '';
+const token = meta('maxxing-token');
+const controls = new Set(meta('maxxing-controls').split(',').filter(Boolean));
 
+let status: Status | undefined;
+let serverId = '';
+let connection: 'connecting' | 'live' | 'polling' | 'offline' = 'connecting';
+let clockOffset = 0;
+let showAllTriage = false;
+// Re-rendering replaces the page, so what a viewer opened is remembered here.
+const opened = new Set<string>();
+let inspecting: { target: string; goal: string } | undefined;
+let note = '';
+
+// Every dynamic value is set as text, never parsed as markup.
 function el(tag: string, className = '', text = '', children: Node[] = []): HTMLElement {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -11,6 +26,8 @@ function el(tag: string, className = '', text = '', children: Node[] = []): HTML
   node.append(...children);
   return node;
 }
+
+const pill = (state: string, text = state) => el('span', `pill ${state}`, text);
 
 function ago(time: number | null, now: number): string {
   if (time === null) return 'never';
@@ -21,69 +38,370 @@ function ago(time: number | null, now: number): string {
   return `${Math.round(seconds / 86400)}d ago`;
 }
 
+function clock(milliseconds: number): string {
+  const total = Math.max(0, Math.floor(milliseconds / 1000));
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const hours = Math.floor(total / 3600);
+  return `${hours > 0 ? `${hours}:` : ''}${pad(Math.floor(total / 60) % 60)}:${pad(total % 60)}`;
+}
+
+const percent = (rate: number | null) => rate === null ? 'n/a' : `${Math.round(rate * 100)}%`;
+const now = () => Date.now() + clockOffset;
+
+function tick(): void {
+  for (const node of document.querySelectorAll('[data-since]')) {
+    node.textContent = clock(now() - Number(node.getAttribute('data-since')));
+  }
+  for (const node of document.querySelectorAll('[data-until]')) {
+    const left = Number(node.getAttribute('data-until')) - now();
+    node.textContent = left > 0 ? `retry in ${clock(left)}` : 'retrying soon';
+  }
+}
+
 function goalRow(goal: GoalStatus): HTMLElement {
   const detail = goal.commit ?? (goal.failures > 0 ? `${goal.failures} failed ${goal.failures === 1 ? 'run' : 'runs'}` : '');
   return el('li', `goal ${goal.state}`, '', [
-    el('span', 'badge', goal.state),
-    el('span', 'id', goal.id),
-    el('span', 'title', goal.title),
-    el('span', 'detail', detail),
+    pill(goal.state), el('span', 'id', goal.id), el('span', 'title', goal.title), el('span', 'detail', detail),
+    ...(goal.revised ? [el('span', 'reason', 'The contract changed since an earlier landing, so this goal is not counted as landed.')] : []),
+    ...(goal.reason ? [el('span', 'reason', goal.reason)] : []),
   ]);
 }
 
-function runCard(run: RunStatus, now: number): HTMLElement {
-  const landed = run.goals.filter(goal => goal.state === 'landed').length;
-  return el('section', 'run', '', [
-    el('h2', '', run.name),
-    el('p', 'facts', `${landed}/${run.goals.length} goals landed · last landing ${ago(run.landings[0]?.time ?? null, now)}`),
-    el('ul', 'goals', '', run.goals.map(goalRow)),
+function nowAndNext(run: RunStatus): HTMLElement {
+  const { engine } = run;
+  const lines: Node[] = [];
+  const active = engine.active;
+  if (active && engine.state !== 'stale') {
+    const elapsed = el('span', 'clock', active.startedAt === null ? '' : clock(now() - active.startedAt));
+    if (active.startedAt !== null) elapsed.setAttribute('data-since', String(active.startedAt));
+    lines.push(el('div', 'line', '', [
+      pill('active', active.phase), el('span', 'id', active.goalId),
+      el('span', 'muted', `attempt ${active.attemptNumber} · ${active.strategy} · ${active.provider}${active.model ? `/${active.model}` : ''}`),
+      elapsed,
+    ]));
+  } else if (engine.state === 'stale' && active) {
+    lines.push(el('div', 'line', '', [
+      pill('stale', 'stale'), el('span', 'id', active.goalId),
+      el('span', 'muted', `The engine that started attempt ${active.attemptNumber} is no longer running.`),
+    ]));
+  }
+  if (engine.paused) {
+    lines.push(el('div', 'line', '', [pill('paused'), el('span', 'muted', engine.paused.reason ?? 'Paused by an operator')]));
+  }
+  if (engine.draining) lines.push(el('div', 'line', '', [pill('draining'), el('span', 'muted', 'Finishing the current attempt, then stopping')]));
+  for (const provider of engine.providers) {
+    if (provider.status === 'ok') continue;
+    const until = el('span', 'detail', '');
+    if (provider.backoffUntil !== null && provider.backoffUntil > now()) until.setAttribute('data-until', String(provider.backoffUntil));
+    lines.push(el('div', 'line', '', [
+      pill(provider.status === 'down' ? 'backoff' : 'degraded', `${provider.name} ${provider.status}`),
+      el('span', 'muted', provider.lastCategory ? `${provider.consecutiveFailures} failures · ${provider.lastCategory}` : `${provider.consecutiveFailures} failures`),
+      until,
+    ]));
+  }
+  if (lines.length === 0) {
+    const label = engine.state === 'blocked' ? 'Waiting for you' : engine.state === 'error' ? 'Unavailable' : 'Idle';
+    lines.push(el('div', 'line', '', [pill(engine.state === 'blocked' ? 'blocked' : 'idle', label.toLowerCase()), el('span', 'muted', 'No attempt is running')]));
+  }
+  const next = run.goals.filter(goal => goal.state === 'ready').slice(0, 3);
+  const live = engine.state === 'active' || engine.state === 'draining';
+  return el('div', `now ${live ? 'active' : ''}`, '', [
+    ...lines,
+    ...(next.length ? [el('p', 'muted', `Next: ${next.map(goal => goal.id).join(', ')}`)] : []),
   ]);
 }
 
-function landingRow(landing: Landing, now: number): HTMLElement {
+function ships(run: RunStatus, time: number): HTMLElement {
+  if (run.landings.length === 0) return el('p', 'muted', 'Nothing has landed yet.');
+  return el('ul', '', '', run.landings.slice(0, 5).map((landing: Landing) => el('li', '', '', [
+    el('span', landing.firstTry === true ? 'ok' : 'muted', landing.firstTry === true ? '✓ first try' : landing.firstTry === false ? 'retried' : '·'),
+    el('code', '', landing.commit), el('span', 'id', landing.goal), el('span', 'title', landing.subject),
+    el('span', 'detail', ago(landing.time, time)),
+  ])));
+}
+
+function friction(run: RunStatus): HTMLElement {
+  const total = run.stats.failures.reduce((sum, item) => sum + item.count, 0);
+  return el('div', '', '', [
+    el('p', '', `First try ${percent(run.stats.firstTryRate)} · ${run.stats.landed} landed · ${total} ${total === 1 ? 'failure' : 'failures'}`),
+    ...(total ? [
+      el('div', 'bar', '', run.stats.failures.map(item => {
+        const part = el('i');
+        part.style.width = `${(item.count / total) * 100}%`;
+        part.title = `${item.category}: ${item.count}`;
+        return part;
+      })),
+      el('p', 'muted', run.stats.failures.map(item => `${item.category} ${item.count}`).join(' · ')),
+    ] : []),
+    ...(run.engine.providers.length ? [el('p', '', '', run.engine.providers.flatMap(provider => [pill(provider.status, provider.name), document.createTextNode(' ')]))] : []),
+  ]);
+}
+
+function feed(run: RunStatus, time: number): HTMLElement {
+  const key = `${run.id}:feed`;
+  const details = el('details', '', '', [
+    el('summary', '', `Recent activity (${run.engine.events.length})`),
+    el('ul', '', '', run.engine.events.map((event: EngineEvent) => el('li', '', '', [
+      el('span', 'detail', ago(event.ts, time)),
+      el('span', 'id', event.kind),
+      ...(event.goalId ? [el('span', 'muted', event.goalId)] : []),
+      ...(event.category ? [el('span', 'muted', event.category)] : []),
+      el('span', 'reason', event.summary),
+    ]))),
+  ]);
+  if (opened.has(key)) details.setAttribute('open', '');
+  details.addEventListener('toggle', () => (details.hasAttribute('open') ? opened.add(key) : opened.delete(key)));
+  return details;
+}
+
+async function post(action: string, body: Record<string, unknown>): Promise<boolean> {
+  try {
+    const response = await fetch(new URL(`api/actions/${action}`, import.meta.url), {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-maxxing-token': token }, body: JSON.stringify(body),
+    });
+    const result = await response.json().catch(() => ({})) as { error?: string };
+    note = response.ok ? `${action} applied` : (result.error ?? `${action} failed`);
+    return response.ok;
+  } catch {
+    note = `${action} failed`;
+    return false;
+  } finally {
+    if (status) render(status);
+  }
+}
+
+function engineControls(run: RunStatus): HTMLElement {
+  const state = run.engine.state;
+  const button = (action: string, label: string) => {
+    const node = el('button', '', label);
+    node.addEventListener('click', () => void post(action, { target: run.id }));
+    return node;
+  };
+  const buttons = state === 'paused' || state === 'draining'
+    ? [button('resume', 'Resume')]
+    : [button('pause', 'Pause'), button('drain', 'Drain')];
+  return el('div', 'controls', '', buttons);
+}
+
+function runCard(run: RunStatus, time: number): HTMLElement {
+  if (run.error) {
+    return el('section', 'card', '', [
+      el('div', 'head', '', [el('h2', '', run.name), pill('error')]),
+      el('p', 'error-badge', run.error),
+    ]);
+  }
+  return el('section', 'card', '', [
+    el('div', 'head', '', [
+      el('h2', '', run.name), pill(run.engine.state),
+      ...(controls.has('pause') && token ? [engineControls(run)] : []),
+    ]),
+    el('div', '', '', [el('h3', '', 'Now & next'), nowAndNext(run)]),
+    el('div', '', '', [el('h3', '', 'Recent ships'), ships(run, time)]),
+    el('div', '', '', [el('h3', '', 'Velocity & friction'), friction(run)]),
+    ...(run.notices.length ? [el('p', 'muted', run.notices.join(' · '))] : []),
+    feed(run, time),
+    el('details', '', '', [
+      el('summary', '', `Goals (${run.goals.filter(goal => goal.state === 'landed').length}/${run.goals.length} landed)`),
+      el('ul', '', '', run.goals.map(goalRow)),
+    ]),
+  ]);
+}
+
+function triageItem(item: NeedsYou, time: number): HTMLElement {
+  const inspect = el('button', '', 'Inspect');
+  inspect.addEventListener('click', () => void inspectGoal(item.target, item.goalId));
   return el('li', '', '', [
-    el('code', '', landing.commit),
-    el('span', 'id', landing.goal),
-    el('span', 'detail', ago(landing.time, now)),
+    pill(item.kind), el('span', 'id', `${item.target} / ${item.goalId}`), el('span', 'title', item.reason || item.title),
+    el('span', 'muted', item.category), el('span', 'detail', ago(item.updatedAt, time)), inspect,
   ]);
 }
 
-function render(status: Status): void {
-  const { repo } = status;
-  const facts = [
-    `${repo.branch} at ${repo.commit}, ${ago(repo.time, status.time)}`,
-    repo.ahead === null ? 'no upstream' : `${repo.ahead} ahead of upstream`,
-    `${repo.changes} uncommitted ${repo.changes === 1 ? 'change' : 'changes'}`,
-    `load ${status.load.map(value => value.toFixed(1)).join(' ')}`,
-  ];
-  const runs = status.runs.length
-    ? status.runs.map(run => runCard(run, status.time))
-    : [el('p', 'empty', 'No targets configured. Start the dashboard with --target BARE_REPO STATE MANIFEST.')];
+function triageSection(current: Status): HTMLElement | undefined {
+  const items = current.triage.items;
+  if (items.length === 0) return undefined;
+  const shown = showAllTriage ? items : items.slice(0, triageVisible);
+  const hidden = items.length - triageVisible;
+  const children: Node[] = [el('h2', '', `Needs you (${current.triage.needsYou})`), el('ul', 'triage', '', shown.map(item => triageItem(item, current.time)))];
+  if (hidden > 0) {
+    const toggle = el('button', '', showAllTriage ? 'Show fewer' : `Show ${hidden} more`);
+    toggle.addEventListener('click', () => { showAllTriage = !showAllTriage; render(current); });
+    children.push(toggle);
+  }
+  return el('section', '', '', children);
+}
+
+function summary(current: Status): HTMLElement {
+  const stat = (value: string, label: string, alert = false) => el('div', `stat ${alert ? 'alert' : ''}`, '', [el('b', '', value), el('span', '', label)]);
+  const { triage } = current;
+  const label = connection === 'live' ? 'live' : connection === 'polling' ? 'polling' : connection === 'offline' ? 'not responding' : 'connecting';
+  const pulse = el('span', connection === 'live' ? 'live' : connection === 'offline' ? 'stale' : 'polling', label);
+  pulse.id = 'pulse';
+  return el('section', 'strip', '', [
+    el('div', '', '', [el('h1', '', `Maxxing on ${current.host}`), el('p', 'muted', `${current.repo.branch} at ${current.repo.commit} · ${current.repo.subject}`)]),
+    stat(`${triage.activeEngines}/${triage.engines}`, 'engines active'),
+    stat(String(triage.landed), 'landed'),
+    stat(percent(triage.firstTryRate), 'first try'),
+    stat(String(triage.needsYou), 'needs you', triage.needsYou > 0),
+    pulse,
+  ]);
+}
+
+function render(current: Status): void {
+  status = current;
+  clockOffset = current.time - Date.now();
+  const cards = current.runs.length
+    ? current.runs.map(run => runCard(run, current.time))
+    : [el('p', 'muted', 'No targets configured. Start the dashboard with --target BARE_REPO STATE MANIFEST.')];
   main.replaceChildren(
-    el('section', 'summary', '', [el('h1', '', `Maxxing on ${status.host}`), el('p', 'facts', facts.join(' · ')), el('p', 'subject', repo.subject)]),
-    ...runs,
-    el('section', 'landings', '', [
+    summary(current),
+    ...(note ? [el('p', 'muted', note)] : []),
+    ...[triageSection(current)].filter((node): node is HTMLElement => node !== undefined),
+    el('div', 'cards', '', cards),
+    el('section', '', '', [
       el('h2', '', 'Recent landings'),
-      el('ul', '', '', status.landings.map(landing => landingRow(landing, status.time))),
+      el('ul', '', '', current.landings.map(landing => el('li', '', '', [
+        el('code', '', landing.commit), el('span', 'id', landing.goal), el('span', 'detail', ago(landing.time, current.time)),
+      ]))),
     ]),
   );
+  tick();
 }
 
-async function refresh(): Promise<void> {
+function closeDrawer(): void {
+  inspecting = undefined;
+  drawer.setAttribute('hidden', '');
+  drawer.replaceChildren();
+}
+
+function drawerBody(detail: Detail): Node[] {
+  const { target, goal } = detail;
+  const feedback = Object.assign(el('textarea'), { rows: 3, placeholder: 'Feedback or guidance (required to reject)', maxLength: 1000 }) as HTMLTextAreaElement;
+  const act = (action: string, extra: Record<string, unknown> = {}) => {
+    const node = el('button', action === 'approve' ? 'primary' : action === 'reject' || action === 'dismiss' ? 'danger' : '', action[0].toUpperCase() + action.slice(1));
+    node.addEventListener('click', async () => {
+      const text = feedback.value.trim();
+      const body = { target, goal, ...extra, ...(action === 'retry' ? { guidance: text } : { feedback: text }) };
+      if (await post(action, body)) closeDrawer();
+    });
+    return node;
+  };
+  const escalation = detail.escalation;
+  return [
+    el('div', 'row', '', [el('h2', '', goal), pill(detail.state)]),
+    el('p', 'muted', `${target} · ${detail.title}`),
+    ...(detail.reason ? [el('p', '', detail.reason)] : []),
+    ...(escalation ? [
+      el('h3', '', 'Escalation'),
+      el('p', '', `${escalation.category}: ${escalation.reason}`),
+      ...(escalation.attempts.length ? [el('table', '', '', [
+        el('tr', '', '', ['#', 'Strategy', 'Outcome', 'Category'].map(name => el('th', '', name))),
+        ...escalation.attempts.map(attempt => el('tr', '', '', [
+          String(attempt.attemptNumber), attempt.strategy, attempt.outcome, attempt.category,
+        ].map(value => el('td', '', value)))),
+      ])] : []),
+      ...(escalation.suggestedActions.length ? [el('ul', '', '', escalation.suggestedActions.map(item => el('li', '', item)))] : []),
+    ] : []),
+    ...(detail.approval ? [el('h3', '', 'Pending approval'), el('p', 'mono', `attempt ${detail.approval.attemptId} · commit ${detail.approval.commit}`)] : []),
+    el('h3', '', 'Recent events'),
+    el('ul', '', '', detail.events.map(event => el('li', '', '', [
+      el('span', 'detail', ago(event.ts, now())), el('span', 'id', event.kind), el('span', 'reason', event.summary),
+    ]))),
+    ...(controls.has('task') && token ? [
+      el('h3', '', 'Actions'), feedback,
+      el('div', 'row', '', [
+        ...(detail.approval ? [
+          act('approve', { expectedAttemptId: detail.approval.attemptId, expectedCommit: detail.approval.commit }),
+          act('reject', { expectedAttemptId: detail.approval.attemptId, expectedCommit: detail.approval.commit }),
+        ] : []),
+        act('retry'), act('dismiss'),
+      ]),
+    ] : []),
+  ];
+}
+
+async function inspectGoal(target: string, goal: string): Promise<void> {
+  inspecting = { target, goal };
+  const close = el('button', '', 'Close');
+  close.addEventListener('click', closeDrawer);
+  drawer.removeAttribute('hidden');
+  drawer.replaceChildren(close, el('p', 'muted', 'Loading…'));
+  try {
+    const url = new URL('api/detail', import.meta.url);
+    url.searchParams.set('target', target);
+    url.searchParams.set('goal', goal);
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) throw new Error(String(response.status));
+    const detail = await response.json() as Detail;
+    if (inspecting?.target === target && inspecting.goal === goal) drawer.replaceChildren(close, ...drawerBody(detail));
+  } catch {
+    drawer.replaceChildren(close, el('p', 'muted', 'Details are not available.'));
+  }
+}
+
+function accept(next: Status & { serverId?: string }): void {
+  // A restarted server may serve a newer page, so reload instead of mixing versions.
+  if (next.serverId && serverId && next.serverId !== serverId) {
+    location.reload();
+    return;
+  }
+  if (next.serverId) serverId = next.serverId;
+  render(next);
+}
+
+let timer: ReturnType<typeof setInterval> | undefined;
+
+async function poll(): Promise<void> {
   if (document.hidden) return;
   try {
     // Resolve beside this script so the page also works under a proxy path.
     const response = await fetch(new URL('status.json', import.meta.url), { cache: 'no-store' });
     if (!response.ok) throw new Error(String(response.status));
-    render(await response.json() as Status);
-    pulse.className = 'live';
-    pulse.textContent = 'live';
+    accept(await response.json() as Status);
+    if (connection !== 'live') connection = 'polling';
   } catch {
-    pulse.className = 'stale';
-    pulse.textContent = 'not responding';
+    connection = 'offline';
+    if (status) render(status);
   }
 }
 
-document.addEventListener('visibilitychange', () => void refresh());
-setInterval(() => void refresh(), refreshMs);
-void refresh();
+function startPolling(): void {
+  if (timer === undefined) {
+    timer = setInterval(() => void poll(), pollMs);
+    void poll();
+  }
+}
+
+function stopPolling(): void {
+  clearInterval(timer);
+  timer = undefined;
+}
+
+function connect(): void {
+  if (typeof EventSource === 'undefined') {
+    startPolling();
+    return;
+  }
+  const source = new EventSource(new URL('events', import.meta.url));
+  source.addEventListener('hello', event => {
+    const id = (JSON.parse((event as MessageEvent).data) as { serverId: string }).serverId;
+    if (serverId && id !== serverId) location.reload();
+    serverId = id;
+    connection = 'live';
+    stopPolling();
+  });
+  source.addEventListener('snapshot', event => {
+    connection = 'live';
+    accept(JSON.parse((event as MessageEvent).data) as Status);
+  });
+  // The browser reconnects by itself; polling covers the gap.
+  source.addEventListener('error', () => {
+    connection = 'polling';
+    if (status) render(status);
+    startPolling();
+  });
+}
+
+setInterval(tick, 1000);
+document.addEventListener('keydown', event => { if (event.key === 'Escape') closeDrawer(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && timer !== undefined) void poll(); });
+connect();
