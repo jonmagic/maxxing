@@ -1,5 +1,18 @@
 import { parseArgs, type ParseArgsConfig } from 'node:util';
-import { isGoalId, requireDirectory, type EventRecord } from './native_operator_state.ts';
+import { buildTelemetry, isGoalId, requireDirectory, type EventRecord, type Telemetry } from './native_operator_state.ts';
+
+export function formatTelemetry(telemetry: Telemetry): string {
+  const { attempts, outcomes, signatures, phases } = telemetry;
+  const lines = [
+    `Attempts: ${attempts.total} (first-try ${attempts.firstTry}, rework ${attempts.rework}, rework rate ${(attempts.reworkRate * 100).toFixed(1)}%)`,
+    `Outcomes: first-try ok ${outcomes.firstTrySucceeded}, rework ok ${outcomes.reworkSucceeded}, first-try failed ${outcomes.firstTryFailed}, rework failed ${outcomes.reworkFailed}, landed ${outcomes.landed}`,
+    'Top failure/review signatures:',
+    ...(signatures.length === 0 ? ['  none'] : signatures.slice(0, 10).map(item => `  ${item.count}x (${item.goals} goals) ${item.signature}`)),
+    'Phase durations (ms):',
+    ...(phases.length === 0 ? ['  none'] : phases.map(item => `  ${item.phase}: n=${item.count} avg=${item.averageMs} max=${item.maxMs} total=${item.totalMs}`)),
+  ];
+  return lines.join('\n');
+}
 
 export function formatEventLine(event: EventRecord): string {
   const clean = (value: string): string => value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\uFEFF]+/g, ' ').trim();
@@ -18,6 +31,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
   const commands: Record<string, { min: number; max: number; options: ParseArgsConfig['options'] }> = {
     init: { min: 1, max: 1, options: {} },
     status: { min: 1, max: 3, options: { json: flag } },
+    telemetry: { min: 1, max: 1, options: { json: flag } },
     events: { min: 1, max: 1, options: { follow: flag, kind: text, goal: text, limit: text, pretty: flag } },
     story: { min: 2, max: 3, options: { format: text, write: text } },
     pause: { min: 1, max: 1, options: { reason: text } },
@@ -46,6 +60,9 @@ export async function dispatchOperator(command: string, args: readonly string[])
       needsYouLimit: values.json ? Infinity : undefined });
     console.log(values.json ? formatOperatorStatusJson(status) : formatOperatorStatus(status));
     return status.git.error ? 1 : 0;
+  } else if (command === 'telemetry') {
+    const telemetry = buildTelemetry(first);
+    console.log(values.json ? JSON.stringify(telemetry, null, 2) : formatTelemetry(telemetry));
   } else if (command === 'story') {
     const { formatStory, loadStory, writeStory } = await import('./native_story.ts');
     const format = value('format') ?? 'md';

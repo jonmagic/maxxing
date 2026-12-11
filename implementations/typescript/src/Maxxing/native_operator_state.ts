@@ -249,6 +249,88 @@ export function readEvents(stateDir: string, options: ReadEventsOptions = {}): E
   return options.limit === undefined ? events : events.slice(-Math.max(0, options.limit));
 }
 
+export type TelemetrySignature = Readonly<{ signature: string; kind: string; count: number; goals: number; lastSeen: string }>;
+export type PhaseDuration = Readonly<{ phase: string; count: number; totalMs: number; averageMs: number; maxMs: number }>;
+export type Telemetry = Readonly<{
+  attempts: Readonly<{ total: number; firstTry: number; rework: number; reworkRate: number }>;
+  outcomes: Readonly<{ firstTrySucceeded: number; reworkSucceeded: number; firstTryFailed: number; reworkFailed: number; landed: number }>;
+  signatures: readonly TelemetrySignature[];
+  phases: readonly PhaseDuration[];
+}>;
+
+const passingOutcomes = new Set(['pass', 'passed', 'approved', 'accepted', 'success', 'succeeded', 'ok']);
+
+function normalizeSignature(event: EventRecord): string {
+  const detail = (event.category ?? event.outcome ?? event.summary)
+    .toLowerCase()
+    .replace(/\b[0-9a-f]{40,64}\b/g, '<hash>')
+    .replace(/\d+/g, 'N')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120);
+  return `${event.kind}: ${detail}`;
+}
+
+// Pure aggregation over recorded events; callers never mutate state through it.
+export function computeTelemetry(events: readonly EventRecord[]): Telemetry {
+  const started = new Map<string, boolean>();
+  const outcomes = { firstTrySucceeded: 0, reworkSucceeded: 0, firstTryFailed: 0, reworkFailed: 0, landed: 0 };
+  const signatures = new Map<string, { kind: string; count: number; goals: Set<string>; lastSeen: string }>();
+  const byAttempt = new Map<string, EventRecord[]>();
+  for (const event of events) {
+    if (event.kind === 'attempt.started' && event.attemptId) started.set(event.attemptId, event.firstTry === true);
+    if (event.kind === 'goal.landed') outcomes.landed++;
+    if (event.kind === 'attempt.succeeded') outcomes[event.firstTry ? 'firstTrySucceeded' : 'reworkSucceeded']++;
+    if (event.kind === 'attempt.failed') outcomes[event.firstTry ? 'firstTryFailed' : 'reworkFailed']++;
+    const failing = event.kind === 'attempt.failed' ||
+      ((event.kind === 'review.finished' || event.kind === 'check.finished') && event.outcome !== undefined && !passingOutcomes.has(event.outcome.toLowerCase()));
+    if (failing) {
+      const key = normalizeSignature(event);
+      const entry = signatures.get(key) ?? { kind: event.kind, count: 0, goals: new Set<string>(), lastSeen: event.ts };
+      entry.count++;
+      if (event.goalId) entry.goals.add(event.goalId);
+      if (event.ts > entry.lastSeen) entry.lastSeen = event.ts;
+      signatures.set(key, entry);
+    }
+    if (event.attemptId) {
+      const group = byAttempt.get(event.attemptId) ?? [];
+      group.push(event);
+      byAttempt.set(event.attemptId, group);
+    }
+  }
+  const phaseTotals = new Map<string, { count: number; totalMs: number; maxMs: number }>();
+  for (const group of byAttempt.values()) {
+    for (let i = 0; i < group.length - 1; i++) {
+      const event = group[i];
+      if (event.kind !== 'attempt.phase') continue;
+      const phase = event.summary.replace(/^Attempt phase:\s*/, '').trim() || 'unknown';
+      const ms = Math.max(0, Date.parse(group[i + 1].ts) - Date.parse(event.ts));
+      const entry = phaseTotals.get(phase) ?? { count: 0, totalMs: 0, maxMs: 0 };
+      entry.count++;
+      entry.totalMs += ms;
+      entry.maxMs = Math.max(entry.maxMs, ms);
+      phaseTotals.set(phase, entry);
+    }
+  }
+  const total = started.size;
+  const firstTry = [...started.values()].filter(Boolean).length;
+  return {
+    attempts: { total, firstTry, rework: total - firstTry, reworkRate: total === 0 ? 0 : Math.round(((total - firstTry) / total) * 1000) / 1000 },
+    outcomes,
+    signatures: [...signatures.entries()]
+      .map(([signature, entry]) => ({ signature, kind: entry.kind, count: entry.count, goals: entry.goals.size, lastSeen: entry.lastSeen }))
+      .sort((a, b) => b.count - a.count || (a.signature < b.signature ? -1 : 1)),
+    phases: [...phaseTotals.entries()]
+      .map(([phase, entry]) => ({ phase, count: entry.count, totalMs: entry.totalMs, averageMs: Math.round(entry.totalMs / entry.count), maxMs: entry.maxMs }))
+      .sort((a, b) => b.totalMs - a.totalMs || (a.phase < b.phase ? -1 : 1)),
+  };
+}
+
+export function buildTelemetry(stateDir: string): Telemetry {
+  requireDirectory(stateDir);
+  return computeTelemetry(readEvents(stateDir));
+}
+
 export type PendingApproval = Readonly<{ goalId: string; attemptId: string; commit: string; requestedAt: string; summary: string }>;
 
 // Replays events to find approval requests that no later decision, landing, or dismissal has settled.
