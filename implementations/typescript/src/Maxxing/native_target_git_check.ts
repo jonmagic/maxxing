@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { executable, gitIO } from './native_git.ts';
+import { executable, gitIO, pinTargetGit } from './native_git.ts';
 import type { GitIO } from './native_git.ts';
 import type { TargetSettings } from './native_target.ts';
 import { stageTargetWith } from './native_target_git.ts';
@@ -175,5 +175,163 @@ async function scenario(live: boolean): Promise<void> {
   }
 }
 
-export async function validateTargetGitFixture(): Promise<void> { await scenario(false); }
+async function completedHistoryCacheScenario(): Promise<void> {
+  const store = '/memory/history.git';
+  const fs = new Map<string, Buffer | null>([['/memory', null]]);
+  for (const p of ['', 'objects', 'refs', 'refs/heads']) fs.set(join(store, p), null);
+  const g1Hash = '1'.repeat(64);
+  const g2Hash = '2'.repeat(64);
+  const missing1 = { 'Goal-Id': 'missing-1', 'Ambition-Id': 'amb', 'Contract-Hash': '3'.repeat(64) };
+  const missing2 = { 'Goal-Id': 'missing-2', 'Ambition-Id': 'amb', 'Contract-Hash': '4'.repeat(64) };
+  const g1 = { 'Goal-Id': 'goal-1', 'Ambition-Id': 'amb', 'Contract-Hash': g1Hash };
+  const g2 = { 'Goal-Id': 'goal-2', 'Ambition-Id': 'amb', 'Contract-Hash': g2Hash };
+  const g1Trailers = b(`Goal-Id: goal-1\nAmbition-Id: amb\nContract-Hash: ${g1Hash}\n`);
+  const g2Trailers = b(`Goal-Id: goal-2\nAmbition-Id: amb\nContract-Hash: ${g2Hash}\n`);
+  const c1Message = b('base\n');
+  const c2Message = Buffer.concat([b('Apply goal-1\n\n'), g1Trailers]);
+  const c3Message = Buffer.concat([b('Apply goal-2\n\n'), g2Trailers]);
+  const c1Body = Buffer.concat([b(`tree ${base}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\n\n`), c1Message]);
+  const c1 = hash('commit', c1Body);
+  const c2Body = Buffer.concat([b(`tree ${base}\nparent ${c1}\nauthor A <a@b> 2 +0000\ncommitter A <a@b> 2 +0000\n\n`), c2Message]);
+  const c2 = hash('commit', c2Body);
+  const c3Body = Buffer.concat([b(`tree ${base}\nparent ${c2}\nauthor A <a@b> 3 +0000\ncommitter A <a@b> 3 +0000\n\n`), c3Message]);
+  const c3 = hash('commit', c3Body);
+  fs.set(join(store, 'HEAD'), b(`ref: ${ref}\n`));
+  fs.set(join(store, ref), b(c3 + '\n'));
+  fs.set(join(store, 'config'), b('[core]\nrepositoryformatversion=0\nbare=true\n'));
+  const objects = new Map<string, Buffer>([[base, empty], [c1, c1Body], [c2, c2Body], [c3, c3Body]]);
+  const trailerBlocks = new Map<string, Buffer>([
+    [c1Message.toString(), empty],
+    [c2Message.toString(), g1Trailers],
+    [c3Message.toString(), g2Trailers],
+  ]);
+  let fd = '';
+  let mtimeNs = 0n;
+  let commitReads = 0;
+  let trailerReads = 0;
+  let storeOpens = 0;
+  let tamperOnStoreOpen: number | undefined;
+  let tamperOnCommitId: string | undefined;
+  const stat: GitIO['stat'] = p => {
+    const data = fs.get(p);
+    assert.notEqual(data, undefined);
+    return {
+      dev: 1n, ino: 1n, uid: 1n, gid: 1n, nlink: 1n,
+      mtimeNs: p === join(store, 'HEAD') ? mtimeNs : 0n,
+      ctimeNs: 0n,
+      mode: data ? 0o100600n : 0o40700n, size: BigInt(data?.length ?? 0),
+      isFile: () => !!data, isDirectory: () => data === null,
+    };
+  };
+  const io: GitIO = {
+    owner: () => 1n, realpath: p => p, stat, fstat: () => stat(fd), exists: p => fs.has(p),
+    openSync(p, flags) { fd = p; if (flags === 'wx') fs.set(p, empty); return 1; },
+    closeSync() {},
+    readSync: (_, out, at, n) => fs.get(fd)!.copy(out, at, at, at + n),
+    writeFileSync(_, data) { fs.set(fd, data); },
+    unlinkSync(p) { assert.ok(fs.delete(p)); },
+    openDirectory(p) {
+      if (p === store && ++storeOpens === tamperOnStoreOpen) mtimeNs += 1n;
+      const children = [...fs.keys()].filter(n => dirname(n) === p);
+      return { readSync: () => children.length ? { name: basename(children.shift()!) } : null, closeSync() {} };
+    },
+    async runCommand(argv, options) {
+      const config = argv[2] === 'config';
+      if (!config) assert.equal(argv[2], `--git-dir=${store}`);
+      const [cmd, kind, id] = argv.slice(config ? 2 : argv.lastIndexOf('-c') + 2);
+      if (cmd === 'config') {
+        return { stdout: b('core.repositoryformatversion\n0\0core.bare\ntrue\0'), stderr: empty, code: 0, signal: null, termination: 'exit' };
+      }
+      if (cmd === 'cat-file') {
+        if (kind === 'commit') {
+          commitReads += 1;
+          if (id === tamperOnCommitId) {
+            tamperOnCommitId = undefined;
+            mtimeNs += 1n;
+          }
+        }
+        const stdout = objects.get(id);
+        assert.ok(stdout, argv.join(' '));
+        return { stdout, stderr: empty, code: 0, signal: null, termination: 'exit' };
+      }
+      if (cmd === 'interpret-trailers') {
+        trailerReads += 1;
+        const stdout = trailerBlocks.get(options?.stdin?.toString() ?? '');
+        assert.notEqual(stdout, undefined, argv.join(' '));
+        return { stdout: stdout!, stderr: empty, code: 0, signal: null, termination: 'exit' };
+      }
+      assert.fail(`unexpected command: ${argv.join(' ')}`);
+    },
+  };
+
+  const pinned = await pinTargetGit(store, () => true, io);
+  commitReads = 0;
+  trailerReads = 0;
+
+  // First unlanded call walks all 3 commits and populates the snapshot-scoped cache.
+  assert.equal(await pinned.completed(missing1), false);
+  assert.equal(commitReads, 3);
+  assert.equal(trailerReads, 3);
+
+  // Second unlanded call for different trailers reuses cached commit reads with zero subprocess reads.
+  commitReads = 0;
+  trailerReads = 0;
+  assert.equal(await pinned.completed(missing2), false);
+  assert.equal(commitReads, 0);
+  assert.equal(trailerReads, 0);
+
+  // Landed trailers on both tip and ancestor still resolve accurately from cache.
+  assert.equal(await pinned.completed(g1), true);
+  assert.equal(await pinned.completed(g2), true);
+  assert.equal(commitReads, 0);
+  assert.equal(trailerReads, 0);
+
+  // Tampering between entry gate and exit unchanged(snapshot) is still caught on a cached call.
+  storeOpens = 0;
+  tamperOnStoreOpen = 3;
+  await assert.rejects(pinned.completed(missing1), /repository changed during verified read/);
+  assert.equal(commitReads, 0);
+  assert.equal(trailerReads, 0);
+  tamperOnStoreOpen = undefined;
+
+  // After snapshot changed (mtimeNs was bumped above), cache resets and re-verifies all commits.
+  commitReads = 0;
+  trailerReads = 0;
+  assert.equal(await pinned.completed(missing1), false);
+  assert.equal(commitReads, 3);
+  assert.equal(trailerReads, 3);
+
+  // Subsequent call under the new snapshot reuses the refreshed cache.
+  commitReads = 0;
+  trailerReads = 0;
+  assert.equal(await pinned.completed(missing2), false);
+  assert.equal(commitReads, 0);
+  assert.equal(trailerReads, 0);
+
+  // Tampering during a cache miss rejects and does not cache the unverified commit.
+  mtimeNs += 1n;
+  commitReads = 0;
+  trailerReads = 0;
+  assert.equal(await pinned.completed(g2), true);
+  assert.equal(commitReads, 1);
+  assert.equal(trailerReads, 1);
+  commitReads = 0;
+  trailerReads = 0;
+  tamperOnCommitId = c2;
+  await assert.rejects(pinned.completed(missing1), /repository changed during verified read/);
+  assert.equal(commitReads, 1);
+  assert.equal(trailerReads, 0);
+
+  // Next call under the post-tamper snapshot re-reads cleanly and returns accurate results.
+  commitReads = 0;
+  trailerReads = 0;
+  assert.equal(await pinned.completed(g1), true);
+  assert.equal(commitReads, 2);
+  assert.equal(trailerReads, 2);
+}
+
+export async function validateTargetGitFixture(): Promise<void> {
+  await scenario(false);
+  await completedHistoryCacheScenario();
+}
 export async function runTargetGitFixture(): Promise<void> { await scenario(true); }

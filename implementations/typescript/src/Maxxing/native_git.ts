@@ -393,6 +393,8 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   await unchanged(initial.snapshot);
   const staged = new Map<string, Set<string>>();
   const candidates = new Map<string, string>();
+  let historySnapshot: string | undefined;
+  const historyCache = new Map<string, Readonly<{ commit: HistoryCommit; bytes: number }>>();
   let busy = false;
   async function transaction<T>(operation: (snapshot: string) => Promise<T>): Promise<T> {
     check(!busy, 'concurrent use of pinned transaction');
@@ -460,18 +462,29 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
       const expected = { ...trailers };
       check(keys.every(key => typeof expected[key] === 'string' && trailerValue(key, expected[key])), 'invalid contract trailers');
       return transaction(async snapshot => {
+        if (historySnapshot !== snapshot) {
+          historyCache.clear();
+          historySnapshot = snapshot;
+        }
         let bytes = 0;
-        const cache = new Map<string, HistoryCommit>();
+        const visited = new Set<string>();
         async function read(id: string): Promise<HistoryCommit> {
-          const cached = cache.get(id);
-          if (cached) return cached;
+          const cached = historyCache.get(id);
+          if (cached) {
+            if (!visited.has(id)) {
+              check((bytes += cached.bytes) <= aggregate, 'history byte limit');
+              visited.add(id);
+            }
+            return cached.commit;
+          }
           const body = await verified('commit', id);
           check((bytes += body.length) <= aggregate, 'history byte limit');
           const parsed = commitBody(body);
           await unchanged(snapshot);
-          const result = { ...parsed, trailers: await git(trailerArgs, parsed.message) };
+          const result: HistoryCommit = { tree: parsed.tree, parents: parsed.parents, trailers: await git(trailerArgs, parsed.message) };
           await unchanged(snapshot);
-          cache.set(id, result);
+          visited.add(id);
+          historyCache.set(id, { commit: result, bytes: body.length });
           return result;
         }
         const completed = await activeContract(commit, expected, read);
