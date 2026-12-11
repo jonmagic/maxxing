@@ -38,7 +38,7 @@ export async function validateTargetGateFixture(): Promise<void> {
       '(subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/bin") ' +
       '(subpath "/System/Library") (subpath "/opt/homebrew/Cellar") (literal "/dev/null") (literal "/dev/urandom"))',
     '(deny file-write*)',
-    String.raw`(allow file-write* (subpath "/snapshot\\root\"dir") (subpath "/private/temp\"gate\\dir"))`,
+    String.raw`(allow file-write* (subpath "/snapshot\\root\"dir") (subpath "/private/temp\"gate\\dir") (literal "/dev/null"))`,
     String.raw`(deny file-read* (subpath "/store\\data\"dir") (subpath "/state\"dir\\data"))`,
   ].join('\n');
   assert.equal(buildTargetGatePolicy(options.snapshotDir, options.tempDir, options.storeDir, options.stateDir), policy);

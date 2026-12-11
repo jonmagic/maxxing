@@ -100,7 +100,7 @@ export function buildTargetGatePolicy(snapshotDir: string, tempDir: string, stor
       '(subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/bin") ' +
       '(subpath "/System/Library") (subpath "/opt/homebrew/Cellar") (literal "/dev/null") (literal "/dev/urandom"))',
     '(deny file-write*)',
-    `(allow file-write* (subpath ${quote(snapshotDir)}) (subpath ${quote(tempDir)}))`,
+    `(allow file-write* (subpath ${quote(snapshotDir)}) (subpath ${quote(tempDir)}) (literal "/dev/null"))`,
     `(deny file-read* (subpath ${quote(storeDir)}) (subpath ${quote(stateDir)}))`,
   ].join('\n');
 }
