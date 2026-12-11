@@ -51,6 +51,12 @@ export type RunStats = {
   landed: number; firstTry: number; firstTryKnown: number; firstTryRate: number | null; failures: { category: string; count: number }[];
 };
 
+export type Friction = {
+  firstTry: number; rework: number; reworkRate: number | null;
+  topSignature: { category: string; count: number } | null;
+  phase: { name: string; elapsedMs: number | null } | null;
+};
+
 export type RunStatus = {
   id: string;
   name: string;
@@ -60,6 +66,7 @@ export type RunStatus = {
   landings: Landing[];
   engine: Engine;
   stats: RunStats;
+  friction: Friction;
   needsYou: NeedsYou[];
   escalations: Escalation[];
   approvals: PendingApproval[];
@@ -404,6 +411,18 @@ function summarize(events: EngineEvent[], goals: GoalStatus[], landed: number): 
   };
 }
 
+function frictionSummary(stats: RunStats, active: ActiveAttempt | null, now: number): Friction {
+  const rework = stats.firstTryKnown - stats.firstTry;
+  return {
+    firstTry: stats.firstTry, rework,
+    reworkRate: stats.firstTryKnown ? rework / stats.firstTryKnown : null,
+    topSignature: stats.failures[0] ?? null,
+    phase: active ? { name: active.phase, elapsedMs: active.startedAt === null ? null : Math.max(0, (active.live ? now : active.updatedAt ?? now) - active.startedAt) } : null,
+  };
+}
+
+const emptyFriction: Friction = { firstTry: 0, rework: 0, reworkRate: null, topSignature: null, phase: null };
+
 function engineState(active: ActiveAttempt | null, paused: boolean, draining: boolean, providers: ProviderHealth[],
   needsYou: number, ready: number, now: number): EngineState {
   if (active?.live) return draining ? 'draining' : 'active';
@@ -497,9 +516,10 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
     events: events.slice(-feedEvents).reverse(),
   };
   const landed = goals.filter(goal => goal.state === 'landed').length;
+  const stats = summarize(events, goals, landed);
   return {
     id, name, error: null, notices: skipped > 0 ? [`${skipped} goal ${skipped === 1 ? 'file was' : 'files were'} skipped`] : [],
-    goals, landings: landings.slice(0, 12).map(publicLanding), engine, stats: summarize(events, goals, landed), needsYou,
+    goals, landings: landings.slice(0, 12).map(publicLanding), engine, stats, friction: frictionSummary(stats, files.active, now), needsYou,
     escalations: files.escalations, approvals,
   };
 }
@@ -536,7 +556,7 @@ async function runStatus(target: TargetRun, id: string): Promise<RunStatus> {
     const message = targetErrors.has((error as Error)?.message) ? (error as Error).message : 'Target status is unavailable';
     return {
       id, name, error: message, notices: [], goals: [], landings: [], engine: emptyEngine('error'),
-      stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] }, needsYou: [], escalations: [], approvals: [],
+      stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] }, friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
     };
   }
 }
@@ -575,7 +595,7 @@ export async function collectStatus(repo: string, targets: readonly TargetRun[] 
   const runs = settled.map((result, index) => result.status === 'fulfilled' ? result.value : {
     id: ids[index], name: ids[index], error: 'Target status is unavailable', notices: [], goals: [], landings: [],
     engine: emptyEngine('error'), stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] },
-    needsYou: [], escalations: [], approvals: [],
+    friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
   });
   const now = Date.now();
   return {
