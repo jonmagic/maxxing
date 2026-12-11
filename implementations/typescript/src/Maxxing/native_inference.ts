@@ -166,7 +166,7 @@ function events(bytes: Buffer): RecordValue[] {
   return eventLines(bytes).map(line => record(JSON.parse(line) as unknown));
 }
 
-function exactChunkInteger(source: string): boolean {
+function exactInteger(source: string): boolean {
   const [mantissa, exponent = '0'] = source.split(/[eE]/);
   const [whole, fraction = ''] = mantissa.split('.');
   const digits = whole.replace(/^-/, '') + fraction;
@@ -175,17 +175,17 @@ function exactChunkInteger(source: string): boolean {
   return end === 0 || Number(exponent) >= fraction.length - (digits.length - end);
 }
 
-const passive = new Set(['session.info', 'instruction.update', 'user.message',
+const passive = new Set(['session.info', 'session.indexed_search', 'instruction.update', 'user.message',
   'assistant.turn_start', 'model.call_start', 'model.call_finished', 'model.call_final_result',
   'assistant.turn_end', 'session.usage_checkpoint', 'assistant.idle']);
 
 function copilotAnswer(bytes: Buffer, model: string): string {
-  const inexactChunks = new WeakSet<object>();
+  const inexactIntegers = new WeakSet<object>();
   // Check the original decimal before rounding can hide a fractional part.
   const log = eventLines(bytes).map(line => record(JSON.parse(line,
     function (this: object, key: string, value: unknown, context?: { source?: string }) {
-      if ((key === 'chunkIndex' || key === 'chunkCount') && typeof value === 'number' &&
-          (context?.source === undefined || !exactChunkInteger(context.source))) inexactChunks.add(this);
+      if ((key === 'chunkIndex' || key === 'chunkCount' || key === 'outputTokens') && typeof value === 'number' &&
+          (context?.source === undefined || !exactInteger(context.source))) inexactIntegers.add(this);
       return value;
     }) as unknown));
   let answer: string | undefined;
@@ -227,24 +227,61 @@ function copilotAnswer(bytes: Buffer, model: string): string {
           optionalStrings(server, 'source');
         }
         break;
+      case 'session.extensions_loaded':
+        keys(data, 'extensions');
+        requireReply(empty(data.extensions));
+        break;
+      case 'session.skills_loaded':
+        keys(data, 'skills warnings errors');
+        requireReply(Array.isArray(data.skills) && Array.isArray(data.warnings) && empty(data.errors));
+        for (const entry of data.skills) {
+          const skill = record(entry);
+          optionalStrings(skill, 'commandName path');
+          const { commandName, ...details } = skill;
+          metadata(details, model);
+        }
+        metadata(data.warnings, model);
+        break;
+      case 'session.custom_agents_updated':
+        keys(data, 'agents warnings errors');
+        requireReply(empty(data.agents) && Array.isArray(data.warnings) && empty(data.errors));
+        metadata(data.warnings, model);
+        break;
+      case 'assistant.reasoning_delta':
+        keys(data, 'reasoningId deltaContent');
+        requireReply(typeof data.reasoningId === 'string' && typeof data.deltaContent === 'string');
+        break;
+      case 'assistant.message_start':
+        keys(data, 'messageId phase');
+        requireReply(typeof data.messageId === 'string');
+        optionalStrings(data, 'phase');
+        break;
+      case 'assistant.message_delta':
+        keys(data, 'messageId deltaContent');
+        requireReply(typeof data.messageId === 'string' && typeof data.deltaContent === 'string');
+        break;
       case 'assistant.reasoning':
         keys(data, 'model content reasoningId turnId apiCallId rte isByok');
-        requireReply(data.model === model && typeof data.content === 'string');
+        requireReply(typeof data.content === 'string');
         optionalStrings(data, 'reasoningId turnId apiCallId');
         for (const flag of ['rte', 'isByok']) {
           requireReply(!Object.hasOwn(data, flag) || typeof data[flag] === 'boolean');
         }
         break;
       case 'assistant.message': {
-        keys(data, 'model content phase toolRequests serverTools messageId turnId apiCallId rte isByok originatingMessageId providerId interactionId reasoningOpaque reasoningText reasoningBlocks chunkIndex chunkCount');
-        optionalStrings(data, 'messageId turnId apiCallId originatingMessageId providerId interactionId reasoningOpaque reasoningText');
+        keys(data, 'model content phase toolRequests serverTools messageId turnId apiCallId rte isByok originatingMessageId providerId interactionId reasoningOpaque reasoningText reasoningBlocks chunkIndex chunkCount outputTokens requestId');
+        optionalStrings(data, 'messageId turnId apiCallId originatingMessageId providerId interactionId reasoningOpaque reasoningText requestId');
         for (const flag of ['rte', 'isByok']) {
           requireReply(!Object.hasOwn(data, flag) || typeof data[flag] === 'boolean');
         }
         requireReply(data.model === model && typeof data.content === 'string' && empty(data.toolRequests));
+        if (Object.hasOwn(data, 'outputTokens')) {
+          requireReply(!inexactIntegers.has(data) && typeof data.outputTokens === 'number' &&
+            Number.isSafeInteger(data.outputTokens) && data.outputTokens >= 0);
+        }
         if (Object.hasOwn(data, 'chunkIndex') || Object.hasOwn(data, 'chunkCount')) {
           const { chunkIndex, chunkCount } = data;
-          requireReply(!inexactChunks.has(data) && typeof chunkIndex === 'number' && typeof chunkCount === 'number' &&
+          requireReply(!inexactIntegers.has(data) && typeof chunkIndex === 'number' && typeof chunkCount === 'number' &&
             Number.isSafeInteger(chunkIndex) && Number.isSafeInteger(chunkCount) && chunkIndex >= 0 && chunkIndex < chunkCount);
         }
         if (Object.hasOwn(data, 'reasoningBlocks')) {
@@ -502,6 +539,43 @@ export async function validateInferenceFixture(): Promise<void> {
   const live = log.with(12, event('assistant.message', liveMessage))
     .with(usageIndex, event('session.usage_checkpoint', usageData(inventory)));
   assert.equal(copilotAnswer(jsonl(live), model), 'answer');
+  const startup = [
+    event('session.indexed_search', { kind: 'lexical', state: 'starting' }),
+    event('session.indexed_search', { kind: 'lexical', outcome: 'ready', forcedByEnv: false, warmStart: true,
+      startupDurationMs: 12, fileCount: 3, eligible: true }),
+    event('session.extensions_loaded', { extensions: [] }),
+    event('session.skills_loaded', { skills: [{ commandName: 'example', path: '/fixture/example/SKILL.md' }],
+      warnings: [], errors: [] }),
+    event('session.custom_agents_updated', { agents: [], warnings: ['ignored entry'], errors: [] }),
+  ];
+  const streaming = [
+    event('assistant.reasoning_delta', { reasoningId: 'r', deltaContent: 'not an answer' }),
+    event('assistant.reasoning', { reasoningId: 'r', content: 'not an answer' }),
+    event('assistant.message_start', { messageId: 'm', phase: 'final_answer' }),
+    event('assistant.message_delta', { messageId: 'm', deltaContent: 'not the complete answer' }),
+  ];
+  const liveStream = [log[0], ...startup, ...streaming,
+    event('assistant.message', { ...liveMessage, outputTokens: 2, requestId: 'request' }),
+    event('session.usage_checkpoint', { promptCacheBreakState: {
+      prefixes: [{ ...inventory, models: [{ model, pendingRewriteSources: ['user'] }] }],
+      models: [model], pendingRewriteSources: [],
+    } }), result];
+  assert.equal(copilotAnswer(jsonl(liveStream), model), 'answer');
+  for (const unsafe of [
+    event('session.extensions_loaded', { extensions: [{ name: 'extension' }] }),
+    event('session.skills_loaded', { skills: [], warnings: [], errors: ['load failed'] }),
+    event('session.skills_loaded', { skills: [{ commandName: 'example', path: '/fixture', resolvedModel: 'wrong' }], warnings: [], errors: [] }),
+    event('session.skills_loaded', { skills: [{ commandName: { tool: 'shell' } }], warnings: [], errors: [] }),
+    event('session.custom_agents_updated', { agents: ['agent'], warnings: [], errors: [] }),
+    event('session.custom_agents_updated', { agents: [], warnings: [], errors: ['load failed'] }),
+    event('assistant.message_delta', { messageId: 'm', deltaContent: 'answer', toolRequests: [] }),
+    event('assistant.reasoning', { model: 'wrong', content: 'reasoning' }),
+  ]) {
+    assert.throws(() => copilotAnswer(jsonl([log[0], unsafe, ...liveStream.slice(1)]), model), /Invalid inference reply/, String(unsafe.type));
+  }
+  for (const fields of [{ outputTokens: -1 }, { outputTokens: 1.5 }, { outputTokens: Number.MAX_SAFE_INTEGER + 1 }, { requestId: {} }]) {
+    assert.throws(() => copilotAnswer(jsonl(log.with(12, event('assistant.message', { ...message, ...fields }))), model), /Invalid inference reply/);
+  }
   for (const fields of [{ tools: ['shell'] }, { tool_count: 1 }, { tool_tokens: 1 },
     { tools_truncated: 1 }, { advisor_tool: true }, { tool_other: 0 }, { registeredTools: ['shell'] },
     ...['345678abcdeg', '345678abcde', '345678abcdef\n', {}, ['345678abcdef']].map(value => ({ 'tools.order': value }))]) {

@@ -48,9 +48,10 @@ function checkInit(root: string): void {
   assert.deepEqual(first.updated, ['.gitignore']);
   assert.deepEqual(first.skipped, []);
   assert.equal(readFileSync(join(repo, '.gitignore'), 'utf8'), 'node_modules\n/.maxxing/state/\n');
-  assert.deepEqual(JSON.parse(readFileSync(join(repo, '.maxxing', 'config.json'), 'utf8')), { version: 1, goalsDir: '.maxxing/goals', checks: ['go test ./...'], landing: 'land' });
+  assert.deepEqual(JSON.parse(readFileSync(join(repo, '.maxxing', 'config.json'), 'utf8')), { version: 1, goalsDir: '.maxxing/goals', landing: 'land' });
   const steering = loadSteering(repo);
-  assert.equal(steering.config.checks[0], 'go test ./...');
+  assert.deepEqual(steering.config.checks, []);
+  assert.match(formatInitResult(first), /^Suggested checks \(add to goal frontmatter\): go test \.\/\.\.\.$/m);
   assert.match(steering.ambition?.text ?? '', /fastest tiny tool/);
 
   writeFileSync(join(repo, '.maxxing', 'constraints.md'), 'mine\n');
@@ -65,7 +66,9 @@ function checkInit(root: string): void {
   assert.match(formatInitResult(second), /skipped \.maxxing\/config\.json \(already exists\)/);
 
   const fresh = fixture(root, 'fresh', {});
-  assert.deepEqual(initRepository(fresh).created.at(-1), '.gitignore');
+  const freshResult = initRepository(fresh);
+  assert.equal(freshResult.created.at(-1), '.gitignore');
+  assert.match(formatInitResult(freshResult), /none detected \(add checks: to each goal file\)/);
   assert.equal(readFileSync(join(fresh, '.gitignore'), 'utf8'), '/.maxxing/state/\n');
 
   const outside = fixture(root, 'outside', {});

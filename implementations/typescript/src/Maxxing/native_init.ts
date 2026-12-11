@@ -151,7 +151,7 @@ export function initRepository(targetDir: string, options: InitOptions = {}): In
   ensureDirectory(targetDir, '.maxxing');
   ensureDirectory(targetDir, '.maxxing/goals');
   ensureDirectory(targetDir, '.maxxing/state', 0o700);
-  const config = { version: 1, goalsDir: '.maxxing/goals', checks: detected.checks, landing: 'land' };
+  const config = { version: 1, goalsDir: '.maxxing/goals', landing: 'land' };
   writeNew(targetDir, '.maxxing/config.json', `${JSON.stringify(config, null, 2)}\n`, created, skipped);
   writeNew(targetDir, '.maxxing/ambition.md', ambitionTemplate(options.ambition), created, skipped);
   writeNew(targetDir, '.maxxing/hills.md', '# Hills\n\nList the outcomes that would move the project toward its ambition.\n', created, skipped);
@@ -187,7 +187,7 @@ function appendGitignore(root: string, created: string[], updated: string[]): vo
 export function formatInitResult(result: InitResult): string {
   const lines = [
     `Detected: ${result.toolchains.length ? result.toolchains.join(', ') : 'no known toolchain'}`,
-    `Checks: ${result.checks.length ? result.checks.join('; ') : 'none detected (add them to maxxing.json)'}`,
+    `Suggested checks (add to goal frontmatter): ${result.checks.length ? result.checks.join('; ') : 'none detected (add checks: to each goal file)'}`,
   ];
   for (const path of result.created) lines.push(`created ${path}`);
   for (const path of result.updated) lines.push(`updated ${path}`);
