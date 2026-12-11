@@ -83,6 +83,8 @@ export function unwrapJsonFence(raw: string): string {
 }
 
 export function parseJson(source: string): unknown {
+  if (typeof source !== 'string') invalid('expected JSON text but received a non-string value');
+  if (source.trim() === '') invalid('expected JSON value but received empty text');
   clean(source, maxDocumentBytes, 'JSON');
   let next = 0;
   const stringToken = /"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/y;
@@ -145,6 +147,26 @@ export function parseJson(source: string): unknown {
   skip();
   if (next !== source.length) invalid('trailing JSON data');
   return result;
+}
+
+export function parseContractJson(source: unknown, label: string): unknown {
+  try {
+    return parseJson(source as string);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message.replace(/^Invalid native contract: /, '') : String(error);
+    throw new Error(`Invalid native contract: ${label} JSON: ${detail}`, { cause: error });
+  }
+}
+
+export function stringifyContractJson(value: unknown, label: string, space?: number): string {
+  let text: string | undefined;
+  try {
+    text = JSON.stringify(value, null, space);
+  } catch (error) {
+    throw new Error(`Invalid native contract: ${label} is not JSON serializable`, { cause: error });
+  }
+  if (typeof text !== 'string') invalid(`${label} is not a JSON value`);
+  return text;
 }
 
 function object(input: unknown, required: readonly string[], optional: readonly string[] = []): Fields {
@@ -233,7 +255,7 @@ function readGoal(input: unknown): Goal {
 }
 
 export function parseQueue(raw: Buffer, allowEmpty = false): Queue {
-  const fields = object(parseJson(decode(raw, maxDocumentBytes, 'queue')), [
+  const fields = object(parseContractJson(decode(raw, maxDocumentBytes, 'queue'), 'queue'), [
     'openAiCallsPerDay', 'openAiBuilder', 'copilotBuilder', 'copilotReviewer', 'goals',
   ], ['retryFailedCandidate', 'claudeBuilder']);
   const { openAiCallsPerDay } = fields;
@@ -269,7 +291,7 @@ export function parseQueue(raw: Buffer, allowEmpty = false): Queue {
 }
 
 export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<string, Buffer>): ReadonlyMap<string, Buffer | null> {
-  const proposal = object(parseJson(unwrapJsonFence(reply)), ['edits']);
+  const proposal = object(parseContractJson(unwrapJsonFence(reply), 'edit proposal'), ['edits']);
   const language = sourceLanguage(goal.language);
   const authorized = new Set(paths(language, goal.editableFiles, 1, new Set(), true));
   const edits = array(proposal.edits, 1, maxPaths, 'edit').map((input): Edit => {

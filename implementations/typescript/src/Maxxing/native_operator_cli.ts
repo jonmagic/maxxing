@@ -1,4 +1,5 @@
 import { parseArgs, type ParseArgsConfig } from 'node:util';
+import { stringifyContractJson } from './native_contracts.ts';
 import { buildTelemetry, isGoalId, requireDirectory, type EventRecord, type Telemetry } from './native_operator_state.ts';
 
 export function formatTelemetry(telemetry: Telemetry): string {
@@ -62,7 +63,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
     return status.git.error ? 1 : 0;
   } else if (command === 'telemetry') {
     const telemetry = buildTelemetry(first);
-    console.log(values.json ? JSON.stringify(telemetry, null, 2) : formatTelemetry(telemetry));
+    console.log(values.json ? stringifyContractJson(telemetry, 'telemetry', 2) : formatTelemetry(telemetry));
   } else if (command === 'story') {
     const { formatStory, loadStory, writeStory } = await import('./native_story.ts');
     const format = value('format') ?? 'md';
@@ -81,7 +82,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
     const limit = Number(rawLimit);
     if (!/^[1-9]\d*$/.test(rawLimit) || !Number.isSafeInteger(limit)) throw new Error('--limit must be a positive integer');
     const kind = value('kind');
-    const onEvent = (event: EventRecord) => console.log(values.pretty ? formatEventLine(event) : JSON.stringify(event));
+    const onEvent = (event: EventRecord) => console.log(values.pretty ? formatEventLine(event) : stringifyContractJson(event, 'event'));
     for (const event of readEvents(first, { kind, goalId, limit })) onEvent(event);
     if (values.follow) {
       const controller = new AbortController();
