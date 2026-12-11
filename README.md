@@ -1,44 +1,86 @@
 # Maxxing
 
-Maxxing is a set of reference implementations that complement the [Build a Continuous Software Engine guide](https://thisistheway.to/engine/). Pick a language to see how the guide works in code and get a starting point for building an engine of your own.
+**A local-first autonomous software engine that lands verified commits, not unreviewed AI output.** Deterministic code owns execution, isolation, verification, and Git history. AI models only propose changes and independently review them.
 
-Give Maxxing one small change and a way to tell if it worked. It asks a coding agent for a patch, runs checks in isolation, and sends the diff and evidence to a fresh reviewer. If the change also passes a separate health check, Maxxing records it in Git. You can follow what happened from the commit back to the checks and review.
+Maxxing is also a set of reference implementations that complement the [Build a Continuous Software Engine guide](https://thisistheway.to/engine/). Pick a language to see how the guide works in code and get a starting point for building an engine of your own.
 
-## Try it
+![How Maxxing turns goals into verified commits](docs/diagrams/overview.svg)
 
-Open a terminal at the root of this checkout. You'll need the [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0), Git, and a standard macOS or Linux shell.
+## How it works in 30 seconds
+
+1. **Describe.** Write your ambition, hills, and goals as Markdown in `.maxxing/`.
+2. **Build.** Each goal is built in an isolated snapshot of a dedicated Git target, with watchdogs on every command and provider call.
+3. **Verify.** Network-denied sandboxed checks run first, then a fresh reviewer from a different provider judges the diff without seeing the builder's conversation.
+4. **Land.** A fresh health check passes, then the ref advances atomically by compare-and-swap with `Goal-Id`, `Contract-Hash`, and `Attempt-Id` trailers and private evidence behind the commit.
+5. **Recover.** Failures get bounded repair, verified rollback, or a structured escalation, replay is idempotent, and the live local dashboard shows it all.
+
+## Quickstart (TypeScript)
+
+The flagship engine is TypeScript. It needs macOS with Homebrew Node 26, Git, `sandbox-exec`, and `hdiutil`. Run everything from the root of this checkout.
+
+### 1. Run the offline selfcheck
+
+No AI accounts or API keys are required.
 
 ```sh
-dotnet build implementations/csharp/src/Maxxing
-dotnet run --project implementations/csharp/src/Maxxing -- selfcheck
+node --no-addons implementations/typescript/src/Maxxing/main.ts selfcheck
 ```
 
-Look for `selfcheck passed`. The selfcheck uses temporary repositories and test providers. It exercises a queue landing, a rejected review, and replay after a simulated interruption or a state wipe without setting up an AI account.
+If a version manager shadows Homebrew's Node, use `/opt/homebrew/bin/node` instead of `node`. Look for `selfcheck passed`. The selfcheck uses temporary Git repositories and fixture providers to land changes through the real queue, reject malformed and negative reviews, and replay after an abrupt shutdown or a state wipe.
 
-Next, [run your first queue](docs/first-queue.md). You'll give Maxxing a one-file change to its own CLI, inspect the landed commit, and rerun the queue to see how it remembers the work.
+### 2. Run it on your own repository
 
-## Pick an implementation
+```sh
+node --no-addons implementations/typescript/src/Maxxing/main.ts init REPO_DIR
+```
 
-The v1 handoffs start with C#. Each later implementation is bootstrapped by its predecessor, then proves it can land a verified improvement to its own code. After its v1 proof and any successor handoff, each version waits for @jonmagic to assign a project beyond Maxxing. The [multilingual ambition](AMBITION.md) tracks the handoffs and proof requirements.
+`init` creates `.maxxing/` in `REPO_DIR` without replacing existing files. Edit `.maxxing/ambition.md` and add goals as `.maxxing/goals/*.md`. Then check your machine and keep the loop running against a dedicated bare target, a private state directory, and your goals directory (see the [TypeScript README](implementations/typescript/README.md#work-on-another-repository) for the settings file).
 
-| Implementation | Verified milestone |
+```sh
+node --no-addons implementations/typescript/src/Maxxing/main.ts doctor
+node --no-addons implementations/typescript/src/Maxxing/main.ts run-target BARE_TARGET STATE_DIRECTORY REPO_DIR/.maxxing/goals SETTINGS_JSON --watch
+```
+
+### 3. Watch it live
+
+The zero-dependency dashboard reads engine state and Git directly.
+
+```sh
+node --disable-warning=ExperimentalWarning dashboard/server.ts --target BARE_TARGET STATE_DIRECTORY REPO_DIR/.maxxing/goals
+```
+
+Open `http://127.0.0.1:6299/`. It is read-only unless you enable steering flags.
+
+Next, [run your first queue](docs/first-queue.md) for a step-by-step walkthrough that lands a one-file change and shows how Maxxing remembers the work.
+
+## Implementations
+
+The v1 handoffs start with C#. Each later implementation is bootstrapped by its predecessor, then proves it can land a verified improvement to its own code. The [multilingual ambition](AMBITION.md) tracks the handoffs and proof requirements.
+
+| Implementation | Status | Start here |
+| --- | --- | --- |
+| [TypeScript](implementations/typescript/README.md) (lead) | Continuous `--watch` loop, Markdown steering, live dashboard, workspace builder, `doctor`, sync and intake, and rollback | `node --no-addons implementations/typescript/src/Maxxing/main.ts selfcheck` |
+| [C#](implementations/csharp/README.md) | Completed self-hosted v1 engine | `dotnet run --project implementations/csharp/src/Maxxing -- selfcheck` |
+| [Swift](implementations/swift/README.md) | Completed self-hosted v1 engine | See the [Swift README](implementations/swift/README.md) |
+| [Ruby](implementations/ruby/README.md) | Completed self-hosted v1 engine | See the [Ruby README](implementations/ruby/README.md) |
+| [Go](implementations/go/README.md) | In progress: CLI and native adapters landed, queue and self-host remaining | See the [Go README](implementations/go/README.md) |
+| Java | Planned | |
+| Python | Planned | |
+
+## Dig deeper
+
+| Document | What you'll find |
 | --- | --- |
-| [C#](implementations/csharp/README.md) | Live self-builds in Maxxing |
-| [Swift](implementations/swift/README.md) | Live self-build and replay in the pilot |
-| [Ruby](implementations/ruby/README.md) | Live self-build and replay in the pilot |
-| [TypeScript](implementations/typescript/README.md) | Plans and lands JSON or Markdown goals, recovers from stalls and outages, and accepts operator steering through the CLI and dashboard |
-| [Go](implementations/go/README.md) | CLI bootstrapped by TypeScript. Native queue and self-build in progress. |
-| Java | Planned |
-| Python | Planned |
+| [First queue walkthrough](docs/first-queue.md) | Land a one-file change, inspect the commit, and rerun to see replay |
+| [Engine map](docs/engine-map.md) | Each chapter of the engine guide mapped to code in your language |
+| [Ethos](docs/ethos.md) | What working continuously, being approachable, and staying reachable mean |
+| [Guide refresh](docs/guide-refresh.md) | What the updated guide asks each runner to prove and what has landed |
+| [TypeScript implementation](implementations/typescript/README.md) | Queues, `--watch`, steering, targets, sync, and rollback |
+| [Dashboard](dashboard/README.md) | The live local dashboard and its opt-in steering |
+| [Ambition](AMBITION.md) | The multilingual handoffs and proof requirements |
+| [Engine guide](https://thisistheway.to/engine/) | The external guide these implementations accompany |
 
-## Read and contribute
-
-- [Find a component in the code](docs/engine-map.md). Start with one chapter of the engine guide and follow it to the corresponding code in your language. The [full engine specification](https://thisistheway.to/engine/llms-full.txt) includes the interfaces and proof requirements.
-- [Follow the guide refresh](docs/guide-refresh.md). See what the updated guide asks each runner to prove and which changes have landed.
-- [Keep a repository moving](implementations/typescript/README.md#keep-a-repository-moving). Give the native TypeScript loop a queue or an objective and use `--watch` to keep it working.
-- [Watch native runs](dashboard/README.md). The live dashboard reads the same state and Git history as the operator CLI. It is read-only unless you explicitly enable local steering.
-- [Read the ethos](docs/ethos.md). It explains what we mean by working continuously, being approachable, and staying reachable when something fails.
-- [Open an issue](https://github.com/jonmagic/maxxing/issues/new) if you have a question or get stuck. Tell us which language you tried, the command you ran, and the output you saw. Questions and fixes to the walkthrough are welcome.
+Questions or stuck? [Open an issue](https://github.com/jonmagic/maxxing/issues/new) with the language, the command you ran, and the output you saw.
 
 ## License
 
