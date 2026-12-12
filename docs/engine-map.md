@@ -26,6 +26,8 @@ The [multilingual ambition](../AMBITION.md) tracks the next handoffs. The [guide
 
 The TypeScript [repair guard](../implementations/typescript/src/Maxxing/native_repair.ts) detects recurring rejected trees or failure signatures across runs and links back to bounded private attempt evidence. The [watchdog fault fixture](../implementations/typescript/src/Maxxing/native_watchdog_check.ts) proves that a timed-out grandchild releases its lock before the command runner returns.
 
+The read-only [improvement report](../implementations/typescript/src/Maxxing/native_improvements.ts) tests a proposed retry change against later goals that encountered the same failure. It reports repeated failures and recoveries that would have been lost without changing the live queue.
+
 | TypeScript component | Where to start |
 | --- | --- |
 | Set up and load goals | [`native_init.ts`](../implementations/typescript/src/Maxxing/native_init.ts) scaffolds `.maxxing/`; [`native_goal_source.ts`](../implementations/typescript/src/Maxxing/native_goal_source.ts) reads either queue format; [`native_markdown_goals.ts`](../implementations/typescript/src/Maxxing/native_markdown_goals.ts) owns the Markdown contract and hash. |

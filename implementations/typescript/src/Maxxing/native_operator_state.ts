@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { sanitizeSummary, type EventKind } from './native_events.ts';
+import { parseJson } from './native_contracts.ts';
+import { readLocalState, sanitizeSummary, type EventKind } from './native_events.ts';
 
 // Shared state-file names inside an engine state directory. Every track reads and writes these exact paths.
 export const stateFiles = Object.freeze({
@@ -205,6 +206,19 @@ export function appendEvent(stateDir: string, input: EventInput, now: () => Date
 }
 
 export type ReadEventsOptions = Readonly<{ kind?: string | readonly string[]; goalId?: string; limit?: number; maxBytes?: number }>;
+
+// A missing intervention or attempt changes replay and billing conclusions.
+// Unlike the dashboard, neither may silently skip records or read only a tail.
+export function readEvidenceJournal(stateDir: string): EventRecord[] | undefined {
+  const journal = readLocalState(join(stateDir, stateFiles.events));
+  if (journal === undefined) return;
+  if (!journal.endsWith('\n')) throw new Error('Incomplete event journal');
+  return journal.slice(0, -1).split('\n').map(line => {
+    const event = parseEventRecord(parseJson(line));
+    if (!event) throw new Error('Invalid event record');
+    return event;
+  });
+}
 
 export function parseEventLines(text: string): EventRecord[] {
   const events: EventRecord[] = [];

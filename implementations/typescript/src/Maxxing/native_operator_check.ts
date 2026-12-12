@@ -477,6 +477,39 @@ function checkImprovements(): void {
     assert.deepEqual(JSON.parse(json.stdout), JSON.parse(formatImprovementsJson({ proposals })));
     assert.equal(cli('improvements', state, '--bogus').status, 2);
     assert.equal(JSON.stringify(findImprovementProposals(state)), before);
+
+    const reason = 'checks rejected';
+    const signature = telemetrySignature('check-failed', reason);
+    const history: Record<string, unknown> = {};
+    function trial(goalId: string, digit: string, result: 'repeat' | 'success' | 'assisted' | 'changed') {
+      const contractHash = digit.repeat(64);
+      const first = row(`${goalId}-first`, 'check-failed', signature);
+      const next = result === 'success' ? { attempt: `${goalId}-retry`, outcome: 'succeeded' } :
+        row(`${goalId}-retry`, 'check-failed', result === 'changed' ? telemetrySignature('check-failed', 'other') : signature);
+      history[contractHash] = { goalId, history: { attempts: [first, next] } };
+      const common = { goalId, contractHash, summary: 'Fixture' };
+      appendEvent(state, { ...common, kind: 'attempt.started', attemptId: first.attempt });
+      appendEvent(state, { ...common, kind: 'attempt.failed', attemptId: first.attempt, category: first.category });
+      if (result === 'assisted') appendEvent(state, { kind: 'action.applied', category: 'pause', summary: 'Pause' });
+      appendEvent(state, { ...common, kind: 'attempt.started', attemptId: next.attempt });
+      appendEvent(state, { ...common, kind: result === 'success' ? 'attempt.succeeded' : 'attempt.failed',
+        attemptId: next.attempt, category: result === 'success' ? undefined : first.category });
+      writeFileSync(join(state, 'attempt-history.json'), JSON.stringify(history));
+    }
+    trial('z-discovery', '1', 'success');
+    trial('a-held-out', '2', 'repeat');
+    const replay = () => JSON.parse(cli('improvements', state, '--json').stdout).proposals[0].retryReplay;
+    assert.deepEqual(replay(), { discoveryGoal: 'z-discovery', repeated: 1, changed: 0, successesAtRisk: 0,
+      unscored: 0, recommendation: 'investigate' });
+    trial('intervened', '3', 'assisted');
+    assert.equal(replay().recommendation, 'insufficient-evidence');
+    trial('different', '4', 'changed');
+    trial('recovered', '5', 'success');
+    assert.deepEqual(replay(), { discoveryGoal: 'z-discovery', repeated: 1, changed: 1, successesAtRisk: 1,
+      unscored: 1, recommendation: 'keep-retries' });
+    assert.match(cli('improvements', state).stdout, /Keep retries/);
+    appendFileSync(join(state, stateFiles.events), '{"version":1,');
+    assert.throws(() => findImprovementProposals(state), /Incomplete event journal/);
   } finally {
     rmSync(empty, { recursive: true, force: true });
     rmSync(state, { recursive: true, force: true });

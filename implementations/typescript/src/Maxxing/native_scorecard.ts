@@ -3,7 +3,7 @@ import { parseJson } from './native_contracts.ts';
 import { readLocalState } from './native_events.ts';
 import { evidenceDirectory } from './native_failures.ts';
 import type { Landing, LandingHistory } from './native_landings.ts';
-import { isCommitId, isGoalId, isRecord, parseEventRecord, readTextFile, stateFiles, type EventRecord } from './native_operator_state.ts';
+import { isCommitId, isGoalId, isRecord, readEvidenceJournal, readTextFile, type EventRecord } from './native_operator_state.ts';
 import { reviewVerdict } from './native_review.ts';
 
 export type Scorecard = Readonly<{
@@ -16,16 +16,10 @@ function requireCard(condition: unknown, detail: string): asserts condition {
   if (!condition) throw new Error(`Invalid scorecard: ${detail}`);
 }
 
-// The ordinary story tolerates torn lines and a truncated tail. Neither is
-// sufficient evidence that a billing report includes every attempt.
 export function scorecardEvents(stateDir: string): EventRecord[] {
-  const journal = readLocalState(join(stateDir, stateFiles.events));
-  requireCard(journal !== undefined && journal.endsWith('\n'), 'missing or incomplete event journal');
-  return journal.trimEnd().split('\n').map(line => {
-    const event = parseEventRecord(parseJson(line));
-    requireCard(event, 'invalid event record');
-    return event;
-  });
+  const events = readEvidenceJournal(stateDir);
+  requireCard(events, 'missing event journal');
+  return events;
 }
 
 function passed(folder: string, name: string) {
