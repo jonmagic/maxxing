@@ -25,6 +25,16 @@ The [contracts](src/Maxxing/contracts.go) require a reviewer model distinct from
 
 Set `retryFailedCandidate` to `true` to allow one more attempt after failed candidate checks or an explicit reviewer rejection. A malformed review, provider error, state cleanup failure or moved Git ref stops the run without another build. Required context files must be readable before the builder runs; editable files can be new. If a source read fails, the queue reports the path and cause before calling the builder.
 
+### Check recovery decisions
+
+```sh
+GO111MODULE=off go test -count=1 -run '^TestQueueRecovery$' ./implementations/go/src/Maxxing
+```
+
+This [offline regression test](src/Maxxing/queue_recovery_fixture_test.go) drives the native dispatcher with in-memory adapters. It observes provider calls, new attempts, ref updates and error causes rather than relying on how the dispatcher classifies a failure. It also verifies that an explicit rejection followed by a successful repair can land once.
+
+The same test distinguished four historical failures from their corrections even though each revision passed its own `selfcheck`: a [retry after a ref conflict](https://github.com/jonmagic/maxxing/commit/fa7f192b0a3985d3f5a89e3cb1ddd0d6575e0598), [a malformed review and a cleanup failure accompanying rejection](https://github.com/jonmagic/maxxing/commit/9197effb07ad35c92df588149b2fe4602d5ba18a), and [a missing path in a source-read error](https://github.com/jonmagic/maxxing/commit/356758a863d0df186e2dee49b87e2db0b673ef88). This is a retrospective check of known failures, not evidence of future savings. It runs under `go test`, not the candidate binary's `selfcheck`.
+
 ### Replay the self-host proof
 
 Save this as `queue.json` outside the target. The contract distinguishes an explicitly empty file inventory (no files allowed) from an omitted inventory (validate path shape only).
