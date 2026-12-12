@@ -197,7 +197,7 @@ func (p *pinnedGit) readBlob(path string) ([]byte, error) {
 	defer p.busy.Store(false)
 	id, ok := p.blobs[path]
 	if !ok {
-		return nil, fmt.Errorf("path is not a pinned regular file: %q", path)
+		return nil, fmt.Errorf("path is not a pinned regular file: %q: %w", path, os.ErrNotExist)
 	}
 	body, err := p.verified("blob", id)
 	if err != nil {
@@ -417,6 +417,8 @@ func (a queueNative) attempt(s queueSession, goal queuePendingGoal) error {
 			context[path] = string(data)
 		} else if data, err := goal.Land.readBlob(path); err == nil {
 			context[path] = string(data)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("read editable file %s: %w", path, err)
 		}
 	}
 	for _, path := range contract.ContextFiles {
