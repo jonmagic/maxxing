@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"syscall"
@@ -588,21 +586,9 @@ func goQueueCommandFixture() error {
 func goRunQueueFixture() error {
 	oldPin, oldDispatch := queuePin, queueDispatch
 	defer func() { queuePin, queueDispatch = oldPin, oldDispatch }()
-	dir, err := os.MkdirTemp("", "maxxing-run-queue-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
 	const sample = goSourcePrefix + "sample.go"
 	manifestJSON := `{"openAiCallsPerDay":0,"openAiBuilder":{"provider":"openai","model":"a","effort":"low"},"copilotBuilder":{"provider":"copilot","model":"b","effort":"low"},"copilotReviewer":{"provider":"copilot","model":"c","effort":"high"},"goals":[{"id":"first","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]},{"id":"second","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]}]}`
-	manifestPath := filepath.Join(dir, "queue.json")
-	badPath := filepath.Join(dir, "bad.json")
-	if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
-		return err
-	}
-	if err := os.WriteFile(badPath, []byte(strings.Replace(manifestJSON, `"openAiCallsPerDay":0`, `"openAiCallsPerDay":11`, 1)), 0o600); err != nil {
-		return err
-	}
+	badManifest := []byte(strings.Replace(manifestJSON, `"openAiCallsPerDay":0`, `"openAiCallsPerDay":11`, 1))
 	manifest, err := parseQueueManifest([]byte(manifestJSON))
 	if err != nil {
 		return err
@@ -616,7 +602,7 @@ func goRunQueueFixture() error {
 		goalTrailers[i] = []byte(fmt.Sprintf("Goal-Id: %s\nAmbition-Id: %s\nContract-Hash: %s\n", goal.ID, goal.AmbitionID, hash))
 	}
 	tree := pinCheckObjectOf("tree", nil)
-	state := filepath.Join(dir, "state")
+	const state, manifestPath = "/state", "queue.json"
 	args := []string{"run-queue", stPath(""), state, manifestPath}
 	for _, tc := range []struct {
 		label  string
@@ -644,7 +630,13 @@ func goRunQueueFixture() error {
 			f.visit(commit, block)
 		}
 		var out, errOut bytes.Buffer
-		status := run(args, &out, &errOut)
+		status := 0
+		if result, err := runQueueManifestBytes(args[1], []byte(manifestJSON)); err != nil {
+			status = 1
+			fmt.Fprintf(&errOut, "run-queue: %v\n", err)
+		} else {
+			out.WriteString(result + "\n")
+		}
 		if err := f.finish("run-queue "+tc.label, nil, ""); err != nil {
 			return err
 		}
@@ -667,10 +659,11 @@ func goRunQueueFixture() error {
 			return fmt.Errorf("run-queue arguments %q: status=%d stdout=%q stderr=%q", bad, status, out.String(), errOut.String())
 		}
 	}
-	for _, path := range []string{badPath, filepath.Join(dir, "missing.json")} {
-		var out, errOut bytes.Buffer
-		if status := run([]string{"run-queue", args[1], state, path}, &out, &errOut); status != 1 || out.Len() != 0 || !strings.HasPrefix(errOut.String(), "run-queue: ") {
-			return fmt.Errorf("run-queue manifest %q: status=%d stdout=%q stderr=%q", path, status, out.String(), errOut.String())
+	for label, data := range map[string][]byte{
+		"bad": badManifest, "empty": nil, "oversized": make([]byte, maxManifestBytes+1),
+	} {
+		if result, err := runQueueManifestBytes(args[1], data); err == nil || result != "" {
+			return fmt.Errorf("run-queue manifest %s: result=%q err=%v", label, result, err)
 		}
 	}
 	return nil

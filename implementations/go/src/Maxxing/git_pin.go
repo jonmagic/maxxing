@@ -280,6 +280,11 @@ func runQueueManifest(store, manifestPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return runQueueManifestBytes(store, data)
+}
+
+// runQueueManifestBytes validates manifest bytes and bridges every goal into replay-aware dispatch.
+func runQueueManifestBytes(store string, data []byte) (string, error) {
 	if len(data) > maxManifestBytes {
 		return "", fmt.Errorf("queue manifest exceeds %d bytes", maxManifestBytes)
 	}
