@@ -23,7 +23,16 @@ function bound(text: string | undefined, tail = false): string {
   if (value.length <= maxExcerpt) return value;
   const marker = '[truncated]';
   const length = maxExcerpt - marker.length;
-  return tail ? marker + value.slice(-length) : value.slice(0, length) + marker;
+  if (tail) {
+    let start = value.length - length;
+    const unit = value.charCodeAt(start);
+    if (unit >= 0xdc00 && unit <= 0xdfff) start += 1;
+    return marker + value.slice(start);
+  }
+  let end = length;
+  const unit = value.charCodeAt(end - 1);
+  if (unit >= 0xd800 && unit <= 0xdbff) end -= 1;
+  return value.slice(0, end) + marker;
 }
 
 export function buildTriagePrompt(input: { goalId: string; title: string; body: string; category: string; diagnostic: string;

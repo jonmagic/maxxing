@@ -53,6 +53,24 @@ function validateTriage(): void {
     category: 'check-failed', diagnostic: 'D' }), /prompt budget/);
   assert.ok(prompt.length < 13_000);
   assert.doesNotMatch(prompt, /D{4001}|F{4001}|L{4001}/);
+  const astral = '\u{1F600}';
+  const split = 'a'.repeat(3988) + astral + 'b'.repeat(20);
+  const splitTail = 'b'.repeat(20) + astral + 'a'.repeat(3988);
+  const roundTrips = (text: string) => Buffer.from(text, 'utf8').toString('utf8') === text;
+  for (const field of ['diagnostic', 'diffExcerpt'] as const) {
+    const out = buildTriagePrompt({ goalId: 'g1', title: 'T', body: 'B', category: 'check-failed', diagnostic: 'D', [field]: split });
+    assert.ok(roundTrips(out));
+    assert.ok(out.includes('a'.repeat(3988) + '[truncated]'));
+    assert.ok(!out.includes(astral));
+  }
+  const tailOut = buildTriagePrompt({ goalId: 'g1', title: 'T', body: 'B', category: 'check-failed', diagnostic: 'D', checkLogExcerpt: splitTail });
+  assert.ok(roundTrips(tailOut));
+  assert.ok(tailOut.endsWith('[truncated]' + 'a'.repeat(3988)));
+  assert.ok(!tailOut.includes(astral));
+  const intact = 'a'.repeat(3000) + astral + 'b'.repeat(500);
+  const intactOut = buildTriagePrompt({ goalId: 'g1', title: 'T', body: 'B', category: 'check-failed', diagnostic: intact, checkLogExcerpt: intact });
+  assert.ok(roundTrips(intactOut));
+  assert.equal(intactOut.split(intact).length - 1, 2);
   assert.match(prompt, /read-only/);
   assert.match(prompt, /no tools/);
   assert.match(prompt, /strict bare JSON/);
