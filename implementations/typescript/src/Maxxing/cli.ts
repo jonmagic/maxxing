@@ -5,7 +5,7 @@ const usage = `Usage: maxxing-typescript --help | --version | selfcheck
   init REPO_DIR
   status BARE_REPO [STATE] [QUEUE_OR_GOALS] [--json]
   events STATE [--follow] [--kind KIND] [--goal ID] [--limit N] [--pretty]
-  story BARE_REPO STATE [QUEUE_OR_GOALS] [--format md|json] [--write PATH]
+  story BARE_REPO STATE [QUEUE_OR_GOALS] [--scorecard FILE] [--format md|json] [--write PATH]
   telemetry STATE [--json]
   improvements STATE [--json]
   pause STATE [--reason TEXT] | resume STATE | drain STATE [--reason TEXT]

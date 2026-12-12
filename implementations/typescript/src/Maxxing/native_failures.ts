@@ -106,17 +106,23 @@ function privateDirectory(path: string) {
   return path;
 }
 
-function planningEvidence(stateDir: string, row: AttemptRecord) {
-  const { attempt, category, signature } = row;
-  const summary = { attempt, category, signature };
-  if (!/^[a-f0-9]{32}$/.test(attempt)) return summary;
+export function evidenceDirectory(stateDir: string, attempt: string): string | undefined {
+  if (!/^[a-f0-9]{32}$/.test(attempt)) return;
   const root = join(stateDir, 'evidence');
   const folder = join(root, attempt);
   for (const directory of [root, folder]) {
     const stat = lstatSync(directory, { throwIfNoEntry: false });
-    if (!stat) return summary;
+    if (!stat) return;
     if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error('Unsafe attempt evidence directory');
   }
+  return folder;
+}
+
+function planningEvidence(stateDir: string, row: AttemptRecord) {
+  const { attempt, category, signature } = row;
+  const summary = { attempt, category, signature };
+  const folder = evidenceDirectory(stateDir, attempt);
+  if (!folder) return summary;
   const reply = readLocalState(join(folder, 'builder-reply.txt'));
   if (reply !== undefined) {
     const tools = [...reply.matchAll(/<invoke\s+name=["'](glob|grep|bash|view|edit|create|apply_patch)["']/g)];

@@ -7,7 +7,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { collectStatus } from '../../../../dashboard/status.ts';
 import { loadMarkdownGoals, writeMarkdownGoal } from './native_markdown_goals.ts';
-import { pendingApprovals, readEvents, writeJsonAtomic } from './native_operator_state.ts';
+import { readLandings } from './native_landings.ts';
+import { appendEvent, pendingApprovals, readEvents, writeJsonAtomic } from './native_operator_state.ts';
+import { loadScorecard, scorecardEvents } from './native_scorecard.ts';
 import type { OperatorStatus } from './native_status.ts';
 import type { Story } from './native_story.ts';
 import { runTargetLoop } from './native_target_loop.ts';
@@ -144,6 +146,58 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.equal(view.approvals.length, 0);
     const event = JSON.parse(cli('events', state, '--goal', goal.id, '--kind', 'goal.landed', '--limit', '1'));
     assert.deepEqual([event.attemptId, event.commit, event.contractHash], [approval.attemptId, final, hash]);
+    const scorecard = join(root, 'scorecard.json');
+    const attempts = readEvents(state, { kind: 'attempt.started' });
+    const plan = attempts.find(row => row.goalId === 'planner');
+    const baseline = attempts.find(row => row.goalId === goal.id && row.attemptId !== approval.attemptId);
+    assert.ok(plan?.attemptId && baseline?.attemptId);
+    appendEvent(state, { kind: 'attempt.started', attemptId: 'failed', goalId: 'other', summary: 'Another attempt' });
+    const failure = appendEvent(state, { kind: 'attempt.failed', attemptId: 'failed', goalId: 'other', summary: 'Check failed' });
+    const cohort = {
+      version: 1, from: attempts[0].ts, until: new Date(Date.parse(failure.ts) + 1).toISOString(),
+      outcomes: { marker: [final] },
+    };
+    const score = (...args: string[]) => cli('story', bare, state, goals, '--scorecard', scorecard, ...args);
+    writeJsonAtomic(scorecard, cohort);
+    assert.match(score(), /1 verified outcome.*per billed USD: unknown/);
+    const costs = { [approval.attemptId]: 1, [plan.attemptId]: 0.5, [baseline.attemptId]: 0 };
+    const billing = { complete: true, usdByAttempt: { ...costs, failed: 0.5 } };
+    writeJsonAtomic(scorecard, { ...cohort, billing });
+    const measured = JSON.parse(score('--format', 'json')).scorecard;
+    assert.equal(measured.verifiedOutcomes, 1);
+    assert.equal(measured.failedAttempts, 1);
+    assert.equal(measured.billedUsd, 2);
+    assert.equal(measured.verifiedPerUsd, 0.5);
+    const history = readLandings(bare);
+    const journal = scorecardEvents(state);
+    const withoutReview = journal.filter(e => e.kind !== 'review.finished');
+    assert.equal(loadScorecard(scorecard, state, history, withoutReview).verifiedOutcomes, 0);
+    const reverted = { ...history, landings: [], rolledBack: [final] };
+    assert.equal(loadScorecard(scorecard, state, reverted, journal).verifiedPerUsd, null);
+    const split = [...journal, { ...failure, kind: 'triage.retry', attemptId: undefined, ts: cohort.until }];
+    assert.equal(loadScorecard(scorecard, state, history, split).billedUsd, null, 'triage outside the billing interval');
+    for (const partial of [
+      { ...billing, complete: false },
+      { complete: true, usdByAttempt: Object.fromEntries(Object.keys(billing.usdByAttempt).map(id => [id, 0])) },
+    ]) {
+      writeJsonAtomic(scorecard, { ...cohort, billing: partial });
+      assert.equal(JSON.parse(score('--format', 'json')).scorecard.verifiedPerUsd, null);
+    }
+    writeJsonAtomic(scorecard, { ...cohort, billing: { complete: true, usdByAttempt: costs } });
+    assert.equal(JSON.parse(score('--format', 'json')).scorecard.verifiedPerUsd, null, 'missing failed attempt spend');
+    writeJsonAtomic(scorecard, { ...cohort, billing, outcomes: { grouped: [final, base] } });
+    const incomplete = JSON.parse(score('--format', 'json')).scorecard;
+    assert.equal(incomplete.verifiedOutcomes, 0);
+    assert.equal(incomplete.unverifiedOutcomes, 1);
+    assert.equal(incomplete.verifiedPerUsd, null);
+    writeJsonAtomic(scorecard, { ...cohort, billing, outcomes: { marker: [final], duplicate: [final] } });
+    const invalid = spawnSync(process.execPath, ['--no-addons', entry, 'story', bare, state, '--scorecard', scorecard], command);
+    assert.notEqual(invalid.status, 0);
+    assert.match(invalid.stderr, /duplicate commit/);
+    writeJsonAtomic(scorecard, { ...cohort, billing: { ...billing, usdByAttempt: { ...costs, failed: -1 } } });
+    const negative = spawnSync(process.execPath, ['--no-addons', entry, 'story', bare, state, '--scorecard', scorecard], command);
+    assert.notEqual(negative.status, 0);
+    assert.match(negative.stderr, /invalid billed USD/);
     assert.equal(readEvents(state, { goalId: goal.id, kind: 'approval.decided' })[0]?.outcome, 'approve');
     assert.deepEqual([builds, reviews, plans], [1, 1, 1]);
     cli('drain', state, '--reason', 'Fixture done');

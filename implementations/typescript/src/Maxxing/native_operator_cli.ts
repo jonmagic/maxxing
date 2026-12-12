@@ -35,7 +35,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
     status: { min: 1, max: 3, options: { json: flag } },
     telemetry: { min: 1, max: 1, options: { json: flag } },
     events: { min: 1, max: 1, options: { follow: flag, kind: text, goal: text, limit: text, pretty: flag } },
-    story: { min: 2, max: 3, options: { format: text, write: text } },
+    story: { min: 2, max: 3, options: { format: text, write: text, scorecard: text } },
     pause: { min: 1, max: 1, options: { reason: text } },
     resume: { min: 1, max: 1, options: {} },
     drain: { min: 1, max: 1, options: { reason: text } },
@@ -69,7 +69,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
     const { formatStory, loadStory, writeStory } = await import('./native_story.ts');
     const format = value('format') ?? 'md';
     if (format !== 'md' && format !== 'json') throw new Error('--format must be md or json');
-    const story = loadStory({ target: first, stateDir: second, goalsSource: third });
+    const story = loadStory({ target: first, stateDir: second, goalsSource: third, scorecard: value('scorecard') });
     const rendered = formatStory(story, format);
     const output = format === 'json' ? singleRootJson(rendered) : rendered;
     const path = value('write');

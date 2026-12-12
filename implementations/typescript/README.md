@@ -82,7 +82,7 @@ The examples below omit the `node --no-addons implementations/typescript/src/Max
 | --- | --- |
 | `status BARE_REPO [STATE] [QUEUE_OR_GOALS] [--json]` | Prints `main SHA` with just a repository. Include `STATE` for the operator view or `--json` for machine-readable status. Without `STATE`, JSON status reads `.maxxing/state` in the current directory. |
 | `events STATE [--follow] [--kind KIND] [--goal ID] [--limit N] [--pretty]` | Reads recent events as JSON Lines by default. Use `--pretty` for one human-readable line per event and `--follow` to stream new events. |
-| `story BARE_REPO STATE [QUEUE_OR_GOALS] [--format md\|json] [--write PATH]` | Reports the Git landing timeline, failures, and hill progress. Prints Markdown unless you select JSON or write it to a file. |
+| `story BARE_REPO STATE [QUEUE_OR_GOALS] [--scorecard FILE] [--format md\|json] [--write PATH]` | Reports the Git landing timeline, failures, and hill progress. An optional scorecard measures verified outcomes per billed USD. Prints Markdown unless you select JSON or write it to a file. |
 | `pause STATE [--reason TEXT]` / `resume STATE` / `drain STATE [--reason TEXT]` | Pauses before the next attempt, clears pause and drain, or finishes active work and stops. A drain cancels an approval wait that has not been decided. |
 | `retry STATE ID [--guidance TEXT]` / `dismiss STATE ID [--reason TEXT]` | Retries a parked or dismissed goal with optional builder guidance, or skips the goal without treating it as landed. |
 | `approve STATE ID --attempt ATTEMPT --commit SHA [--note TEXT]` / `reject STATE ID --attempt ATTEMPT --commit SHA [--reason TEXT]` | Decides the exact verified candidate shown in status. Rejecting discards it and keeps feedback private for the next explicit retry. |
@@ -90,6 +90,27 @@ The examples below omit the `node --no-addons implementations/typescript/src/Max
 The loop checks operator requests again after Git history inspection. An explicit retry can make a goal that failed earlier in the same run eligible before the next planning pass. Only dispatch consumes the request, and unfinished prerequisites still block it. `run-target` also rechecks pauses, drains and dismissals before starting each builder attempt. These controls do not cancel a build already in progress.
 
 `events.jsonl` records dotted events such as `attempt.started`, `attempt.failed`, `goal.landed`, `goal.escalated`, `approval.requested`, and `action.applied`. `active-attempt.json` is the current process heartbeat; the CLI and dashboard show whether that process still exists. `paused.json`, `drain.json`, `retry-requests/`, `dismissed/`, and `approvals/` are local operator requests, not evidence that a command landed. Only Git's `Goal-Id` and `Contract-Hash` trailers establish a landing. Keep the whole state directory private even if you share the dashboard's bounded view.
+
+### Verified progress per dollar
+
+Run `story BARE_REPO STATE --scorecard FILE --format json` against a TypeScript event journal. In the scorecard, group commits by independently useful outcome, not by patch count. The operator judges which changes belong together and whether they deliver the behavior. Use full commit hashes and a UTC interval including `from` but excluding `until`. The following example uses synthetic identifiers and prices.
+
+```json
+{
+  "version": 1,
+  "from": "2026-01-01T00:00:00Z",
+  "until": "2026-01-02T00:00:00Z",
+  "outcomes": { "cold-replay": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] },
+  "billing": {
+    "complete": true,
+    "usdByAttempt": { "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": 1.25, "cccccccccccccccccccccccccccccccc": 0.75 }
+  }
+}
+```
+
+Each outcome counts once only when every named commit is retained in the scanned Git history and its goal, attempt and contract match the journal and private check, approval and health receipts. Duplicate commits or verified goals are rejected. Use a complete private journal (up to 4 MiB). Keep scorecards private; the report includes aggregates, not itemized charges.
+
+Omit `billing` if attributable invoices are unavailable. Set `complete` only when the amounts cover the full interval, including planning, builds, failures, review, triage and retries. Assign each charge once to the relevant `attempt.started` ID, including any follow-up calls for that attempt. Include local-only attempts with an explicit zero only when known to be unbilled. Maxxing checks coverage, not invoice authenticity. An open interval, a split or unfinished attempt, missing charges, incomplete billing, zero total spend or an unverified outcome leaves `scorecard.verifiedPerUsd` null (`unknown` in Markdown). Credits, tokens, estimates and account-wide spending are not billed USD for this run.
 
 ## Work on another repository
 

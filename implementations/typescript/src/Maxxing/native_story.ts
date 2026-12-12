@@ -7,10 +7,10 @@ import { readEvents } from './native_operator_state.ts';
 import type { EventRecord } from './native_operator_state.ts';
 import { loadRunGoals } from './native_status.ts';
 import type { StatusGoals } from './native_status.ts';
+import { loadScorecard, scorecardEvents, type Scorecard } from './native_scorecard.ts';
 
-// A read-only account of how a target repository has developed under Maxxing. Every number comes from Git landings,
-// events.jsonl, and goal files. Time windows are measured from the latest landing rather than the wall clock, so the
-// same inputs always produce the same story.
+// Velocity is measured from the latest Git landing. The optional scorecard uses
+// a separate, operator-specified interval and only prices closed windows.
 export type StoryLanding = Readonly<{
   commit: string;
   date: string;
@@ -27,6 +27,7 @@ export type HillProgress = Readonly<{ hill: string; landed: number; total: numbe
 export type Stagnation = Readonly<{ stagnant: boolean; signals: readonly string[] }>;
 export type Story = Readonly<{
   version: 1;
+  scorecard?: Scorecard;
   branch?: string;
   tip?: string;
   through?: string;
@@ -149,16 +150,17 @@ export function buildStory(input: StoryInput): Story {
   });
 }
 
-export type LoadStoryInput = Readonly<{ target: string; stateDir: string; goalsSource?: string; git?: GitRunner; limit?: number; timelineLimit?: number }>;
+export type LoadStoryInput = Readonly<{ target: string; stateDir: string; goalsSource?: string; git?: GitRunner; limit?: number; timelineLimit?: number; scorecard?: string }>;
 
 export function loadStory(input: LoadStoryInput): Story {
   const history = readLandings(input.target, { ...(input.git ? { git: input.git } : {}), limit: input.limit ?? 5000 });
   if (history.error) throw new Error(history.error);
-  const events = readEvents(input.stateDir);
+  const events = input.scorecard === undefined ? readEvents(input.stateDir) : scorecardEvents(input.stateDir);
   const goals = loadRunGoals(input.stateDir, input.goalsSource);
   if (goals.error) throw new Error(goals.error);
-  return buildStory({ history, events, goals,
+  const story = buildStory({ history, events, goals,
     ...(input.timelineLimit === undefined ? {} : { timelineLimit: input.timelineLimit }) });
+  return input.scorecard === undefined ? story : Object.freeze({ ...story, scorecard: loadScorecard(input.scorecard, input.stateDir, history, events) });
 }
 
 function inline(text: string): string {
@@ -171,6 +173,11 @@ export function formatStoryMarkdown(story: Story): string {
   const where = story.tip ? `${story.branch ? `\`${inline(story.branch)}\`` : 'Detached HEAD'} at \`${story.tip.slice(0, 12)}\`` : 'No Git history';
   lines.push(`${where}${story.through ? ` through ${story.through.slice(0, 10)}` : ''}. ` +
     `${story.totals.landings} landings${rate}, ${story.totals.failedAttempts} failed attempts, ${story.totals.rolledBack} rolled back.`, '');
+  if (story.scorecard) {
+    const s = story.scorecard;
+    lines.push('## Verified progress', '', `${s.from} to ${s.until} (exclusive): ${s.attempts} attempts, ${s.failedAttempts} failed.`,
+      '', `${s.verifiedOutcomes} verified outcome${s.verifiedOutcomes === 1 ? '' : 's'}, ${s.unverifiedOutcomes} unverified. Billed USD: ${s.billedUsd ?? 'unknown'}. Verified outcomes per billed USD: ${s.verifiedPerUsd ?? 'unknown'}.`, '');
+  }
   lines.push('## Velocity', '', `- Last 7 days: ${story.velocity.last7Days} landings`, `- Last 30 days: ${story.velocity.last30Days} landings`);
   if (story.velocity.perWeek !== null) lines.push(`- Average: ${story.velocity.perWeek} landings per week`);
   lines.push('');
