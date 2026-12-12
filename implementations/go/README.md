@@ -1,6 +1,6 @@
 # Go implementation
 
-The native TypeScript queue landed the standalone Go CLI at `ed9f8e8` after sandboxed checks, independent review, and a fresh health check. The native Go queue and self-build are the next milestones.
+TypeScript bootstrapped Go's native queue. Go then [fixed its own planner](https://github.com/jonmagic/maxxing/commit/a100873889d9af82ced941825c119cc86dbec37f) and the rebuilt binary recognized that landing with empty state and no provider commands.
 
 Run these commands from the repository root with Go installed.
 
@@ -13,9 +13,60 @@ implementations/go/bin/maxxing-go selfcheck
 
 Look for `maxxing-go 0.1.0` and `selfcheck passed`. The [Go agent guide](AGENTS.md) covers source layout and fixture boundaries. The [engine map](../../docs/engine-map.md) describes the shared queue and verification behavior.
 
+## Run a finite queue
+
+```sh
+implementations/go/bin/maxxing-go run-queue BARE_TARGET STATE_DIRECTORY QUEUE_JSON
+```
+
+Use a dedicated bare repository with `main` and a separate private state directory. Supply absolute physical paths to both, without symlinks or overlap. Use only trusted, engine-owned history: replay recognizes Git trailers, not signatures. Live execution requires Apple silicon macOS, Homebrew Go, Command Line Tools Git, `sandbox-exec`, `hdiutil` and authenticated provider CLIs. The target must contain the Go implementation. The runner checks goals in order, skips exact prior landings and attempts only the first pending goal per invocation. `landed` means the ref advanced; `already-landed` means every goal matched. Run again to process the next goal.
+
+The [contracts](src/Maxxing/contracts.go) require a reviewer model distinct from both builders, even when the OpenAI allowance is zero. Use only editable Go files under `implementations/go/src/Maxxing/`; `main.go` and filenames containing `fixture` are protected. The manifests in `goals/` describe historical TypeScript handoffs, not inputs for the native Go runner.
+
+### Replay the self-host proof
+
+Save this as `queue.json` outside the target. The contract distinguishes an explicitly empty file inventory (no files allowed) from an omitted inventory (validate path shape only).
+
+```json
+{
+  "openAiCallsPerDay": 0,
+  "openAiBuilder": { "provider": "openai", "model": "gpt-5.4", "effort": "low" },
+  "copilotBuilder": { "provider": "copilot", "model": "claude-sonnet-5.5", "effort": "low" },
+  "copilotReviewer": { "provider": "copilot", "model": "gpt-5.3-codex", "effort": "low" },
+  "goals": [{
+    "id": "go-empty-planner-inventory",
+    "ambitionId": "hill-6-go-bootstrap",
+    "title": "Respect an explicitly empty planner file inventory",
+    "body": "When planProposals receives a non-nil empty file inventory expanded as []string{}..., no source files are available. Reject a proposal that would edit any file with errInvalidPlannerReply. Preserve shape-only validation when the inventory is omitted or nil, existing nonempty inventory checks, and valid empty-goals replies. Extend goPlannerFixture with a regression that fails on the old implementation and covers those distinctions. Keep the variadic API and all existing assertions. Only make small exact-fragment edits; do not rewrite entire files.",
+    "language": "go",
+    "editableFiles": ["implementations/go/src/Maxxing/planner.go", "implementations/go/src/Maxxing/planner_check.go"],
+    "contextFiles": [],
+    "checks": [
+      { "args": ["--fixture-go-planner"], "expectedOutput": "PASS GoPlannerFixture" },
+      { "args": ["--fixture-go-planner-pass"], "expectedOutput": "PASS GoPlannerPassFixture" },
+      { "args": ["selfcheck"], "expectedOutput": "selfcheck passed" }
+    ]
+  }]
+}
+```
+
+After building the binary above, run from a full checkout containing the self-landing. Replace `QUEUE_JSON` with the path to the saved file. This replay uses a fresh disposable target, empty state and no provider on `PATH`.
+
+```sh
+proof=$(mktemp -d)
+proof=$(cd "$proof" && pwd -P)
+mkdir -m 700 "$proof/state" "$proof/no-providers"
+git init --bare --quiet --template= --initial-branch=main "$proof/target.git"
+git --git-dir="$proof/target.git" -c maintenance.auto=false fetch --quiet --no-tags --no-write-fetch-head "$PWD" a100873889d9af82ced941825c119cc86dbec37f:refs/heads/main
+env -i HOME="$proof" TMPDIR="$proof" PATH="$proof/no-providers" LC_ALL=C implementations/go/bin/maxxing-go run-queue "$proof/target.git" "$proof/state" QUEUE_JSON
+git --git-dir="$proof/target.git" rev-parse main
+```
+
+Expect `already-landed` and `a100873889d9af82ced941825c119cc86dbec37f`. Replay creates no new attempt. On a live landing, inspect `STATE_DIRECTORY/evidence/ATTEMPT_ID/` for `diff.patch`, `gate.json`, `review.txt` and `health.json`. The commit's `Attempt-Id` identifies the directory. Keep it private.
+
 ## Verify the macOS state adapter
 
-TypeScript landed the [state lock contract](goals/state-lock.json) at `5fb3dca`, the reservation ledger at `af3534e`, and attempt receipts at `f0e783c`. All three replayed without provider calls or ref movement. The adapter admits private state, confirms the original lock using its open descriptor, records reservations within the rolling 24-hour allowance, and writes receipts under the pinned attempt directory. The [ledger and receipt contracts](goals/state-followups.json) describe what each change verifies. Native Go queue dispatch is still in progress.
+TypeScript landed the [state lock contract](goals/state-lock.json) at `5fb3dca`, the reservation ledger at `af3534e`, and attempt receipts at `f0e783c`. All three replayed without provider calls or ref movement. The adapter admits private state, confirms the original lock using its open descriptor, records reservations within the rolling 24-hour allowance, and writes receipts under the pinned attempt directory. The [ledger and receipt contracts](goals/state-followups.json) describe what each change verifies.
 
 ```sh
 implementations/go/bin/maxxing-go --fixture-go-state-lock

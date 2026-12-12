@@ -27,7 +27,8 @@ The first pass sets the OpenAI call allowance to zero. GitHub Copilot supplies t
 | Ruby | [Reasoned review](../implementations/ruby/goals/guide-review.json) landed and replayed at `3001370`. The [comment rejection follow-up](../implementations/ruby/goals/guide-review-comments.json) landed and replayed at `425b8ac`. |
 | C# | Reasoned review passed the protected landing selfcheck and historical replay at `a3f0345`. The native [local status contract](../implementations/csharp/goals/guide-status.json) landed and replayed at `af9cf89`. It reports the exact target tip without inference. |
 | Swift | [Reasoned review](../implementations/swift/goals/guide-review.json) landed and replayed at `816eecf` after the first attempt stopped during health. |
-| Go, Java, Python | Use the shared goals while bootstrapping. Join the rotation after the native runner proves its own landing and replay. |
+| Go | [Native landing and cold replay](../implementations/go/README.md#replay-the-self-host-proof) proved on the planner inventory contract. |
+| Java, Python | Use the shared goals while bootstrapping. Join the rotation after the native runner proves its own landing and replay. |
 
 The first pass verifies the verdict format. Durable outage parking belongs to the continuous-work goal.
 
@@ -40,7 +41,7 @@ The first pass verifies the verdict format. Durable outage parking belongs to th
 
 The C# fixture controls all writes to its target. Run `sh implementations/csharp/verify-recovery.sh` on macOS to kill the real queue process after Git advances the ref. The restart replayed without inference or a ref update. The abandoned worktree was still present, so restart cleanup remains open.
 
-C#, Swift, Ruby, and TypeScript recognize previous landings from Git trailers. A disposable C# test confirmed that matching trailers alone can also be recognized as a landing. Recovery from mixed-trust history needs authenticated landing records.
+C#, Swift, Ruby, TypeScript and Go recognize previous landings from Git trailers. A disposable C# test confirmed that matching trailers alone can also be recognized as a landing. Recovery from mixed-trust history needs authenticated landing records.
 
 Ruby's native queue landed [TypeScript health compatibility](../implementations/ruby/goals/guide-typescript-health.json) at `fa3db70` with live Copilot build and independent review, then replayed it without provider commands. Its sandboxed verifier passed against both the older TypeScript entry point and the current one. The committed base chooses the matching health command.
 
@@ -52,7 +53,9 @@ The queue state directory belongs to the local operator. Participating runners u
 
 TypeScript landed the Go lock contract at `5fb3dca` and replayed it with both provider commands disabled. The [Go lock fixtures](../implementations/go/src/Maxxing/state_lock_fixture_test.go) cover canonical names, replacement and linked files, directory permissions, ACLs read from the held descriptor, and Ruby lock contention.
 
-TypeScript landed the reservation ledger at `af3534e` and attempt receipts at `f0e783c` from recorded proposals. Each had a live Copilot review, a separate health check, and replay with both provider commands disabled. The [Go ledger fixtures](../implementations/go/src/Maxxing/state_ledger_fixture_test.go) check concurrent reservations and reject publication after replacement of the prepared file or held lock. The [Go receipt fixtures](../implementations/go/src/Maxxing/state_receipts_fixture_test.go) check exact binary writes, exclusive creation, teardown, and rejection after case-only renames of a receipt or either directory. The Go native queue still needs its own landing and replay before it joins the rotation.
+TypeScript landed the reservation ledger at `af3534e` and attempt receipts at `f0e783c` from recorded proposals. Each had a live Copilot review, a separate health check, and replay with both provider commands disabled. The [Go ledger fixtures](../implementations/go/src/Maxxing/state_ledger_fixture_test.go) check concurrent reservations and reject publication after replacement of the prepared file or held lock. The [Go receipt fixtures](../implementations/go/src/Maxxing/state_receipts_fixture_test.go) check exact binary writes, exclusive creation, teardown, and rejection after case-only renames of a receipt or either directory.
+
+The [TypeScript-built Go dispatcher](https://github.com/jonmagic/maxxing/commit/aacfcc7011056dd36eac0a334a07c18716fe5ebf) ran the [self-host contract](../implementations/go/README.md#replay-the-self-host-proof) on a disposable bare target after a [provider framing fix](https://github.com/jonmagic/maxxing/commit/00d03e0793135eecf45d50acd63c2b3ee034f953). Go [landed the planner correction](https://github.com/jonmagic/maxxing/commit/a100873889d9af82ced941825c119cc86dbec37f) after a sandboxed build and checks, a distinct reviewer model and fresh health. The rebuilt runner replayed against empty state with no credentials or provider executables, leaving the tip unchanged and creating no new attempt. This proves native finite-queue self-hosting, not unattended external delivery.
 
 TypeScript then landed Go's [reviewer boundary, provider transport, and Git object rules](../implementations/go/goals/native-engine.json) at `256f46c`, `c00e288`, and `c0ed395`. Go's review adapter applies the reasoned-verdict rule from the first shared goal. The [native TypeScript loop](../implementations/typescript/README.md#keep-a-repository-moving) owns planning, candidate repair, checks, review, health, and local landing. The [dashboard](../dashboard/README.md) reads its state directly.
 

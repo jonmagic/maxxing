@@ -63,7 +63,7 @@ The v1 handoffs start with C#. Each later implementation is bootstrapped by its 
 | [C#](implementations/csharp/README.md) | Completed self-hosted v1 engine | `dotnet run --project implementations/csharp/src/Maxxing -- selfcheck` |
 | [Swift](implementations/swift/README.md) | Completed self-hosted v1 engine | See the [Swift README](implementations/swift/README.md) |
 | [Ruby](implementations/ruby/README.md) | Completed self-hosted v1 engine | See the [Ruby README](implementations/ruby/README.md) |
-| [Go](implementations/go/README.md) | In progress: CLI and native adapters landed, queue and self-host remaining | See the [Go README](implementations/go/README.md) |
+| [Go](implementations/go/README.md) | Native finite queue, verified self-landing and replay after state loss | See the [Go README](implementations/go/README.md) |
 | Java | Planned | |
 | Python | Planned | |
 
