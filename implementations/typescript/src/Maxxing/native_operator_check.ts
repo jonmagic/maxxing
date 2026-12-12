@@ -16,6 +16,7 @@ import { targetTrailers } from './native_target_queue.ts';
 import { formatDoctor, formatDoctorJson, formatGuardrails, formatGuardrailsJson, runDoctor, runGuardrails } from './native_doctor.ts';
 import type { DoctorProbes } from './native_doctor.ts';
 import { failureSignature as telemetrySignature } from './native_failures.ts';
+import { findImprovementProposals, formatImprovements, formatImprovementsJson } from './native_improvements.ts';
 import { buildTelemetry, formatTelemetry, formatTelemetryJson } from './native_telemetry.ts';
 
 const sha = (char: string): string => char.repeat(40);
@@ -406,6 +407,66 @@ function checkTelemetry(): void {
   }
 }
 
+function checkImprovements(): void {
+  const empty = mkdtempSync(join(tmpdir(), 'maxxing-improve-empty-'));
+  const state = mkdtempSync(join(tmpdir(), 'maxxing-improve-'));
+  try {
+    assert.deepEqual(findImprovementProposals(empty).proposals, []);
+    assert.match(formatImprovements(findImprovementProposals(empty)), /No recurring/);
+
+    const sigA = telemetrySignature('check-failed', 'tests failed in /tmp/maxxing-run-abc123');
+    const sigB = telemetrySignature('review-rejected', 'needs tests');
+    const sigSolo = telemetrySignature('timeout', 'solo failure');
+    const row = (attempt: string, category: string, signature: string) =>
+      ({ attempt, strategy: 'direct', outcome: 'failed', category, timestamp: '2026-01-01T00:00:00Z', signature });
+    const entry = (digit: string, goalId: string, attempts: unknown[]) => [digit.repeat(64), { goalId, history: { attempts } }];
+    writeFileSync(join(state, 'attempt-history.json'), JSON.stringify(Object.fromEntries([
+      entry('1', 'g1', [row('a1', 'check-failed', sigA), row('a2', 'check-failed', sigA), row('s1', 'timeout', sigSolo)]),
+      entry('2', 'g2', [row('a3', 'check-failed', sigA), row('b1', 'review-rejected', sigB)]),
+      entry('3', 'g3', [row('a4', 'check-failed', sigA), row('b2', 'review-rejected', sigB), row('b3', 'review-rejected', sigB)]),
+      entry('4', 'g3', [row('a5', 'check-failed', sigA), row('a6', 'check-failed', sigA), row('a7', 'check-failed', sigA)]),
+    ])));
+    const before = JSON.stringify(findImprovementProposals(state));
+    const { proposals } = findImprovementProposals(state);
+    assert.equal(JSON.stringify(findImprovementProposals(state)), before);
+    assert.equal(proposals.length, 2);
+    assert.ok(!proposals.some(proposal => proposal.signature === sigSolo));
+    assert.equal(proposals[0].signature, sigA);
+    assert.deepEqual(proposals[0].goals, ['g1', 'g2', 'g3']);
+    assert.equal(proposals[0].occurrences, 7);
+    assert.equal(proposals[0].evidencePaths.length, 5);
+    assert.ok(proposals[0].evidencePaths.every(path => /^evidence\/a\d$/.test(path)));
+    assert.match(proposals[0].id, /^improve-[a-f0-9]{8}$/);
+    assert.notEqual(proposals[0].id, proposals[1].id);
+    assert.deepEqual(proposals[1].goals, ['g2', 'g3']);
+    assert.equal(proposals[1].occurrences, 3);
+    assert.match(proposals[0].markdownDraft, /executable guardrail/);
+    assert.match(proposals[0].markdownDraft, /root cause/);
+    assert.match(formatImprovements({ proposals }), /\.maxxing\/goals\/improve-[a-f0-9]{8}\.md/);
+
+    // failures.json counts weigh into occurrences
+    const counted = mkdtempSync(join(tmpdir(), 'maxxing-improve-counts-'));
+    try {
+      writeFileSync(join(counted, stateFiles.failures), JSON.stringify({ g1: { count: 5, reason: 'x' }, g2: { count: 1, reason: 'x' } }));
+      const [only] = findImprovementProposals(counted).proposals;
+      assert.equal(only.occurrences, 6);
+      assert.deepEqual(only.goals, ['g1', 'g2']);
+    } finally {
+      rmSync(counted, { recursive: true, force: true });
+    }
+
+    const cli = (...args: string[]) => spawnSync(process.execPath, ['--no-addons', '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON', join(import.meta.dirname, 'main.ts'), ...args], { encoding: 'utf8' });
+    const json = cli('improvements', state, '--json');
+    assert.equal(json.status, 0);
+    assert.deepEqual(JSON.parse(json.stdout), JSON.parse(formatImprovementsJson({ proposals })));
+    assert.equal(cli('improvements', state, '--bogus').status, 2);
+    assert.equal(JSON.stringify(findImprovementProposals(state)), before);
+  } finally {
+    rmSync(empty, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true });
+  }
+}
+
 export async function validateOperatorFixture(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'maxxing-operator-'));
   try {
@@ -419,6 +480,7 @@ export async function validateOperatorFixture(): Promise<void> {
     checkDoctor();
     checkGuardrails();
     checkTelemetry();
+    checkImprovements();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
