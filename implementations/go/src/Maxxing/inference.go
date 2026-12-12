@@ -474,8 +474,8 @@ func inferenceDisabledServers(data inferenceObject) bool {
 }
 
 func inferenceCopilotMessage(data inferenceObject, model string) (string, bool) {
-	if !inferenceKeys(data, "model content phase toolRequests serverTools messageId turnId apiCallId rte isByok originatingMessageId providerId interactionId reasoningOpaque reasoningText reasoningBlocks chunkIndex chunkCount") ||
-		!inferenceOptional[string](data, "messageId turnId apiCallId originatingMessageId providerId interactionId reasoningOpaque reasoningText") ||
+	if !inferenceKeys(data, "model content phase toolRequests serverTools messageId turnId apiCallId rte isByok originatingMessageId providerId interactionId reasoningOpaque reasoningText reasoningBlocks chunkIndex chunkCount requestId outputTokens") ||
+		!inferenceOptional[string](data, "messageId turnId apiCallId originatingMessageId providerId interactionId reasoningOpaque reasoningText requestId") ||
 		!inferenceOptional[bool](data, "rte isByok") ||
 		data["model"] != model || !inferenceEmptyArray(data["toolRequests"]) {
 		return "", false
@@ -483,6 +483,11 @@ func inferenceCopilotMessage(data inferenceObject, model string) (string, bool) 
 	content, ok := data["content"].(string)
 	if !ok {
 		return "", false
+	}
+	if tokens, present := data["outputTokens"]; present {
+		if _, ok := inferenceCount(tokens); !ok {
+			return "", false
+		}
 	}
 	// The CLI numbers the placeholder and the answer of a reasoning reply.
 	index, hasIndex := data["chunkIndex"]
@@ -911,6 +916,7 @@ func goInferenceFixture() error {
 
 	liveMessage := with(message, inferenceObject{
 		"phase": "final_answer", "reasoningBlocks": inferenceObject{"type": "reasoning", "text": "not an answer"},
+		"requestId": "request", "outputTokens": 12,
 	})
 	inventory := inferenceObject{
 		"tools": []any{}, "tool_count": 0, "tool_tokens": 0, "tools_truncated": 0, "advisor_tool": false,
@@ -925,6 +931,14 @@ func goInferenceFixture() error {
 	live = replace(live, usageIndex, event("session.usage_checkpoint", usageData(inventory)))
 	if !checkCopilot(live, "answer") {
 		return fmt.Errorf("inference fixture case %d failed", 9)
+	}
+	for _, fields := range []inferenceObject{
+		{"requestId": 1}, {"outputTokens": "1"}, {"outputTokens": -1},
+		{"outputTokens": json.Number("1.00000000000000001")}, {"outputTokens": json.Number("9007199254740992")},
+	} {
+		if !checkCopilot(replace(live, messageIndex, event("assistant.message", with(liveMessage, fields))), "") {
+			return fmt.Errorf("inference fixture accepted invalid message metadata: %v", fields)
+		}
 	}
 	unsafeInventory := []inferenceObject{
 		{"tools": []any{"shell"}}, {"tool_count": 1}, {"tool_tokens": 1}, {"tools_truncated": 1},
