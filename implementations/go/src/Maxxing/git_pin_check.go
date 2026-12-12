@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"reflect"
 	"strings"
@@ -891,6 +892,9 @@ func goRunQueueFixture() error {
 			return fmt.Errorf("run-queue manifest %s: result=%q err=%v", label, result, err)
 		}
 	}
+	if err := goRunQueueManifestReadCheck([]byte(manifestJSON)); err != nil {
+		return err
+	}
 	physical := map[string]string{}
 	queueResolvePath = func(path string) (string, error) {
 		if p, ok := physical[path]; ok {
@@ -915,6 +919,105 @@ func goRunQueueFixture() error {
 		physical = tc.alias
 		if result, err := runQueueManifestBytes(tc.store, tc.state, []byte(manifestJSON)); err == nil || result != "" {
 			return fmt.Errorf("run-queue storage %s: result=%q err=%v", label, result, err)
+		}
+	}
+	return nil
+}
+
+type fakeManifestInfo struct {
+	size int64
+	mode os.FileMode
+	mod  time.Time
+}
+
+func (i fakeManifestInfo) Name() string {
+	return "queue.json"
+}
+
+func (i fakeManifestInfo) Size() int64 {
+	return i.size
+}
+
+func (i fakeManifestInfo) Mode() os.FileMode {
+	return i.mode
+}
+
+func (i fakeManifestInfo) ModTime() time.Time {
+	return i.mod
+}
+
+func (i fakeManifestInfo) IsDir() bool {
+	return i.mode.IsDir()
+}
+
+func (i fakeManifestInfo) Sys() any {
+	return nil
+}
+
+// fakeManifestFile serves in-memory bytes; each hook may alter what Stat reports.
+type fakeManifestFile struct {
+	data    []byte
+	mode    os.FileMode
+	stats   int
+	offset  int
+	grow    bool // report a larger file after the read
+	touch   bool // report a newer mtime after the read
+	shorten bool // report a larger size before the read than is delivered
+}
+
+func (f *fakeManifestFile) Read(p []byte) (int, error) {
+	if f.offset >= len(f.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, f.data[f.offset:])
+	f.offset += n
+	return n, nil
+}
+func (f *fakeManifestFile) Close() error { return nil }
+func (f *fakeManifestFile) Stat() (os.FileInfo, error) {
+	f.stats++
+	info := fakeManifestInfo{int64(len(f.data)), f.mode, time.Unix(100, 0)}
+	if f.shorten {
+		info.size++
+	}
+	if f.stats > 1 && f.grow {
+		info.size++
+	}
+	if f.stats > 1 && f.touch {
+		info.mod = info.mod.Add(time.Second)
+	}
+	return info, nil
+}
+
+// goRunQueueManifestReadCheck exercises the hardened manifest read with in-memory files.
+func goRunQueueManifestReadCheck(good []byte) error {
+	opener := func(file *fakeManifestFile, symlink string) func(string, int) (queueManifestFile, error) {
+		return func(path string, flags int) (queueManifestFile, error) {
+			if path == symlink {
+				if flags&syscall.O_NOFOLLOW != 0 {
+					return nil, &os.PathError{Op: "open", Path: path, Err: syscall.ELOOP}
+				}
+			}
+			return file, nil
+		}
+	}
+	if data, err := readQueueManifestFile("queue.json", opener(&fakeManifestFile{data: good}, "")); err != nil || !bytes.Equal(data, good) {
+		return fmt.Errorf("run-queue manifest read: err=%v", err)
+	}
+	for label, tc := range map[string]struct {
+		path string
+		file *fakeManifestFile
+	}{
+		"symlink":    {"link.json", &fakeManifestFile{data: good}},
+		"directory":  {"queue.json", &fakeManifestFile{data: good, mode: os.ModeDir}},
+		"fifo":       {"queue.json", &fakeManifestFile{data: good, mode: os.ModeNamedPipe}},
+		"grew":       {"queue.json", &fakeManifestFile{data: good, grow: true}},
+		"touched":    {"queue.json", &fakeManifestFile{data: good, touch: true}},
+		"short-read": {"queue.json", &fakeManifestFile{data: good, shorten: true}},
+		"oversized":  {"queue.json", &fakeManifestFile{data: make([]byte, maxManifestBytes+1)}},
+	} {
+		if data, err := readQueueManifestFile(tc.path, opener(tc.file, "link.json")); err == nil || data != nil {
+			return fmt.Errorf("run-queue manifest %s accepted: err=%v", label, err)
 		}
 	}
 	return nil

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -616,16 +617,55 @@ func checkQueueStoragePaths(store, state string) error {
 }
 
 func runQueueManifest(store, stateDirectory, manifestPath string) (string, error) {
-	file, err := os.Open(manifestPath)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, maxManifestBytes+1))
+	data, err := readQueueManifestFile(manifestPath, openQueueManifest)
 	if err != nil {
 		return "", err
 	}
 	return runQueueManifestBytes(store, stateDirectory, data)
+}
+
+type queueManifestFile interface {
+	io.ReadCloser
+	Stat() (os.FileInfo, error)
+}
+
+func openQueueManifest(path string, flags int) (queueManifestFile, error) {
+	fd, err := syscall.Open(path, flags|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	return os.NewFile(uintptr(fd), path), nil
+}
+
+// readQueueManifestFile refuses symlinks and non-regular files, and fails if the file changes while it is read.
+func readQueueManifestFile(path string, open func(string, int) (queueManifestFile, error)) ([]byte, error) {
+	file, err := open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	before, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, errors.New("queue manifest is not a regular file")
+	}
+	if before.Size() > maxManifestBytes {
+		return nil, fmt.Errorf("queue manifest exceeds %d bytes", maxManifestBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxManifestBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != before.Size() || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) || after.Mode() != before.Mode() {
+		return nil, errors.New("queue manifest changed while reading")
+	}
+	return data, nil
 }
 
 // runQueueManifestBytes validates manifest bytes and bridges every goal into replay-aware dispatch.
