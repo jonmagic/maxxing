@@ -477,15 +477,15 @@ func goQueueReplayDispatchFixture() error {
 			f.visit(o, block)
 		}
 		calls := 0
-		state, err := p.replayDispatch(func(goal map[string]string) error {
+		state, err := p.replayDispatch(func(goal queuePendingGoal) error {
 			calls++
 			for k, v := range pinCheckExpected() {
-				if goal[k] != v {
-					return fmt.Errorf("%s: dispatch %s=%q, want %q", tc.label, k, goal[k], v)
+				if goal.Trailers[k] != v {
+					return fmt.Errorf("%s: dispatch %s=%q, want %q", tc.label, k, goal.Trailers[k], v)
 				}
 			}
 			return tc.fail
-		}, pinCheckExpected())
+		}, queuePendingGoal{Trailers: pinCheckExpected()})
 		if tc.fail != nil {
 			if err != tc.fail {
 				return fmt.Errorf("%s: error=%v, want exact %v", tc.label, err, tc.fail)
@@ -534,13 +534,13 @@ func goQueueCommandFixture() error {
 		f := newPinCheck(chain[0].id, pinCheckConfig)
 		queuePin = func(store string) (*pinnedGit, error) { return f.pin(store) }
 		calls := 0
-		queueDispatch = func(st string, goal map[string]string) error {
+		queueDispatch = func(st string, goal queuePendingGoal) error {
 			if st != "" {
 				return fmt.Errorf("queue dispatch state %q, want empty", st)
 			}
 			for k, v := range e {
-				if goal[k] != v {
-					return fmt.Errorf("queue dispatch %s=%q, want %q", k, goal[k], v)
+				if goal.Trailers[k] != v {
+					return fmt.Errorf("queue dispatch %s=%q, want %q", k, goal.Trailers[k], v)
 				}
 			}
 			calls++
@@ -586,7 +586,7 @@ func goQueueCommandFixture() error {
 		}
 	}
 	queuePin = func(string) (*pinnedGit, error) { return nil, errors.New("pin must not run") }
-	queueDispatch = func(string, map[string]string) error { return errors.New("dispatch must not run") }
+	queueDispatch = func(string, queuePendingGoal) error { return errors.New("dispatch must not run") }
 	for _, bad := range [][]string{
 		{"queue"}, args[:4], append(append([]string{}, args...), "extra"),
 		{"queue", args[1], "", args[3], args[4]}, {"queue", args[1], args[2], "bad id", args[4]},
@@ -642,8 +642,8 @@ func goRunQueueFixture() error {
 		queuePin = func(store string) (*pinnedGit, error) { return f.pin(store) }
 		calls := 0
 		var forwarded []string
-		var forwardedGoals []map[string]string
-		queueDispatch = func(st string, goal map[string]string) error {
+		var forwardedGoals []queuePendingGoal
+		queueDispatch = func(st string, goal queuePendingGoal) error {
 			calls++
 			forwarded = append(forwarded, st)
 			forwardedGoals = append(forwardedGoals, goal)
@@ -681,14 +681,20 @@ func goRunQueueFixture() error {
 		}
 		if wantCalls == 1 {
 			for k, v := range goalIdentity[tc.pend] {
-				if forwardedGoals[0][k] != v {
-					return fmt.Errorf("run-queue %s: forwarded %s=%q, want %q", tc.label, k, forwardedGoals[0][k], v)
+				if forwardedGoals[0].Trailers[k] != v {
+					return fmt.Errorf("run-queue %s: forwarded %s=%q, want %q", tc.label, k, forwardedGoals[0].Trailers[k], v)
 				}
+			}
+			if !reflect.DeepEqual(forwardedGoals[0].Contract, manifest.Goals[tc.pend]) || forwardedGoals[0].Contract.ID != manifest.Goals[tc.pend].ID ||
+				len(forwardedGoals[0].Contract.EditableFiles) != 1 || forwardedGoals[0].Contract.EditableFiles[0] != sample ||
+				len(forwardedGoals[0].Contract.Checks) != 1 || forwardedGoals[0].Contract.Checks[0].ExpectedOutput != "ok" ||
+				forwardedGoals[0].Contract.Title != "t" || forwardedGoals[0].Contract.Body != "b" {
+				return fmt.Errorf("run-queue %s: forwarded contract %+v, want %+v", tc.label, forwardedGoals[0].Contract, manifest.Goals[tc.pend])
 			}
 		}
 	}
 	queuePin = func(string) (*pinnedGit, error) { return nil, errors.New("pin must not run") }
-	queueDispatch = func(string, map[string]string) error { return errors.New("dispatch must not run") }
+	queueDispatch = func(string, queuePendingGoal) error { return errors.New("dispatch must not run") }
 	for _, bad := range [][]string{
 		{"run-queue"}, args[:3], append(append([]string{}, args...), "extra"),
 		{"run-queue", "relative", state, manifestPath}, {"run-queue", args[1] + "\x00", state, manifestPath},
