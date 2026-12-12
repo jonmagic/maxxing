@@ -220,6 +220,27 @@ func gitPinTrailerID(value string) bool {
 	return true
 }
 
+const (
+	goQueueAlreadyLanded   = "already-landed"
+	goQueueDispatchPending = "dispatch-pending"
+)
+
+// replayDispatch consults pinned history before any dispatch: an exact trailer
+// match is already landed, no match dispatches once, and history errors never dispatch.
+func (p *pinnedGit) replayDispatch(trailers map[string]string, dispatch func() error) (string, error) {
+	landed, err := p.completed(trailers)
+	if err != nil {
+		return "", fmt.Errorf("replay history check: %w", err)
+	}
+	if landed {
+		return goQueueAlreadyLanded, nil
+	}
+	if err := dispatch(); err != nil {
+		return "", err
+	}
+	return goQueueDispatchPending, nil
+}
+
 func (p *pinnedGit) completed(trailers map[string]string) (bool, error) {
 	expected := make(map[string]string, 3)
 	for _, key := range []string{"Goal-Id", "Ambition-Id", "Contract-Hash"} {

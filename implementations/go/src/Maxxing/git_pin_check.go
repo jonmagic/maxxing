@@ -435,6 +435,57 @@ func pinCheckBudget(delta int) error {
 	return f.finish(fmt.Sprintf("shared tree/blob budget +%d", delta), err, want)
 }
 
+func goQueueReplayDispatchFixture() error {
+	tree := pinCheckObjectOf("tree", nil)
+	big := []int{8387584, 8387584, 8387584, 8387584, 4096, 0}
+	for _, tc := range []struct {
+		label string
+		sizes []int
+		match bool
+		state string
+		calls int
+		want  string
+	}{
+		{"exact landing skips dispatch", []int{0}, true, goQueueAlreadyLanded, 0, ""},
+		{"no landing dispatches once", []int{0}, false, goQueueDispatchPending, 1, ""},
+		{"history limit does not dispatch", big, false, "", 0, "history byte limit"},
+	} {
+		chain := make([]pinCheckObject, len(tc.sizes))
+		var parent []string
+		for i := len(chain) - 1; i >= 0; i-- {
+			chain[i] = pinCheckCommit(tree.id, tc.sizes[i], parent...)
+			parent = []string{chain[i].id}
+		}
+		f := newPinCheck(chain[0].id, pinCheckConfig)
+		f.planPin(chain[0], tree)
+		p, err := f.pin(stPath(""))
+		if err := f.finish("pin for "+tc.label, err, ""); err != nil {
+			return err
+		}
+		f.gate()
+		for i, o := range chain {
+			if tc.want != "" && i == len(chain)-1 {
+				f.object(o)
+				break
+			}
+			var block []byte
+			if tc.match {
+				block = pinCheckTrailers()
+			}
+			f.visit(o, block)
+		}
+		calls := 0
+		state, err := p.replayDispatch(pinCheckExpected(), func() error { calls++; return nil })
+		if err := f.finish(tc.label, err, tc.want); err != nil {
+			return err
+		}
+		if state != tc.state || calls != tc.calls {
+			return fmt.Errorf("%s: state=%q dispatches=%d, want %q and %d", tc.label, state, calls, tc.state, tc.calls)
+		}
+	}
+	return nil
+}
+
 func goGitPinFixture() error {
 	for _, check := range []func() error{
 		pinCheckFailures, pinCheckFiles, func() error { return pinCheckBudget(0) },

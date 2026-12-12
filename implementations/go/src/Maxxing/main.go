@@ -111,6 +111,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			return writeOutput(stdout, stderr, "PASS GoGitPinFixture\n")
+		case "--fixture-go-queue-replay-dispatch":
+			if err := goQueueReplayDispatchFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoQueueReplayDispatchFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoQueueReplayDispatchFixture\n")
 		case "--fixture-go-git-land":
 			if err := goGitLandFixture(); err != nil {
 				fmt.Fprintf(stderr, "GoGitLandFixture: %v\n", err)
@@ -152,6 +158,11 @@ func selfcheck(stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "selfcheck failed for %q: status=%d stdout=%q stderr=%q\n", tc.args, status, out.String(), errOut.String())
 			return 1
 		}
+	}
+	var out, errOut bytes.Buffer
+	if status := run([]string{"--fixture-go-queue-replay-dispatch"}, &out, &errOut); status != 0 || out.String() != "PASS GoQueueReplayDispatchFixture\n" || errOut.Len() != 0 {
+		fmt.Fprintf(stderr, "selfcheck failed for queue replay dispatch: status=%d stdout=%q stderr=%q\n", status, out.String(), errOut.String())
+		return 1
 	}
 	return writeOutput(stdout, stderr, "selfcheck passed\n")
 }
