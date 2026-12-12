@@ -407,7 +407,7 @@ func (a queueNative) attempt(s queueSession, goal queuePendingGoal) error {
 	for _, path := range paths {
 		if strings.HasPrefix(path, gateGoRoot) && strings.HasSuffix(path, ".go") {
 			if sources[path], err = goal.Land.readBlob(path); err != nil {
-				return err
+				return fmt.Errorf("read Go source %s: %w", path, err)
 			}
 		}
 	}

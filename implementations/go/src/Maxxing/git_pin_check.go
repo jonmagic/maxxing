@@ -611,9 +611,10 @@ type fakeLanding struct {
 	context    string
 	editErr    error
 	editPath   string
+	paths      []string
 }
 
-func (l *fakeLanding) regularPaths() ([]string, error) { return nil, nil }
+func (l *fakeLanding) regularPaths() ([]string, error) { return l.paths, nil }
 func (l *fakeLanding) readBlob(path string) ([]byte, error) {
 	if l.editErr != nil && path == l.editPath {
 		return nil, l.editErr
@@ -738,7 +739,7 @@ func goRunQueueFixture() error {
 		errs   string
 		pend   int // index of the goal that must be dispatched
 		retry  bool
-		native int // 0 unimplemented, 1 lands, 2 rejected, 3 transport failure, 4 unreadable context, 5 malformed review, 6 unreadable editable file
+		native int // 0 unimplemented, 1 lands, 2 rejected, 3 transport failure, 4 unreadable context, 5 malformed review, 6 direct read failure, 7 preload failure
 	}{
 		{"landed", []bool{true, true}, 2, goRunQueueLanded(), "", -1, false, 0},
 		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 1, false, 0},
@@ -751,6 +752,7 @@ func goRunQueueFixture() error {
 		{"native-context-unreadable", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: read context file " + ctxPath + ": file does not exist\n", 1, false, 4},
 		{"native-invalid-review", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: invalid review verdict\n", 1, true, 5},
 		{"native-editable-unreadable", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: read editable file " + sample + ": permission denied\n", 1, false, 6},
+		{"native-preload-unreadable", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: read Go source " + sample + ": permission denied\n", 1, true, 7},
 	} {
 		caseJSON := manifestJSON
 		if tc.retry {
@@ -770,8 +772,11 @@ func goRunQueueFixture() error {
 		if tc.native != 4 {
 			land.context = ctxPath
 		}
-		if tc.native == 6 {
+		if tc.native == 6 || tc.native == 7 {
 			land.editErr, land.editPath = errors.New("permission denied"), sample
+		}
+		if tc.native == 7 {
+			land.paths = []string{sample}
 		}
 		infers, gates := 0, 0
 		queueDispatch = func(st string, goal queuePendingGoal) error {
@@ -852,7 +857,7 @@ func goRunQueueFixture() error {
 				wantGates, wantInfers = 2, 4
 			case tc.native == 3:
 				wantGates, wantInfers = 0, 1
-			case tc.native == 4 || tc.native == 6:
+			case tc.native == 4 || tc.native == 6 || tc.native == 7:
 				wantGates, wantInfers = 0, 0
 			}
 			if infers != wantInfers || gates != wantGates || (land.swapCommit != "") != wantSwap {
