@@ -417,3 +417,56 @@ test('unit: dashboard cards show hill progress and activity filters hide project
   choose('attention');
   assert.ok(text(main).includes('No projects match this filter.'));
 });
+
+test('unit: dashboard cards show first-try rework and top friction as text only', async () => {
+  class Node {
+    tag = ''; className = ''; id = ''; title = ''; textContent = ''; children: Node[] = []; attributes = new Map<string, string>();
+    style: Record<string, string> = {};
+    append(...nodes: Node[]) { this.children.push(...nodes); }
+    replaceChildren(...nodes: Node[]) { this.children = nodes; }
+    addEventListener() {}
+    setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+    getAttribute(name: string) { return this.attributes.get(name) ?? null; }
+    hasAttribute(name: string) { return this.attributes.has(name); }
+    removeAttribute(name: string) { this.attributes.delete(name); }
+  }
+  const all = (node: Node): Node[] => [node, ...node.children.flatMap(all)];
+  const main = new Node();
+  const drawer = new Node();
+  const document = {
+    hidden: false,
+    querySelector: (selector: string) => selector === 'main' ? main : selector === '#drawer' ? drawer : null,
+    querySelectorAll: () => [],
+    createElement: (tag: string) => Object.assign(new Node(), { tag }),
+    createTextNode: (value: string) => Object.assign(new Node(), { tag: '#text', textContent: value }),
+    addEventListener() {},
+  };
+  const payload = '<img src=x onerror=alert(1)>';
+  const run = (id: string, stats: unknown) => ({
+    id, name: id, error: null, notices: [], landings: [], escalations: [], approvals: [], needsYou: [], goals: [],
+    engine: { state: 'idle', paused: null, draining: null, active: null, providers: [], events: [] }, stats,
+  });
+  const status = {
+    host: 'host', time: Date.now(), generatedAt: '', serverId: 'one', load: [0, 0, 0], landings: [],
+    repo: { branch: 'main', commit: 'abc', subject: 's', time: Date.now(), ahead: null, changes: 0 },
+    runs: [
+      run('busy', { landed: 3, firstTry: 2, firstTryKnown: 3, firstTryRate: 2 / 3, failures: [
+        { category: 'patch-failed', count: 4 }, { category: payload, count: 3 }, { category: 'check-failed', count: 2 }, { category: 'extra', count: 1 },
+      ] }),
+      run('fresh', { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] }),
+    ],
+    triage: { engines: 2, activeEngines: 0, landed: 3, firstTryRate: null, needsYou: 0, items: [] },
+  };
+  const source = stripTypeScriptTypes(readFileSync(join(here, 'app.ts'), 'utf8'), { mode: 'strip' }).replaceAll('import.meta.url', "'http://localhost/app.js'");
+  runInNewContext(source, {
+    document, URL, JSON, Date, setInterval: () => 0, clearInterval() {}, location: { reload() {} },
+    fetch: async () => ({ ok: true, json: async () => status }),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  const lines = all(main).filter(node => node.className.includes('friction-summary')).map(node => node.textContent);
+  assert.deepEqual(lines, [
+    'First-try: 2/3 (67%), rework: 1',
+    `Top friction: patch-failed (4), ${payload} (3), check-failed (2)`,
+  ]);
+  assert.ok(!all(main).some(node => node.tag === 'img'));
+});

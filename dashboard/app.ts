@@ -196,6 +196,18 @@ function hillProgress(run: RunStatus): HTMLElement {
   return el('p', 'muted hill', `Hill progress: ${landed}/${total} goals landed (${total ? Math.round((landed / total) * 100) : 0}%)`);
 }
 
+function frictionSummary(run: RunStatus): HTMLElement[] {
+  const { firstTry, firstTryKnown, failures } = run.stats;
+  const lines: HTMLElement[] = [];
+  if (firstTryKnown > 0) {
+    lines.push(el('p', 'muted friction-summary', `First-try: ${firstTry}/${firstTryKnown} (${Math.round((firstTry / firstTryKnown) * 100)}%), rework: ${firstTryKnown - firstTry}`));
+  }
+  if (failures.length > 0) {
+    lines.push(el('p', 'muted friction-summary', `Top friction: ${failures.slice(0, 3).map(item => `${item.category} (${item.count})`).join(', ')}`));
+  }
+  return lines.length ? [el('div', '', '', [el('h3', '', 'Friction & rework'), ...lines])] : [];
+}
+
 function filterBar(current: Status): HTMLElement {
   const options: Array<['all' | Activity, string]> = [['all', 'All'], ['active', 'Active'], ['attention', 'Needs attention'], ['idle', 'Idle']];
   return el('div', 'controls filters', '', options.map(([value, label]) => {
@@ -220,6 +232,7 @@ function runCard(run: RunStatus, time: number): HTMLElement {
       ...(controls.has('pause') && token ? [engineControls(run)] : []),
     ]),
     hillProgress(run),
+    ...frictionSummary(run),
     el('div', '', '', [el('h3', '', 'Now & next'), nowAndNext(run)]),
     el('div', '', '', [el('h3', '', 'Recent ships'), ships(run, time)]),
     el('div', '', '', [el('h3', '', 'Velocity & friction'), friction(run)]),
