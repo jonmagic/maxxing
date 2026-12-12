@@ -64,7 +64,10 @@ export function findImprovementProposals(stateDir: string): ImprovementReport {
       if (!isRecord(value) || typeof value.reason !== 'string' || !value.reason) continue;
       const count = typeof value.count === 'number' && Number.isFinite(value.count) && value.count >= 1 ? Math.floor(value.count) : 1;
       const category = classifyFailure(value.reason);
-      note(goal, failureSignature(category, value.reason), category, count, undefined, value.reason);
+      const signature = failureSignature(category, value.reason);
+      // Parking counters summarize failed runs, not additional candidate attempts.
+      const additional = groups.get(signature)?.goals.has(goal) ? 0 : count;
+      note(goal, signature, category, additional, undefined, value.reason);
     }
   }
 

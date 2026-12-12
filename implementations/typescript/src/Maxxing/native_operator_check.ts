@@ -458,6 +458,15 @@ function checkImprovements(): void {
       const [only] = findImprovementProposals(counted).proposals;
       assert.equal(only.occurrences, 6);
       assert.deepEqual(only.goals, ['g1', 'g2']);
+      const signature = telemetrySignature('patch-failed', 'x');
+      writeFileSync(join(counted, 'attempt-history.json'), JSON.stringify(Object.fromEntries([
+        entry('1', 'g1', [row('first', 'patch-failed', signature), row('retry', 'patch-failed', signature)]),
+        entry('2', 'g2', [row('other', 'timeout', sigSolo)]),
+      ])));
+      const [mixed] = findImprovementProposals(counted).proposals;
+      assert.equal(mixed.occurrences, 3, 'two recorded attempts plus the counter for the other goal, not both ledgers');
+      assert.deepEqual(mixed.evidencePaths, ['evidence/first', 'evidence/retry']);
+      assert.match(mixed.markdownDraft, /Latest recorded reason: x/);
     } finally {
       rmSync(counted, { recursive: true, force: true });
     }
