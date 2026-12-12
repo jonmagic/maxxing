@@ -725,7 +725,7 @@ func goRunQueueFixture() error {
 		errs   string
 		pend   int // index of the goal that must be dispatched
 		retry  bool
-		native int // 0 refuses via the unimplemented dispatcher, 1 lands in-process, 2 is rejected by review
+		native int // 0 refuses via the unimplemented dispatcher, 1 lands in-process, 2 is rejected by review, 3 fails in the builder transport
 	}{
 		{"landed", []bool{true, true}, 2, goRunQueueLanded(), "", -1, false, 0},
 		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 1, false, 0},
@@ -733,6 +733,8 @@ func goRunQueueFixture() error {
 		{"pending-retry", []bool{false, true}, 1, "", "run-queue: pending goal id=first ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 0, true, 0},
 		{"native-landed", []bool{false, true}, 1, goQueueLanded + "\n", "", 0, false, 1},
 		{"native-rejected", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: review rejected", 1, false, 2},
+		{"native-rejected-retry", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: review rejected", 1, true, 2},
+		{"native-transport-error-retry", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: builder: transport down\n", 1, true, 3},
 	} {
 		caseJSON := manifestJSON
 		if tc.retry {
@@ -761,7 +763,10 @@ func goRunQueueFixture() error {
 			native := queueNative{
 				infer: func(queueRoute, string) (string, error) {
 					infers++
-					if infers == 1 {
+					if tc.native == 3 {
+						return "", errors.New("transport down")
+					}
+					if infers%2 == 1 {
 						return `{"edits":[{"path":"` + sample + `","old":null,"new":"package main\n"}]}`, nil
 					}
 					return fmt.Sprintf(`{"accept":%t,"reason":"r"}`, tc.native == 1), nil
@@ -803,23 +808,31 @@ func goRunQueueFixture() error {
 		if tc.native == 1 {
 			wantCalls = 1
 		}
+		if tc.native == 2 && tc.retry {
+			wantCalls = 2
+		}
 		errMatch := errOut.String() == tc.errs || tc.native == 2 && strings.HasPrefix(errOut.String(), tc.errs)
 		if status != wantStatus || out.String() != tc.out || !errMatch || calls != wantCalls {
 			return fmt.Errorf("run-queue %s: status=%d stdout=%q stderr=%q dispatches=%d", tc.label, status, out.String(), errOut.String(), calls)
 		}
-		if len(forwarded) != wantCalls || (wantCalls == 1 && forwarded[0] != state) {
+		if len(forwarded) != wantCalls || (wantCalls > 0 && forwarded[0] != state) {
 			return fmt.Errorf("run-queue %s: forwarded state %q, want %d dispatch with %q", tc.label, forwarded, wantCalls, state)
 		}
 		if tc.native != 0 {
-			wantGates, wantSwap := 1, false
-			if tc.native == 1 {
+			wantGates, wantSwap, wantInfers := 1, false, 2
+			switch {
+			case tc.native == 1:
 				wantGates, wantSwap = 2, true
+			case tc.native == 2 && tc.retry:
+				wantGates, wantInfers = 2, 4
+			case tc.native == 3:
+				wantGates, wantInfers = 0, 1
 			}
-			if infers != 2 || gates != wantGates || (land.swapCommit != "") != wantSwap {
+			if infers != wantInfers || gates != wantGates || (land.swapCommit != "") != wantSwap {
 				return fmt.Errorf("run-queue %s: infers=%d gates=%d swap=%q", tc.label, infers, gates, land.swapCommit)
 			}
 		}
-		if wantCalls == 1 {
+		if wantCalls > 0 {
 			for k, v := range goalIdentity[tc.pend] {
 				if forwardedGoals[0].Trailers[k] != v {
 					return fmt.Errorf("run-queue %s: forwarded %s=%q, want %q", tc.label, k, forwardedGoals[0].Trailers[k], v)
@@ -893,6 +906,7 @@ func goRunQueueFixture() error {
 // queueRetryCheck verifies the retry budget through dispatch call counts.
 func queueRetryCheck() error {
 	boom := errors.New("boom")
+	rejected := queueCandidateRejection{errors.New("review rejected")}
 	for _, tc := range []struct {
 		label     string
 		retry     bool
@@ -901,11 +915,12 @@ func queueRetryCheck() error {
 		wantCalls int
 		wantErr   bool
 	}{
-		{"disabled", false, 1, boom, 1, true},
+		{"disabled", false, 1, rejected, 1, true},
 		{"disabled-success", false, 0, nil, 1, false},
-		{"enabled-recovers", true, 1, boom, 2, false},
+		{"enabled-recovers", true, 1, rejected, 2, false},
 		{"enabled-first-success", true, 0, nil, 1, false},
-		{"enabled-exhausted", true, 5, boom, 2, true},
+		{"enabled-exhausted", true, 5, rejected, 2, true},
+		{"enabled-other-error", true, 5, boom, 1, true},
 		{"enabled-unimplemented", true, 5, errQueueDispatchUnimplemented, 1, true},
 	} {
 		calls := 0

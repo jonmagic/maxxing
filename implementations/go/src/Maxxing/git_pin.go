@@ -234,6 +234,11 @@ var queuePin = pinGit
 
 var errQueueDispatchUnimplemented = errors.New("native dispatch is not implemented")
 
+// queueCandidateRejection marks a failure caused by the candidate itself (gate or reviewer rejection).
+type queueCandidateRejection struct{ error }
+
+func (e queueCandidateRejection) Unwrap() error { return e.error }
+
 // queuePendingGoal pairs a goal's identity trailers with its full manifest contract.
 // The single-goal queue command knows only the trailers, so Contract is zero there.
 // Runtime carries the manifest-level execution settings and is zero for the single-goal queue command.
@@ -472,7 +477,7 @@ func (a queueNative) attempt(s queueSession, goal queuePendingGoal) error {
 		return err
 	}
 	if !passed {
-		return fmt.Errorf("gate failed: %s", gateDoc)
+		return queueCandidateRejection{fmt.Errorf("gate failed: %s", gateDoc)}
 	}
 	prompt, err := reviewPrompt(string(goalJSON), goal.Tip, tree, diff, string(gateDoc))
 	if err != nil {
@@ -487,7 +492,7 @@ func (a queueNative) attempt(s queueSession, goal queuePendingGoal) error {
 		return err
 	}
 	if !verdict.Approved {
-		return fmt.Errorf("review rejected: %q", verdict.Reason)
+		return queueCandidateRejection{fmt.Errorf("review rejected: %q", verdict.Reason)}
 	}
 	healthResults, err := a.gate(snapshot, sources, contract.Checks, goal.Store, scratch)
 	if err != nil {
@@ -646,11 +651,12 @@ func runQueueManifestBytes(store, stateDirectory string, data []byte) (string, e
 }
 
 // dispatchWithRetry allows exactly one more candidate attempt after a failed dispatch when the
-// manifest enables retryFailedCandidate; an unimplemented dispatcher is never retried and the
-// last error is returned unchanged.
+// manifest enables retryFailedCandidate and the failure is a candidate rejection (gate or review);
+// infrastructure, transport and other errors are never retried and the last error is returned unchanged.
 func dispatchWithRetry(state string, goal queuePendingGoal, dispatch func(string, queuePendingGoal) error) error {
 	err := dispatch(state, goal)
-	if err != nil && goal.Runtime.RetryFailedCandidate && !errors.Is(err, errQueueDispatchUnimplemented) {
+	var rejected queueCandidateRejection
+	if err != nil && goal.Runtime.RetryFailedCandidate && errors.As(err, &rejected) {
 		err = dispatch(state, goal)
 	}
 	return err
