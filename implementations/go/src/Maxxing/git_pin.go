@@ -286,7 +286,9 @@ func (s stateSession) attemptID() string { return s.attempt.id }
 func (s stateSession) reserveOpenAI(now time.Time, limit int) (bool, error) {
 	return s.state.reserveOpenAI(now, limit)
 }
-func (s stateSession) receipt(name string, data []byte) error { return s.attempt.writeReceipt(name, data) }
+func (s stateSession) receipt(name string, data []byte) error {
+	return s.attempt.writeReceipt(name, data)
+}
 
 func stateAttempt(path string, run func(queueSession) error) error {
 	return withQueueState(path, func(s *queueState) (err error) {
@@ -501,6 +503,9 @@ func (a queueNative) attempt(s queueSession, goal queuePendingGoal) error {
 		return err
 	}
 	if !verdict.Approved {
+		if verdict.Reason == "" {
+			return errors.New("invalid review verdict")
+		}
 		return queueCandidateRejection{fmt.Errorf("review rejected: %q", verdict.Reason)}
 	}
 	healthResults, err := a.gate(snapshot, sources, contract.Checks, goal.Store, scratch)
@@ -659,13 +664,23 @@ func runQueueManifestBytes(store, stateDirectory string, data []byte) (string, e
 	}, goals...)
 }
 
-// dispatchWithRetry allows exactly one more candidate attempt after a failed dispatch when the
-// manifest enables retryFailedCandidate and the failure is a candidate rejection (gate or review);
-// infrastructure, transport and other errors are never retried and the last error is returned unchanged.
+// The state lease joins its cleanup errors to the attempt result. A rejection
+// is retryable only if it is the sole failure, including after cleanup.
+func onlyCandidateRejection(err error) bool {
+	switch e := err.(type) {
+	case queueCandidateRejection:
+		return true
+	case interface{ Unwrap() []error }:
+		causes := e.Unwrap()
+		return len(causes) == 1 && onlyCandidateRejection(causes[0])
+	default:
+		return false
+	}
+}
+
 func dispatchWithRetry(state string, goal queuePendingGoal, dispatch func(string, queuePendingGoal) error) error {
 	err := dispatch(state, goal)
-	var rejected queueCandidateRejection
-	if err != nil && goal.Runtime.RetryFailedCandidate && errors.As(err, &rejected) {
+	if goal.Runtime.RetryFailedCandidate && onlyCandidateRejection(err) {
 		err = dispatch(state, goal)
 	}
 	return err

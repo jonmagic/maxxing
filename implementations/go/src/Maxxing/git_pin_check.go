@@ -633,7 +633,7 @@ func (l *fakeLanding) compareAndSwap(old, next string) error {
 
 type fakeSession struct{ receipts []string }
 
-func (s *fakeSession) attemptID() string { return strings.Repeat("a", 32) }
+func (s *fakeSession) attemptID() string                          { return strings.Repeat("a", 32) }
 func (s *fakeSession) reserveOpenAI(time.Time, int) (bool, error) { return true, nil }
 func (s *fakeSession) receipt(name string, _ []byte) error {
 	s.receipts = append(s.receipts, name)
@@ -732,7 +732,7 @@ func goRunQueueFixture() error {
 		errs   string
 		pend   int // index of the goal that must be dispatched
 		retry  bool
-		native int // 0 refuses via the unimplemented dispatcher, 1 lands in-process, 2 is rejected by review, 3 fails in the builder transport, 4 has an unreadable context file
+		native int // 0 unimplemented, 1 lands, 2 rejected, 3 transport failure, 4 unreadable context, 5 malformed review
 	}{
 		{"landed", []bool{true, true}, 2, goRunQueueLanded(), "", -1, false, 0},
 		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 1, false, 0},
@@ -743,6 +743,7 @@ func goRunQueueFixture() error {
 		{"native-rejected-retry", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: review rejected", 1, true, 2},
 		{"native-transport-error-retry", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: builder: transport down\n", 1, true, 3},
 		{"native-context-unreadable", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: read context file " + ctxPath + ": file does not exist\n", 1, false, 4},
+		{"native-invalid-review", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: invalid review verdict\n", 1, true, 5},
 	} {
 		caseJSON := manifestJSON
 		if tc.retry {
@@ -779,6 +780,9 @@ func goRunQueueFixture() error {
 					}
 					if infers%2 == 1 {
 						return `{"edits":[{"path":"` + sample + `","old":null,"new":"package main\n"}]}`, nil
+					}
+					if tc.native == 5 {
+						return `{"accept":true}`, nil
 					}
 					return fmt.Sprintf(`{"accept":%t,"reason":"r"}`, tc.native == 1), nil
 				},
@@ -931,6 +935,8 @@ func queueRetryCheck() error {
 		{"disabled", false, 1, rejected, 1, true},
 		{"disabled-success", false, 0, nil, 1, false},
 		{"enabled-recovers", true, 1, rejected, 2, false},
+		{"clean-state-close", true, 1, errors.Join(errors.Join(rejected, nil), nil), 2, false},
+		{"failed-state-close", true, 1, errors.Join(rejected, errors.New("state close failed")), 1, true},
 		{"enabled-first-success", true, 0, nil, 1, false},
 		{"enabled-exhausted", true, 5, rejected, 2, true},
 		{"enabled-other-error", true, 5, boom, 1, true},

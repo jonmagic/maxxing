@@ -23,6 +23,8 @@ Use a dedicated bare repository with `main` and a separate private state directo
 
 The [contracts](src/Maxxing/contracts.go) require a reviewer model distinct from both builders, even when the OpenAI allowance is zero. Use only editable Go files under `implementations/go/src/Maxxing/`; `main.go` and filenames containing `fixture` are protected. The manifests in `goals/` describe historical TypeScript handoffs, not inputs for the native Go runner.
 
+Set `retryFailedCandidate` to `true` to allow one more attempt after failed candidate checks or an explicit reviewer rejection. A malformed review, provider error, state cleanup failure or moved Git ref stops the run without another build. Required context files must be readable before the builder runs; editable files can be new.
+
 ### Replay the self-host proof
 
 Save this as `queue.json` outside the target. The contract distinguishes an explicitly empty file inventory (no files allowed) from an omitted inventory (validate path shape only).
