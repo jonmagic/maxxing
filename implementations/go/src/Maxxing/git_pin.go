@@ -255,6 +255,50 @@ func goQueueCommand(args []string, stdout, stderr io.Writer) int {
 	return 1
 }
 
+// goRunQueueCommand handles: run-queue <bare-target> <state-directory> <queue-json>.
+// It selects the first manifest goal and bridges into replay-aware dispatch.
+func goRunQueueCommand(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 4 || args[0] != "run-queue" || !filepath.IsAbs(args[2]) || strings.ContainsRune(args[2], 0) || args[3] == "" || strings.ContainsRune(args[3], 0) {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	state, err := runQueueManifest(args[1], args[3])
+	if err != nil {
+		fmt.Fprintf(stderr, "run-queue: %v\n", err)
+		return 1
+	}
+	return writeOutput(stdout, stderr, state+"\n")
+}
+
+func runQueueManifest(store, manifestPath string) (string, error) {
+	file, err := os.Open(manifestPath)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxManifestBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > maxManifestBytes {
+		return "", fmt.Errorf("queue manifest exceeds %d bytes", maxManifestBytes)
+	}
+	manifest, err := parseQueueManifest(data)
+	if err != nil {
+		return "", fmt.Errorf("queue manifest: %w", err)
+	}
+	goal := manifest.Goals[0]
+	hash, err := behavioralContractHash(goal)
+	if err != nil {
+		return "", err
+	}
+	p, err := queuePin(store)
+	if err != nil {
+		return "", err
+	}
+	return p.replayDispatch(map[string]string{"Goal-Id": goal.ID, "Ambition-Id": goal.AmbitionID, "Contract-Hash": hash}, queueDispatch)
+}
+
 // replayDispatch consults pinned history before any dispatch: an exact trailer
 // match is already landed, no match dispatches once, and history errors never dispatch.
 func (p *pinnedGit) replayDispatch(trailers map[string]string, dispatch func() error) (string, error) {

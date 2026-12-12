@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"syscall"
@@ -580,6 +582,95 @@ func goQueueCommandFixture() error {
 	}
 	return nil
 }
+
+// goRunQueueFixture drives the production run-queue entrypoint from a manifest file
+// with a scripted pinned store.
+func goRunQueueFixture() error {
+	oldPin, oldDispatch := queuePin, queueDispatch
+	defer func() { queuePin, queueDispatch = oldPin, oldDispatch }()
+	dir, err := os.MkdirTemp("", "maxxing-run-queue-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(dir)
+	const sample = goSourcePrefix + "sample.go"
+	manifestJSON := `{"openAiCallsPerDay":0,"openAiBuilder":{"provider":"openai","model":"a","effort":"low"},"copilotBuilder":{"provider":"copilot","model":"b","effort":"low"},"copilotReviewer":{"provider":"copilot","model":"c","effort":"high"},"goals":[{"id":"first","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]},{"id":"second","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]}]}`
+	manifestPath := filepath.Join(dir, "queue.json")
+	badPath := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(badPath, []byte(strings.Replace(manifestJSON, `"openAiCallsPerDay":0`, `"openAiCallsPerDay":11`, 1)), 0o600); err != nil {
+		return err
+	}
+	manifest, err := parseQueueManifest([]byte(manifestJSON))
+	if err != nil {
+		return err
+	}
+	goal := manifest.Goals[0]
+	hash, err := behavioralContractHash(goal)
+	if err != nil {
+		return err
+	}
+	trailers := []byte(fmt.Sprintf("Goal-Id: %s\nAmbition-Id: %s\nContract-Hash: %s\n", goal.ID, goal.AmbitionID, hash))
+	tree := pinCheckObjectOf("tree", nil)
+	state := filepath.Join(dir, "state")
+	args := []string{"run-queue", stPath(""), state, manifestPath}
+	for _, tc := range []struct {
+		label string
+		match bool
+		out   string
+		errs  string
+	}{
+		{"landed", true, goRunQueueLanded(), ""},
+		{"pending", false, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n"},
+	} {
+		commit := pinCheckCommit(tree.id, 0)
+		f := newPinCheck(commit.id, pinCheckConfig)
+		queuePin = func(store string) (*pinnedGit, error) { return f.pin(store) }
+		calls := 0
+		queueDispatch = func() error { calls++; return unimplementedQueueDispatch() }
+		f.planPin(commit, tree)
+		f.gate()
+		var block []byte
+		if tc.match {
+			block = trailers
+		}
+		f.visit(commit, block)
+		var out, errOut bytes.Buffer
+		status := run(args, &out, &errOut)
+		if err := f.finish("run-queue "+tc.label, nil, ""); err != nil {
+			return err
+		}
+		wantStatus, wantCalls := 0, 0
+		if !tc.match {
+			wantStatus, wantCalls = 1, 1
+		}
+		if status != wantStatus || out.String() != tc.out || errOut.String() != tc.errs || calls != wantCalls {
+			return fmt.Errorf("run-queue %s: status=%d stdout=%q stderr=%q dispatches=%d", tc.label, status, out.String(), errOut.String(), calls)
+		}
+	}
+	queuePin = func(string) (*pinnedGit, error) { return nil, errors.New("pin must not run") }
+	queueDispatch = func() error { return errors.New("dispatch must not run") }
+	for _, bad := range [][]string{
+		{"run-queue"}, args[:3], append(append([]string{}, args...), "extra"),
+		{"run-queue", args[1], "relative", manifestPath}, {"run-queue", args[1], state, ""},
+	} {
+		var out, errOut bytes.Buffer
+		if status := run(bad, &out, &errOut); status != 2 || out.Len() != 0 || errOut.String() != usage {
+			return fmt.Errorf("run-queue arguments %q: status=%d stdout=%q stderr=%q", bad, status, out.String(), errOut.String())
+		}
+	}
+	for _, path := range []string{badPath, filepath.Join(dir, "missing.json")} {
+		var out, errOut bytes.Buffer
+		if status := run([]string{"run-queue", args[1], state, path}, &out, &errOut); status != 1 || out.Len() != 0 || !strings.HasPrefix(errOut.String(), "run-queue: ") {
+			return fmt.Errorf("run-queue manifest %q: status=%d stdout=%q stderr=%q", path, status, out.String(), errOut.String())
+		}
+	}
+	return nil
+}
+
+func goRunQueueLanded() string { return goQueueAlreadyLanded + "\n" }
 
 func goGitPinFixture() error {
 	for _, check := range []func() error{

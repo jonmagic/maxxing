@@ -9,10 +9,13 @@ import (
 
 const (
 	version = "maxxing-go 0.1.0\n"
-	usage   = "Usage: maxxing-go --help | --version | selfcheck | queue <store> <goal-id> <ambition-id> <contract-hash>\n"
+	usage   = "Usage: maxxing-go --help | --version | selfcheck | queue <store> <goal-id> <ambition-id> <contract-hash> | run-queue BARE_TARGET STATE_DIRECTORY QUEUE_JSON\n"
 )
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "run-queue" {
+		return goRunQueueCommand(args, stdout, stderr)
+	}
 	if len(args) > 0 && args[0] == "queue" {
 		return goQueueCommand(args, stdout, stderr)
 	}
@@ -126,6 +129,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			return writeOutput(stdout, stderr, "PASS GoQueueCommandFixture\n")
+		case "--fixture-go-run-queue":
+			if err := goRunQueueFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoRunQueueFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoRunQueueFixture\n")
 		case "--fixture-go-git-land":
 			if err := goGitLandFixture(); err != nil {
 				fmt.Fprintf(stderr, "GoGitLandFixture: %v\n", err)
@@ -177,6 +186,12 @@ func selfcheck(stdout, stderr io.Writer) int {
 	errOut.Reset()
 	if status := run([]string{"--fixture-go-queue-command"}, &out, &errOut); status != 0 || out.String() != "PASS GoQueueCommandFixture\n" || errOut.Len() != 0 {
 		fmt.Fprintf(stderr, "selfcheck failed for queue command: status=%d stdout=%q stderr=%q\n", status, out.String(), errOut.String())
+		return 1
+	}
+	out.Reset()
+	errOut.Reset()
+	if status := run([]string{"--fixture-go-run-queue"}, &out, &errOut); status != 0 || out.String() != "PASS GoRunQueueFixture\n" || errOut.Len() != 0 {
+		fmt.Fprintf(stderr, "selfcheck failed for run-queue: status=%d stdout=%q stderr=%q\n", status, out.String(), errOut.String())
 		return 1
 	}
 	out.Reset()
