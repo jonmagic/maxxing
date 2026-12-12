@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { failureSignature } from './native_failures.ts';
+import { failureSignature, type AttemptRecord } from './native_failures.ts';
 import type { RepairState } from './native_state.ts';
 
 type Attempt = { id: string; write(name: string, bytes: Buffer): unknown };
@@ -37,6 +37,11 @@ export function guardRepair(state: RepairState | undefined, base: string, contra
       'Repair stalled: a different candidate has the same failure');
   }
   return {
+    repairTree(previous: AttemptRecord | undefined) {
+      if (previous?.outcome !== 'failed' || !previous.tree ||
+        (previous.category !== 'check-failed' && previous.category !== 'review-rejected')) return;
+      return entries.findLast(entry => entry.key === key && entry.attempt === previous.attempt && entry.tree === previous.tree)?.tree;
+    },
     async check(tree: string, attempt: Attempt) {
       const previous = entries.find(entry => entry.key === key && entry.tree === tree);
       if (previous) await stop(attempt, previous, 'candidate');

@@ -65,16 +65,34 @@ export async function validateWorkspaceBuilderFixture(): Promise<void> {
     let triages = 0;
     let builds = 0;
     let workspacePath: string | undefined;
-    const run = (mode: 'protected' | 'broken' | 'safe') => runTargetQueue(bare, join(root, 'state'), manifest, settings, {
+    const run = (mode: 'protected' | 'broken' | 'review' | 'safe') => runTargetQueue(bare, join(root, 'state'), manifest, settings, {
       async workspaceEdits(options) {
+        if (mode === 'safe') {
+          assert.ok(options.repairTree);
+          await assert.rejects(collectWorkspaceEdits({
+            ...options, root: mkdtempSync(join(root, 'tampered-')),
+            async materialize(store, tree, path) {
+              await options.materialize(store, tree, path);
+              if (tree === options.repairTree) writeFileSync(join(path, 'protected.txt'), 'unauthorized\n');
+            },
+            async builder() { assert.fail('Exposed an unauthorized repair to the provider'); },
+          }), /changed protected path.*protected\.txt/);
+        }
         return collectWorkspaceEdits({ ...options, async builder(workspace, privateDir, prompt, route) {
           workspacePath = workspace;
           assert.equal(route.model, copilotBuilder.model);
           assert.ok(!prompt.includes('p'.repeat(1024)));
-          assert.equal(readFileSync(join(workspace, 'file.txt'), 'utf8'), contents);
+          const prior = mode === 'safe' ? contents.replace('Before', 'After\nNeeds review')
+            : mode === 'broken' && builds ? contents.replace('Before', `Wrong-${builds}`) : contents;
+          assert.ok(readFileSync(join(workspace, 'file.txt'), 'utf8') === prior, 'Wrong repair baseline');
+          if (prior !== contents) assert.match(prompt, /rejected candidate/);
+          if (mode === 'review') {
+            writeFileSync(join(workspace, 'file.txt'), contents.replace('Before', 'After\nNeeds review'));
+            return;
+          }
           if (mode === 'broken') {
             if (++builds === 2) assert.match(prompt, /Use the exact required final line/);
-            writeFileSync(join(workspace, 'file.txt'), contents.replace('Before', `Wrong-${builds}`));
+            writeFileSync(join(workspace, 'file.txt'), prior.replace(/Before|Wrong-\d+/, `Wrong-${builds}`));
             return;
           }
           const sandbox = workspacePolicy(workspace, privateDir);
@@ -101,6 +119,8 @@ export async function validateWorkspaceBuilderFixture(): Promise<void> {
           return '{"action":"retry","guidance":"Use the exact required final line"}';
         }
         assert.match(prompt, /-Before\\n\+After/);
+        if (mode === 'review') return '{"accept":false,"reason":"Remove the extra line."}';
+        assert.doesNotMatch(prompt, /Needs review/);
         reviews++;
         return '{"accept":true,"reason":"The last line changed and the checks passed."}';
       },
@@ -115,6 +135,12 @@ export async function validateWorkspaceBuilderFixture(): Promise<void> {
     assert.equal(await tip(), base);
     await assert.rejects(run('broken'), /Target checks rejected/);
     assert.deepEqual([builds, triages], [3, 1]);
+    assert.equal(await tip(), base);
+    // A different verification policy must not inherit the previous failed tree.
+    const changed = JSON.parse(readFileSync(settings, 'utf8'));
+    changed.checks.push(['true']);
+    writeFileSync(settings, JSON.stringify(changed));
+    await assert.rejects(run('review'), /Review rejected/);
     assert.equal(await tip(), base);
     await run('safe');
     assert.equal(await git(`--git-dir=${bare}`, 'show', 'main:file.txt'), contents.replace('Before', 'After'));

@@ -205,6 +205,7 @@ export function goalAttempts(state: AttemptState, goalId: string, contractHash: 
   let active: { id: string; strategy: Strategy; events?: AttemptEvents } | undefined;
   return {
     strategy: () => nextStrategy(history),
+    previous: () => history.at(-1),
     diagnostic: () => diagnostic,
     begin(id: string, strategy: Strategy, route: { provider: string; model: string }) {
       if (active) throw new Error('Previous attempt is still active');

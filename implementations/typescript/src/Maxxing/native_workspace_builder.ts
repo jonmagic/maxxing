@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runCommand } from './native_command.ts';
 import type { Route } from './native_contracts.ts';
@@ -56,6 +56,7 @@ export async function collectWorkspaceEdits(options: {
   root: string;
   store: string;
   commit: string;
+  repairTree?: string;
   editable: readonly string[];
   prompt: string;
   route: Route<'copilot'>;
@@ -74,7 +75,20 @@ export async function collectWorkspaceEdits(options: {
   await localGit(workspace, 'update-ref', '--no-deref', 'HEAD', commit);
   await localGit(workspace, 'read-tree', commit);
   const before = snapshot(workspace);
+  if (options.repairTree) {
+    // Keep the original index and compare both the repair input and final edits
+    // to the pinned baseline, never to the rejected tree.
+    const baseline = join(root, 'baseline');
+    renameSync(workspace, baseline);
+    await materialize(store, options.repairTree, workspace);
+    renameSync(join(baseline, '.git'), join(workspace, '.git'));
+    changedFiles(workspace, before, editable);
+  }
   await builder(workspace, privateDir, prompt, route);
+  return changedFiles(workspace, before, editable);
+}
+
+function changedFiles(workspace: string, before: Map<string, Entry>, editable: readonly string[]): Edit[] {
   const after = snapshot(workspace);
   const allowed = new Set(editable);
   const edits: Edit[] = [];
