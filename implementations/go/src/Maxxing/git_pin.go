@@ -638,11 +638,22 @@ func runQueueManifestBytes(store, stateDirectory string, data []byte) (string, e
 		goals[i].Land, goals[i].Store, goals[i].Tip = p, store, p.commit
 	}
 	return p.replayDispatch(func(goal queuePendingGoal) error {
-		if err := queueDispatch(stateDirectory, goal); err != nil {
+		if err := dispatchWithRetry(stateDirectory, goal, queueDispatch); err != nil {
 			return fmt.Errorf("pending goal id=%s ambitionId=%s: %w", goal.Trailers["Goal-Id"], goal.Trailers["Ambition-Id"], err)
 		}
 		return nil
 	}, goals...)
+}
+
+// dispatchWithRetry allows exactly one more candidate attempt after a failed dispatch when the
+// manifest enables retryFailedCandidate; an unimplemented dispatcher is never retried and the
+// last error is returned unchanged.
+func dispatchWithRetry(state string, goal queuePendingGoal, dispatch func(string, queuePendingGoal) error) error {
+	err := dispatch(state, goal)
+	if err != nil && goal.Runtime.RetryFailedCandidate && !errors.Is(err, errQueueDispatchUnimplemented) {
+		err = dispatch(state, goal)
+	}
+	return err
 }
 
 // replayDispatch consults pinned history in goal order before any dispatch: it reports

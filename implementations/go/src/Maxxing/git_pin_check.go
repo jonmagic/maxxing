@@ -890,12 +890,46 @@ func goRunQueueFixture() error {
 	return nil
 }
 
+// queueRetryCheck verifies the retry budget through dispatch call counts.
+func queueRetryCheck() error {
+	boom := errors.New("boom")
+	for _, tc := range []struct {
+		label     string
+		retry     bool
+		failures  int
+		err       error
+		wantCalls int
+		wantErr   bool
+	}{
+		{"disabled", false, 1, boom, 1, true},
+		{"disabled-success", false, 0, nil, 1, false},
+		{"enabled-recovers", true, 1, boom, 2, false},
+		{"enabled-first-success", true, 0, nil, 1, false},
+		{"enabled-exhausted", true, 5, boom, 2, true},
+		{"enabled-unimplemented", true, 5, errQueueDispatchUnimplemented, 1, true},
+	} {
+		calls := 0
+		goal := queuePendingGoal{Runtime: queueRuntime{RetryFailedCandidate: tc.retry}}
+		err := dispatchWithRetry("/state", goal, func(string, queuePendingGoal) error {
+			calls++
+			if calls <= tc.failures {
+				return tc.err
+			}
+			return nil
+		})
+		if calls != tc.wantCalls || (err != nil) != tc.wantErr || (err != nil && !errors.Is(err, tc.err)) {
+			return fmt.Errorf("queue retry %s: calls=%d err=%v", tc.label, calls, err)
+		}
+	}
+	return nil
+}
+
 func goRunQueueLanded() string { return goQueueAlreadyLanded + "\n" }
 
 func goGitPinFixture() error {
 	for _, check := range []func() error{
 		pinCheckFailures, pinCheckFiles, func() error { return pinCheckBudget(0) },
-		func() error { return pinCheckBudget(1) }, pinCheckHistory, pinCheckHistoryLimits,
+		func() error { return pinCheckBudget(1) }, pinCheckHistory, pinCheckHistoryLimits, queueRetryCheck,
 	} {
 		if err := check(); err != nil {
 			return err
