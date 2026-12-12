@@ -11,7 +11,7 @@ We want a software engine that keeps making verified progress and is easy to app
 5. **Save progress outside the agent session.** Persist contracts, receipts, and landing records behind explicit interfaces so a new process can recover the work.
 6. **Make evidence easy to reach.** Keep the diff, command output, and verdict close to the commit. Make local status readable when the network is down, and keep requests for human attention bounded.
 
-These are the six [core ethos rules in the engine guide](https://thisistheway.to/engine/#core-ethos) applied to Maxxing. Continuous operation means recovering verified state and resuming work, with a clear stop condition for each ambition. Today the CLI runs finite queues. Recovery across restarts, ongoing goal discovery, and a responsive local status view belong to the [continuous-operation ambition](../AMBITION.md).
+These are the six [core ethos rules in the engine guide](https://thisistheway.to/engine/#core-ethos) applied to Maxxing. Continuous operation means recovering verified state and resuming work, with a clear stop condition for each ambition. The lead TypeScript engine already does this: it runs continuous `--watch` loops, recovers after crashes, plans new goals on its own, takes operator steering, and serves a live local dashboard. The other implementations are still catching up, and [`AMBITION.md`](../AMBITION.md) tracks that cross-language parity and the work ahead.
 
 ## GitHub's Zen
 
