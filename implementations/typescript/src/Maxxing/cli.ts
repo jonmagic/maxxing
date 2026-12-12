@@ -6,6 +6,7 @@ const usage = `Usage: maxxing-typescript --help | --version | selfcheck
   status BARE_REPO [STATE] [QUEUE_OR_GOALS] [--json]
   events STATE [--follow] [--kind KIND] [--goal ID] [--limit N] [--pretty]
   story BARE_REPO STATE [QUEUE_OR_GOALS] [--format md|json] [--write PATH]
+  telemetry STATE [--json]
   pause STATE [--reason TEXT] | resume STATE | drain STATE [--reason TEXT]
   retry STATE ID [--guidance TEXT] | dismiss STATE ID [--reason TEXT]
   approve STATE ID --attempt ATTEMPT --commit SHA [--note TEXT]
@@ -217,6 +218,19 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       const result = runDoctor(rest[0]);
       console.log(json ? formatDoctorJson(result) : formatDoctor(result));
       return result.ok ? 0 : 1;
+    });
+  }
+  if (command === 'telemetry') {
+    const json = args.includes('--json');
+    const rest = args.slice(1).filter(arg => arg !== '--json');
+    if (rest.length !== 1 || rest[0].startsWith('--')) {
+      console.error(usage);
+      return 2;
+    }
+    return import('./native_telemetry.ts').then(({ buildTelemetry, formatTelemetry, formatTelemetryJson }) => {
+      const report = buildTelemetry(rest[0]);
+      console.log(json ? formatTelemetryJson(report) : formatTelemetry(report));
+      return 0;
     });
   }
   const fixture = command?.match(/^--fixture-native-(.+)$/)?.[1];

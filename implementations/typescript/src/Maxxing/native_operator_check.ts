@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +15,8 @@ import { buildStory, detectStagnation, failureSignature, formatStory, formatStor
 import { targetTrailers } from './native_target_queue.ts';
 import { formatDoctor, formatDoctorJson, runDoctor } from './native_doctor.ts';
 import type { DoctorProbes } from './native_doctor.ts';
+import { failureSignature as telemetrySignature } from './native_failures.ts';
+import { buildTelemetry, formatTelemetry, formatTelemetryJson } from './native_telemetry.ts';
 
 const sha = (char: string): string => char.repeat(40);
 const dead = (): boolean => false;
@@ -302,6 +304,69 @@ function checkDoctor(): void {
   assert.equal(parsed.checks[0].name, 'node');
 }
 
+function checkTelemetry(): void {
+  const empty = mkdtempSync(join(tmpdir(), 'maxxing-telemetry-empty-'));
+  const state = mkdtempSync(join(tmpdir(), 'maxxing-telemetry-'));
+  try {
+    const blank = buildTelemetry(empty);
+    assert.deepEqual(blank.totals, { attempts: 0, landed: 0, failed: 0, firstTryLanded: 0, reworkLanded: 0, firstTryRate: null, parkedGoals: 0 });
+    assert.deepEqual(blank.frictionPatterns, []);
+    assert.deepEqual(blank.phases.checking, { count: 0, totalMs: 0, maxMs: 0, avgMs: null });
+    assert.match(formatTelemetry(blank), /first-try rate: n\/a/);
+
+    const sigA = telemetrySignature('check-failed', 'tests failed in /tmp/maxxing-run-abc123 at 2026-01-01T00:00:00Z');
+    assert.equal(sigA, telemetrySignature('check-failed', 'tests failed in /tmp/maxxing-run-zzz999 at 2026-02-02T10:00:00Z'));
+    const sigB = telemetrySignature('review-rejected', 'needs tests');
+    const hash = (digit: string) => digit.repeat(64);
+    writeFileSync(join(state, 'attempt-history.json'), JSON.stringify({
+      [hash('1')]: { goalId: 'g1', history: { total: 2, attempts: [
+        { attempt: 'g1-a1', strategy: 'direct', outcome: 'failed', category: 'check-failed', timestamp: '2026-01-01T00:00:00Z', signature: sigA },
+        { attempt: 'g1-a2', strategy: 'direct', outcome: 'succeeded', timestamp: '2026-01-01T00:05:00Z' }] } },
+      [hash('2')]: { goalId: 'g2', history: { total: 1, attempts: [{ attempt: 'g2-a1', strategy: 'direct', outcome: 'succeeded', timestamp: '2026-01-01T00:06:00Z' }] } },
+      [hash('3')]: { goalId: 'g3', history: { total: 2, attempts: [
+        { attempt: 'g3-a1', strategy: 'direct', outcome: 'failed', category: 'check-failed', timestamp: '2026-01-02T00:00:00Z', signature: sigA },
+        { attempt: 'g3-a2', strategy: 'diagnose', outcome: 'failed', category: 'review-rejected', timestamp: '2026-01-02T00:01:00Z', signature: sigB }] } },
+    }));
+    writeFileSync(join(state, stateFiles.failures), JSON.stringify({ g3: { count: 2, reason: 'review rejected' }, g1: { count: 1, reason: 'x' } }));
+    const emit = (kind: string, ts: string, attemptId: string, summary = kind) =>
+      appendEvent(state, { kind: kind as never, ts, attemptId, goalId: attemptId.split('-')[0], summary });
+    emit('attempt.phase', '2026-01-01T00:00:00Z', 'g1-a1', 'Attempt phase: building');
+    emit('check.started', '2026-01-01T00:00:05Z', 'g1-a1');
+    emit('check.finished', '2026-01-01T00:00:07Z', 'g1-a1');
+    emit('attempt.phase', '2026-01-01T00:00:20Z', 'g1-a1', 'Attempt phase: reviewing');
+    emit('attempt.failed', '2026-01-01T00:00:25Z', 'g1-a1');
+    emit('check.started', '2026-01-01T00:00:30Z', 'g2-a1');
+    emit('check.finished', '2026-01-01T00:00:34Z', 'g2-a1');
+    emit('check.started', '2026-01-01T00:01:00Z', 'g3-a1');
+    emit('check.finished', '2026-01-01T00:00:50Z', 'g3-a1');
+    emit('check.started', '2026-01-01T00:02:00Z', 'g3-a2');
+
+    const report = buildTelemetry(state);
+    assert.deepEqual(report.totals, { attempts: 5, landed: 2, failed: 3, firstTryLanded: 1, reworkLanded: 1, firstTryRate: 0.5, parkedGoals: 1 });
+    assert.equal(report.frictionPatterns.length, 2);
+    assert.deepEqual(report.frictionPatterns[0], { signature: sigA, category: 'check-failed', count: 2, goals: ['g1', 'g3'], latestAttempt: 'g3-a1' });
+    assert.equal(report.frictionPatterns[1].signature, sigB);
+    assert.deepEqual(report.phases.checking, { count: 2, totalMs: 6000, maxMs: 4000, avgMs: 3000 });
+    assert.deepEqual(report.phases.building, { count: 1, totalMs: 20000, maxMs: 20000, avgMs: 20000 });
+    assert.deepEqual(report.phases.reviewing, { count: 1, totalMs: 5000, maxMs: 5000, avgMs: 5000 });
+    assert.deepEqual(report.phases.health, { count: 0, totalMs: 0, maxMs: 0, avgMs: null });
+
+    const text = formatTelemetry(report);
+    assert.match(text, /first-try rate: 50\.0%/);
+    assert.match(text, /2x check-failed/);
+    assert.match(text, /checking: count=2 total=6000ms max=4000ms avg=3000ms/);
+    assert.deepEqual(JSON.parse(formatTelemetryJson(report)), JSON.parse(JSON.stringify(report)));
+    const cli = (...args: string[]) => spawnSync(process.execPath, ['--no-addons', '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON', join(import.meta.dirname, 'main.ts'), ...args], { encoding: 'utf8' });
+    const json = cli('telemetry', state, '--json');
+    assert.equal(json.status, 0);
+    assert.equal(JSON.parse(json.stdout).totals.landed, 2);
+    assert.equal(cli('telemetry', state, '--bogus').status, 2);
+  } finally {
+    rmSync(empty, { recursive: true, force: true });
+    rmSync(state, { recursive: true, force: true });
+  }
+}
+
 export async function validateOperatorFixture(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'maxxing-operator-'));
   try {
@@ -313,6 +378,7 @@ export async function validateOperatorFixture(): Promise<void> {
     await checkFollow(root);
     checkStory(root);
     checkDoctor();
+    checkTelemetry();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
