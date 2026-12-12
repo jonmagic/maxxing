@@ -13,7 +13,7 @@ import {
 } from './native_status.ts';
 import { buildStory, detectStagnation, failureSignature, formatStory, formatStoryMarkdown, writeStory } from './native_story.ts';
 import { targetTrailers } from './native_target_queue.ts';
-import { formatDoctor, formatDoctorJson, runDoctor } from './native_doctor.ts';
+import { formatDoctor, formatDoctorJson, formatGuardrails, formatGuardrailsJson, runDoctor, runGuardrails } from './native_doctor.ts';
 import type { DoctorProbes } from './native_doctor.ts';
 import { failureSignature as telemetrySignature } from './native_failures.ts';
 import { buildTelemetry, formatTelemetry, formatTelemetryJson } from './native_telemetry.ts';
@@ -304,6 +304,45 @@ function checkDoctor(): void {
   assert.equal(parsed.checks[0].name, 'node');
 }
 
+function checkGuardrails(): void {
+  const clean = mkdtempSync(join(tmpdir(), 'maxxing-guardrails-clean-'));
+  const dirty = mkdtempSync(join(tmpdir(), 'maxxing-guardrails-dirty-'));
+  try {
+    writeFileSync(join(clean, 'README.md'), '# Clean\n');
+    writeFileSync(join(clean, '.gitignore'), 'node_modules\n');
+    const ok = runGuardrails(clean);
+    assert.equal(ok.ok, true);
+    assert.equal(ok.filesScanned, 1);
+    assert.match(formatGuardrails(ok), /guardrails: ok/);
+
+    mkdirSync(join(dirty, 'docs'));
+    writeFileSync(join(dirty, 'docs', 'notes.md'), `fine\nsee ${'/' + 'Users'}/someone/project\n`);
+    const bad = runGuardrails(dirty);
+    assert.equal(bad.ok, false);
+    assert.deepEqual(bad.checks.find(check => check.name === 'required-files')?.findings, ['README.md', '.gitignore']);
+    assert.deepEqual(bad.checks.find(check => check.name === 'no-private-paths')?.findings, ['docs/notes.md:2']);
+    assert.equal(bad.checks.find(check => check.name === 'no-secrets')?.status, 'pass');
+    assert.match(formatGuardrails(bad), /FAIL no-private-paths[^\n]*\n\s+- docs\/notes\.md:2[\s\S]*guardrails: failed/);
+    assert.equal(runGuardrails(join(dirty, 'missing')).ok, false);
+    assert.equal(JSON.parse(formatGuardrailsJson(bad)).checks.length, 3);
+
+    const cli = (...args: string[]) => spawnSync(process.execPath, ['--no-addons', '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON', join(import.meta.dirname, 'main.ts'), ...args], { encoding: 'utf8' });
+    const pass = cli('guardrails', clean, '--json');
+    assert.equal(pass.status, 0);
+    assert.equal(JSON.parse(pass.stdout).ok, true);
+    const fail = cli('guardrails', dirty, '--json');
+    assert.equal(fail.status, 1);
+    assert.equal(JSON.parse(fail.stdout).ok, false);
+    const text = cli('guardrails', dirty);
+    assert.equal(text.status, 1);
+    assert.match(text.stdout, /guardrails: failed/);
+    assert.equal(cli('guardrails', clean, '--bogus').status, 2);
+  } finally {
+    rmSync(clean, { recursive: true, force: true });
+    rmSync(dirty, { recursive: true, force: true });
+  }
+}
+
 function checkTelemetry(): void {
   const empty = mkdtempSync(join(tmpdir(), 'maxxing-telemetry-empty-'));
   const state = mkdtempSync(join(tmpdir(), 'maxxing-telemetry-'));
@@ -378,6 +417,7 @@ export async function validateOperatorFixture(): Promise<void> {
     await checkFollow(root);
     checkStory(root);
     checkDoctor();
+    checkGuardrails();
     checkTelemetry();
   } finally {
     rmSync(root, { recursive: true, force: true });

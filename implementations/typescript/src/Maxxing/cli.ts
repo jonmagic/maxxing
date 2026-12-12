@@ -13,7 +13,8 @@ const usage = `Usage: maxxing-typescript --help | --version | selfcheck
   reject STATE ID --attempt ATTEMPT --commit SHA [--reason TEXT]
   pull BARE_REPO STATE SETTINGS REMOTE | push BARE_REPO STATE SETTINGS REMOTE
   intake OWNER/REPO ISSUE SETTINGS EDITABLE_PATH...
-  doctor [BARE_REPO] [--json]`;
+  doctor [BARE_REPO] [--json]
+  guardrails [REPO] [--json]`;
 
 const operatorFixtures = {
   'markdown-goals': async () => (await import('./native_markdown_goals_check.ts')).validateMarkdownGoalsFixture(),
@@ -218,6 +219,19 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       const result = runDoctor(rest[0]);
       console.log(json ? formatDoctorJson(result) : formatDoctor(result));
       return result.ok ? 0 : 1;
+    });
+  }
+  if (command === 'guardrails') {
+    const json = args.includes('--json');
+    const rest = args.slice(1).filter(arg => arg !== '--json');
+    if (rest.length > 1 || rest.some(arg => arg.startsWith('--'))) {
+      console.error(usage);
+      return 2;
+    }
+    return import('./native_doctor.ts').then(({ runGuardrails, formatGuardrails, formatGuardrailsJson }) => {
+      const report = runGuardrails(rest[0]);
+      console.log(json ? formatGuardrailsJson(report) : formatGuardrails(report));
+      return report.ok ? 0 : 1;
     });
   }
   if (command === 'telemetry') {
