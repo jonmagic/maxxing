@@ -552,9 +552,12 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         attempts.succeed(commit);
       }
       for (let round = 0; ; round++) {
-        if (round !== 0) {
-          const next = control?.boundary();
-          if (next?.stop || next?.dismissed.has(goal.id)) throw new EngineFailure('interrupted', 'Operator stopped the next attempt');
+        // Pinning and replay can take minutes after the goal was selected.
+        const next = control?.boundary();
+        if (next?.stop || next?.dismissed.has(goal.id)) {
+          if (execution || round !== 0) throw new EngineFailure('interrupted', 'Operator stopped the next attempt');
+          if (next.stop) return;
+          break;
         }
         try {
           await runCandidate(round);

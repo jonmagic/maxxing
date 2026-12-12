@@ -73,6 +73,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
 
   for (const [scenario, error, refusedTarget] of [
     ['land', null], ['replay', null], ['pr', /landing mode pr/],
+    ['dismiss-during-preparation', { category: 'interrupted' }], ['pause-during-preparation', { category: 'interrupted' }],
     ['gate', /Target checks/], ['reject', /Review rejected.*fixture defect/], ['health', /Target health/],
     ['repair-check', null], ['repair-review', null],
     ['moved', /stale main/], ['stage-race', /differs from pinned base/], ['fallback', null],
@@ -84,6 +85,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
     ['escaping-through-case-alias', unsafeLink, 'ALIAS/../tree-sibling/file'],
   ] as const) {
     const repairs = scenario === 'repair-check' || scenario === 'repair-review';
+    const interrupted = scenario === 'dismiss-during-preparation' || scenario === 'pause-during-preparation';
     const didLand = scenario === 'land' || scenario === 'fallback' || repairs;
     const diff = scenario === 'land' ? binaryDiff : scenario === 'oversized-diff' ?
       Buffer.concat([binaryDiff, Buffer.alloc(54_000, 0x61)]) : textDiff;
@@ -360,7 +362,18 @@ export async function validateTargetQueueFixture(): Promise<void> {
           return { command, termination: 'exit', code: fail && i === 1 ? 7 : 0, stdout, stderr };
         });
       },
-    });
+    }, interrupted ? { control: {
+      boundary() {
+        const prepared = calls.includes(`trailers:${goal.id}`);
+        return {
+          stop: prepared && scenario === 'pause-during-preparation' ? 'paused' : undefined,
+          dismissed: new Set(prepared && scenario === 'dismiss-during-preparation' ? [goal.id] : []),
+          retries: new Set<string>(),
+        };
+      },
+      retry: () => undefined,
+      async approve() { assert.fail('Unexpected approval after interruption'); },
+    } } : undefined);
 
     function receipt(name: string): string {
       const data = receipts.get(`attempt-${attempts}/${name}`);
@@ -371,6 +384,12 @@ export async function validateTargetQueueFixture(): Promise<void> {
     if (error) await assert.rejects(run, error);
     else await run();
     assert.equal(branch, didLand ? commit : scenario === 'moved' ? external : base);
+    if (interrupted) {
+      assert.ok(calls.includes(`trailers:${goal.id}`));
+      assert.ok(!calls.includes('reserve'));
+      assert.equal(attempts, 0);
+      continue;
+    }
     if (scenario === 'pr' || scenario === 'replay') {
       assert.deepEqual(calls, scenario === 'pr' ? prefix.slice(0, 2) : [...prefix, 'pin', `trailers:${goal.id}`]);
       assert.equal(receipts.size, 0);
