@@ -231,10 +231,11 @@ var queuePin = pinGit
 
 var errQueueDispatchUnimplemented = errors.New("native dispatch is not implemented")
 
-func unimplementedQueueDispatch(string) error { return errQueueDispatchUnimplemented }
+func unimplementedQueueDispatch(string, map[string]string) error { return errQueueDispatchUnimplemented }
 
 // queueDispatch is the hook for native execution and receives the validated absolute state directory
-// (empty for the single-goal queue command); builder/reviewer wiring is not part of this command yet,
+// (empty for the single-goal queue command) and the first pending goal's Goal-Id, Ambition-Id and
+// Contract-Hash; builder/reviewer wiring is not part of this command yet,
 // so the default fails instead of reporting pending work.
 var queueDispatch = unimplementedQueueDispatch
 
@@ -247,7 +248,7 @@ func goQueueCommand(args []string, stdout, stderr io.Writer) int {
 	p, err := queuePin(args[1])
 	if err == nil {
 		var state string
-		state, err = p.replayDispatch(func() error { return queueDispatch("") }, map[string]string{"Goal-Id": args[2], "Ambition-Id": args[3], "Contract-Hash": args[4]})
+		state, err = p.replayDispatch(func(goal map[string]string) error { return queueDispatch("", goal) }, map[string]string{"Goal-Id": args[2], "Ambition-Id": args[3], "Contract-Hash": args[4]})
 		if err == nil {
 			return writeOutput(stdout, stderr, state+"\n")
 		}
@@ -305,20 +306,20 @@ func runQueueManifestBytes(store, stateDirectory string, data []byte) (string, e
 	if err != nil {
 		return "", err
 	}
-	return p.replayDispatch(func() error { return queueDispatch(stateDirectory) }, goals...)
+	return p.replayDispatch(func(goal map[string]string) error { return queueDispatch(stateDirectory, goal) }, goals...)
 }
 
 // replayDispatch consults pinned history in goal order before any dispatch: it reports
 // already-landed only when every goal's trailers match, otherwise it dispatches once
 // for the first pending goal, and history errors never dispatch.
-func (p *pinnedGit) replayDispatch(dispatch func() error, goals ...map[string]string) (string, error) {
+func (p *pinnedGit) replayDispatch(dispatch func(map[string]string) error, goals ...map[string]string) (string, error) {
 	for _, trailers := range goals {
 		landed, err := p.completed(trailers)
 		if err != nil {
 			return "", fmt.Errorf("replay history check: %w", err)
 		}
 		if !landed {
-			if err := dispatch(); err != nil {
+			if err := dispatch(map[string]string{"Goal-Id": trailers["Goal-Id"], "Ambition-Id": trailers["Ambition-Id"], "Contract-Hash": trailers["Contract-Hash"]}); err != nil {
 				return "", err
 			}
 			return goQueueDispatchPending, nil
