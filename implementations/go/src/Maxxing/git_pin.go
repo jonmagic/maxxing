@@ -1,13 +1,16 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -223,8 +226,8 @@ func gitPinTrailerID(value string) bool {
 }
 
 const (
-	goQueueAlreadyLanded   = "already-landed"
-	goQueueDispatchPending = "dispatch-pending"
+	goQueueAlreadyLanded = "already-landed"
+	goQueueLanded        = "landed"
 )
 
 var queuePin = pinGit
@@ -238,6 +241,279 @@ type queuePendingGoal struct {
 	Trailers map[string]string
 	Contract queueGoal
 	Runtime  queueRuntime
+	Land     queueLanding
+	Store    string
+	Tip      string
+}
+
+// queueLanding is the pinned-Git surface a native dispatch uses to stage, commit and land a candidate.
+type queueLanding interface {
+	regularPaths() ([]string, error)
+	readBlob(string) ([]byte, error)
+	stage([]gitLandEdit, string) (string, error)
+	diff(string) ([]byte, error)
+	candidateCommit(string, string) (string, error)
+	compareAndSwap(string, string) error
+}
+
+// queueNative holds the effectful adapters of native dispatch so checks can run in-process.
+type queueNative struct {
+	infer    func(queueRoute, string) (string, error)
+	scratch  func() (string, func(), error)
+	snapshot func(scratch string, sources map[string][]byte) (string, func(), error)
+	gate     func(snapshot string, sources map[string][]byte, checks []queueCheck, store, state string) ([]gateResult, error)
+	session  func(state string, run func(queueSession) error) error
+}
+
+// queueSession is one attempt inside the validated state directory.
+type queueSession interface {
+	attemptID() string
+	reserveOpenAI(time.Time, int) (bool, error)
+	receipt(name string, data []byte) error
+}
+
+type stateSession struct {
+	state   *queueState
+	attempt *queueAttempt
+}
+
+func (s stateSession) attemptID() string { return s.attempt.id }
+func (s stateSession) reserveOpenAI(now time.Time, limit int) (bool, error) {
+	return s.state.reserveOpenAI(now, limit)
+}
+func (s stateSession) receipt(name string, data []byte) error { return s.attempt.writeReceipt(name, data) }
+
+func stateAttempt(path string, run func(queueSession) error) error {
+	return withQueueState(path, func(s *queueState) (err error) {
+		attempt, err := s.newAttempt()
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, attempt.close()) }()
+		return run(stateSession{s, attempt})
+	})
+}
+
+func privateScratch() (string, func(), error) {
+	dir, err := os.MkdirTemp("", "maxxing-queue-")
+	if err != nil {
+		return "", nil, err
+	}
+	return dir, func() { os.RemoveAll(dir) }, nil
+}
+
+var queueAdapters = queueNative{runInference, privateScratch, materializeGateSnapshot, runGoGate, stateAttempt}
+
+func materializeGateSnapshot(scratch string, sources map[string][]byte) (string, func(), error) {
+	root, err := os.MkdirTemp(scratch, "gate-")
+	if err != nil {
+		return "", nil, err
+	}
+	var dirs []string
+	cleanup := func() {
+		for _, dir := range dirs {
+			os.Chmod(dir, 0o700)
+		}
+		os.Chmod(root, 0o700)
+		os.RemoveAll(root)
+	}
+	fail := func(err error) (string, func(), error) { cleanup(); return "", nil, err }
+	for path, data := range sources {
+		full := filepath.Join(root, path)
+		dir := filepath.Dir(full)
+		for d := dir; d != root; d = filepath.Dir(d) {
+			if _, err := os.Stat(d); err != nil {
+				dirs = append(dirs, d)
+			}
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fail(err)
+		}
+		if err := os.WriteFile(full, data, 0o444); err != nil {
+			return fail(err)
+		}
+		if err := os.Chmod(full, 0o444); err != nil {
+			return fail(err)
+		}
+	}
+	for _, dir := range dirs {
+		if err := os.Chmod(dir, 0o555); err != nil {
+			return fail(err)
+		}
+	}
+	physical, err := filepath.EvalSymlinks(root)
+	if err != nil || physical != root {
+		return fail(errors.New("gate snapshot path is not canonical"))
+	}
+	if err := os.Chmod(root, 0o555); err != nil {
+		return fail(err)
+	}
+	return root, cleanup, nil
+}
+
+// nativeQueueDispatch runs one pending manifest goal: build, stage, gate, independent review, then guarded landing.
+func nativeQueueDispatch(state string, goal queuePendingGoal) error {
+	return queueAdapters.dispatch(state, goal)
+}
+
+func (a queueNative) dispatch(state string, goal queuePendingGoal) error {
+	if goal.Contract.ID == "" || goal.Land == nil || state == "" {
+		return errQueueDispatchUnimplemented
+	}
+	return a.session(state, func(s queueSession) error { return a.attempt(s, goal) })
+}
+
+func gateEvidence(results []gateResult) ([]byte, bool, error) {
+	type gateJSON struct {
+		Kind   string   `json:"kind"`
+		Args   []string `json:"args"`
+		Passed bool     `json:"passed"`
+	}
+	evidence := make([]gateJSON, len(results))
+	passed := len(results) >= 2
+	for i, r := range results {
+		evidence[i] = gateJSON{r.kind, r.args, r.passed}
+		passed = passed && r.passed
+	}
+	doc, err := json.Marshal(map[string]any{"passed": passed, "results": evidence})
+	return doc, passed, err
+}
+
+func (a queueNative) attempt(s queueSession, goal queuePendingGoal) error {
+	contract := goal.Contract
+	route := goal.Runtime.CopilotBuilder
+	if goal.Runtime.OpenAICallsPerDay > 0 {
+		reserved, err := s.reserveOpenAI(time.Now().UTC(), goal.Runtime.OpenAICallsPerDay)
+		if err != nil {
+			return fmt.Errorf("reserve openai: %w", err)
+		}
+		if reserved {
+			route = goal.Runtime.OpenAIBuilder
+		}
+	}
+	paths, err := goal.Land.regularPaths()
+	if err != nil {
+		return err
+	}
+	sources := map[string][]byte{}
+	for _, path := range paths {
+		if strings.HasPrefix(path, gateGoRoot) && strings.HasSuffix(path, ".go") {
+			if sources[path], err = goal.Land.readBlob(path); err != nil {
+				return err
+			}
+		}
+	}
+	context := map[string]string{}
+	for _, path := range append(append([]string{}, contract.EditableFiles...), contract.ContextFiles...) {
+		if data, ok := sources[path]; ok {
+			context[path] = string(data)
+		} else if data, err := goal.Land.readBlob(path); err == nil {
+			context[path] = string(data)
+		}
+	}
+	goalJSON, err := json.Marshal(contract)
+	if err != nil {
+		return err
+	}
+	request, err := json.Marshal(map[string]any{
+		"instruction": `Implement the goal. Reply with only one JSON object {"edits":[{"path":"...","old":"exact unique fragment or null to create","new":"replacement"}]} that edits only editableFiles.`,
+		"goal":        json.RawMessage(goalJSON),
+		"files":       context,
+	})
+	if err != nil {
+		return err
+	}
+	answer, err := a.infer(route, string(request))
+	if err != nil {
+		return fmt.Errorf("builder: %w", err)
+	}
+	planned, err := planGoProposal(contract, sources, []byte(answer))
+	if err != nil {
+		return fmt.Errorf("builder proposal: %w", err)
+	}
+	var edits []gitLandEdit
+	for path, data := range planned {
+		edits = append(edits, gitLandEdit{path, data})
+		if strings.HasPrefix(path, gateGoRoot) {
+			sources[path] = data
+		}
+	}
+	slices.SortFunc(edits, func(x, y gitLandEdit) int { return strings.Compare(x.path, y.path) })
+	scratch, dropScratch, err := a.scratch()
+	if err != nil {
+		return fmt.Errorf("scratch: %w", err)
+	}
+	defer dropScratch()
+	tree, err := goal.Land.stage(edits, filepath.Join(scratch, "index"))
+	if err != nil {
+		return fmt.Errorf("stage candidate: %w", err)
+	}
+	snapshot, cleanup, err := a.snapshot(scratch, sources)
+	if err != nil {
+		return fmt.Errorf("gate snapshot: %w", err)
+	}
+	defer cleanup()
+	diff, err := goal.Land.diff(tree)
+	if err != nil {
+		return err
+	}
+	if err := s.receipt("diff.patch", diff); err != nil {
+		return err
+	}
+	results, err := a.gate(snapshot, sources, contract.Checks, goal.Store, scratch)
+	if err != nil {
+		return fmt.Errorf("gate: %w", err)
+	}
+	gateDoc, passed, err := gateEvidence(results)
+	if err != nil {
+		return err
+	}
+	if err := s.receipt("gate.json", gateDoc); err != nil {
+		return err
+	}
+	if !passed {
+		return fmt.Errorf("gate failed: %s", gateDoc)
+	}
+	prompt, err := reviewPrompt(string(goalJSON), goal.Tip, tree, diff, string(gateDoc))
+	if err != nil {
+		return err
+	}
+	reply, err := a.infer(goal.Runtime.CopilotReviewer, prompt)
+	if err != nil {
+		return fmt.Errorf("review: %w", err)
+	}
+	verdict := reviewVerdict(reply)
+	if err := s.receipt("review.txt", []byte(reply)); err != nil {
+		return err
+	}
+	if !verdict.Approved {
+		return fmt.Errorf("review rejected: %q", verdict.Reason)
+	}
+	healthResults, err := a.gate(snapshot, sources, contract.Checks, goal.Store, scratch)
+	if err != nil {
+		return fmt.Errorf("health: %w", err)
+	}
+	healthDoc, healthy, err := gateEvidence(healthResults)
+	if err != nil {
+		return err
+	}
+	if err := s.receipt("health.json", healthDoc); err != nil {
+		return err
+	}
+	if !healthy {
+		return fmt.Errorf("health failed: %s", healthDoc)
+	}
+	title := strings.Join(strings.Fields(contract.Title), " ")
+	if title == "" {
+		title = "Goal " + contract.ID
+	}
+	message := fmt.Sprintf("%s\n\nGoal-Id: %s\nAmbition-Id: %s\nContract-Hash: %s\nAttempt-Id: %s\n", title,
+		goal.Trailers["Goal-Id"], goal.Trailers["Ambition-Id"], goal.Trailers["Contract-Hash"], s.attemptID())
+	commit, err := goal.Land.candidateCommit(tree, message)
+	if err != nil {
+		return err
+	}
+	return goal.Land.compareAndSwap(goal.Tip, commit)
 }
 
 // queueRuntime is the operator-controlled manifest state a dispatcher needs to run a goal.
@@ -253,9 +529,8 @@ func unimplementedQueueDispatch(string, queuePendingGoal) error { return errQueu
 
 // queueDispatch is the hook for native execution and receives the validated absolute state directory
 // (empty for the single-goal queue command) and the first pending goal's trailers and full contract;
-// builder/reviewer wiring is not part of this command yet,
-// so the default fails instead of reporting pending work.
-var queueDispatch = unimplementedQueueDispatch
+// the default runs the goal natively and refuses goals that lack a manifest contract.
+var queueDispatch = nativeQueueDispatch
 
 // goQueueCommand handles: queue <store> <goal-id> <ambition-id> <contract-hash>.
 func goQueueCommand(args []string, stdout, stderr io.Writer) int {
@@ -359,6 +634,9 @@ func runQueueManifestBytes(store, stateDirectory string, data []byte) (string, e
 	if err != nil {
 		return "", err
 	}
+	for i := range goals {
+		goals[i].Land, goals[i].Store, goals[i].Tip = p, store, p.commit
+	}
 	return p.replayDispatch(func(goal queuePendingGoal) error {
 		if err := queueDispatch(stateDirectory, goal); err != nil {
 			return fmt.Errorf("pending goal id=%s ambitionId=%s: %w", goal.Trailers["Goal-Id"], goal.Trailers["Ambition-Id"], err)
@@ -380,7 +658,7 @@ func (p *pinnedGit) replayDispatch(dispatch func(queuePendingGoal) error, goals 
 			if err := dispatch(goal); err != nil {
 				return "", err
 			}
-			return goQueueDispatchPending, nil
+			return goQueueLanded, nil
 		}
 	}
 	return goQueueAlreadyLanded, nil

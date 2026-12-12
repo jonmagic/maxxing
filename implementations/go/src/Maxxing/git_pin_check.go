@@ -449,7 +449,7 @@ func goQueueReplayDispatchFixture() error {
 		fail  error
 	}{
 		{"exact landing skips dispatch", []int{0}, true, goQueueAlreadyLanded, 0, "", nil},
-		{"no landing dispatches once", []int{0}, false, goQueueDispatchPending, 1, "", nil},
+		{"no landing dispatches once", []int{0}, false, goQueueLanded, 1, "", nil},
 		{"history limit does not dispatch", big, false, "", 0, "history byte limit", nil},
 		{"dispatch failure propagates", []int{0}, false, "", 1, "", errors.New("dispatch sentinel")},
 	} {
@@ -522,7 +522,7 @@ func goQueueCommandFixture() error {
 		dflt  bool
 	}{
 		{"landed", []int{0}, true, goQueueAlreadyLanded + "\n", 0, "", false},
-		{"pending", []int{0}, false, goQueueDispatchPending + "\n", 1, "", false},
+		{"pending", []int{0}, false, goQueueLanded + "\n", 1, "", false},
 		{"history error", big, false, "", 0, "history byte limit", false},
 		{"unimplemented default", []int{0}, false, "", 0, "", true},
 	} {
@@ -598,6 +598,96 @@ func goQueueCommandFixture() error {
 			return fmt.Errorf("queue arguments %q: status=%d stdout=%q stderr=%q", bad, status, out.String(), errOut.String())
 		}
 	}
+	return goNativeDispatchFixture()
+}
+
+type fakeLanding struct {
+	staged     []gitLandEdit
+	message    string
+	swapTip    string
+	swapCommit string
+	swapErr    error
+}
+
+func (l *fakeLanding) regularPaths() ([]string, error) { return nil, nil }
+func (l *fakeLanding) readBlob(string) ([]byte, error)  { return nil, os.ErrNotExist }
+func (l *fakeLanding) stage(e []gitLandEdit, _ string) (string, error) {
+	l.staged = e
+	return strings.Repeat("b", 40), nil
+}
+func (l *fakeLanding) diff(string) ([]byte, error) { return []byte("+x\n"), nil }
+func (l *fakeLanding) candidateCommit(_, m string) (string, error) {
+	l.message = m
+	return strings.Repeat("c", 40), nil
+}
+func (l *fakeLanding) compareAndSwap(old, next string) error {
+	l.swapTip, l.swapCommit = old, next
+	return l.swapErr
+}
+
+type fakeSession struct{ receipts []string }
+
+func (s *fakeSession) attemptID() string { return strings.Repeat("a", 32) }
+func (s *fakeSession) reserveOpenAI(time.Time, int) (bool, error) { return true, nil }
+func (s *fakeSession) receipt(name string, _ []byte) error {
+	s.receipts = append(s.receipts, name)
+	return nil
+}
+
+// goNativeDispatchFixture runs the production dispatch with in-memory adapters.
+func goNativeDispatchFixture() error {
+	const sample = goSourcePrefix + "sample.go"
+	proposal := `{"edits":[{"path":"` + sample + `","old":null,"new":"package main\n"}]}`
+	for _, tc := range []struct {
+		label    string
+		reply    string
+		accept   bool
+		gatePass bool
+		swapErr  error
+		wantErr  string
+		infers   int
+		gates    int
+		swaps    int
+	}{
+		{"landed", proposal, true, true, nil, "", 2, 2, 1},
+		{"review rejected", proposal, false, true, nil, "review rejected", 2, 1, 0},
+		{"gate failed", proposal, true, false, nil, "gate failed", 1, 1, 0},
+		{"out of scope edit", `{"edits":[{"path":"other.go","old":null,"new":"x"}]}`, true, true, nil, "builder proposal", 1, 0, 0},
+		{"blocked compare-and-swap", proposal, true, true, errors.New("tip moved"), "tip moved", 2, 2, 1},
+	} {
+		land, session := &fakeLanding{swapErr: tc.swapErr}, &fakeSession{}
+		infers, gates := 0, 0
+		a := queueNative{
+			infer: func(queueRoute, string) (string, error) {
+				infers++
+				if infers == 1 {
+					return tc.reply, nil
+				}
+				return fmt.Sprintf(`{"accept":%t,"reason":"r"}`, tc.accept), nil
+			},
+			scratch:  func() (string, func(), error) { return "/scratch", func() {}, nil },
+			snapshot: func(string, map[string][]byte) (string, func(), error) { return "/snap", func() {}, nil },
+			gate: func(string, map[string][]byte, []queueCheck, string, string) ([]gateResult, error) {
+				gates++
+				return []gateResult{{kind: "build", passed: tc.gatePass}, {kind: "check", passed: tc.gatePass}}, nil
+			},
+			session: func(_ string, run func(queueSession) error) error { return run(session) },
+		}
+		trailers := pinCheckExpected()
+		goal := queuePendingGoal{Trailers: trailers, Contract: queueGoal{ID: "g", Title: "t", EditableFiles: []string{sample}}, Land: land, Tip: strings.Repeat("d", 40)}
+		err := a.dispatch("/state", goal)
+		if (tc.wantErr == "") != (err == nil) || err != nil && !strings.Contains(err.Error(), tc.wantErr) {
+			return fmt.Errorf("native dispatch %s: error=%v, want %q", tc.label, err, tc.wantErr)
+		}
+		if infers != tc.infers || gates != tc.gates || (land.swapCommit != "") != (tc.swaps == 1) {
+			return fmt.Errorf("native dispatch %s: infers=%d gates=%d swap=%q", tc.label, infers, gates, land.swapCommit)
+		}
+		if tc.swaps == 1 {
+			if land.swapTip != strings.Repeat("d", 40) || !strings.Contains(land.message, "Attempt-Id: "+session.attemptID()+"\n") || !strings.Contains(land.message, "Goal-Id: "+trailers["Goal-Id"]+"\n") {
+				return fmt.Errorf("native dispatch %s: tip=%q message=%q", tc.label, land.swapTip, land.message)
+			}
+		}
+	}
 	return nil
 }
 
@@ -635,11 +725,14 @@ func goRunQueueFixture() error {
 		errs   string
 		pend   int // index of the goal that must be dispatched
 		retry  bool
+		native int // 0 refuses via the unimplemented dispatcher, 1 lands in-process, 2 is rejected by review
 	}{
-		{"landed", []bool{true, true}, 2, goRunQueueLanded(), "", -1, false},
-		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 1, false},
-		{"pending", []bool{false, true}, 1, "", "run-queue: pending goal id=first ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 0, false},
-		{"pending-retry", []bool{false, true}, 1, "", "run-queue: pending goal id=first ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 0, true},
+		{"landed", []bool{true, true}, 2, goRunQueueLanded(), "", -1, false, 0},
+		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 1, false, 0},
+		{"pending", []bool{false, true}, 1, "", "run-queue: pending goal id=first ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 0, false, 0},
+		{"pending-retry", []bool{false, true}, 1, "", "run-queue: pending goal id=first ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 0, true, 0},
+		{"native-landed", []bool{false, true}, 1, goQueueLanded + "\n", "", 0, false, 1},
+		{"native-rejected", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: review rejected", 1, false, 2},
 	} {
 		caseJSON := manifestJSON
 		if tc.retry {
@@ -655,11 +748,33 @@ func goRunQueueFixture() error {
 		calls := 0
 		var forwarded []string
 		var forwardedGoals []queuePendingGoal
+		land := &fakeLanding{}
+		infers, gates := 0, 0
 		queueDispatch = func(st string, goal queuePendingGoal) error {
 			calls++
 			forwarded = append(forwarded, st)
 			forwardedGoals = append(forwardedGoals, goal)
-			return unimplementedQueueDispatch(st, goal)
+			if tc.native == 0 {
+				return unimplementedQueueDispatch(st, goal)
+			}
+			goal.Land, goal.Tip = land, strings.Repeat("d", 40)
+			native := queueNative{
+				infer: func(queueRoute, string) (string, error) {
+					infers++
+					if infers == 1 {
+						return `{"edits":[{"path":"` + sample + `","old":null,"new":"package main\n"}]}`, nil
+					}
+					return fmt.Sprintf(`{"accept":%t,"reason":"r"}`, tc.native == 1), nil
+				},
+				scratch:  func() (string, func(), error) { return "/scratch", func() {}, nil },
+				snapshot: func(string, map[string][]byte) (string, func(), error) { return "/snap", func() {}, nil },
+				gate: func(string, map[string][]byte, []queueCheck, string, string) ([]gateResult, error) {
+					gates++
+					return []gateResult{{kind: "build", passed: true}, {kind: "check", passed: true}}, nil
+				},
+				session: func(_ string, run func(queueSession) error) error { return run(&fakeSession{}) },
+			}
+			return native.dispatch(st, goal)
 		}
 		f.planPin(commit, tree)
 		for i := 0; i < tc.checks; i++ {
@@ -685,11 +800,24 @@ func goRunQueueFixture() error {
 		if tc.errs != "" {
 			wantStatus, wantCalls = 1, 1
 		}
-		if status != wantStatus || out.String() != tc.out || errOut.String() != tc.errs || calls != wantCalls {
+		if tc.native == 1 {
+			wantCalls = 1
+		}
+		errMatch := errOut.String() == tc.errs || tc.native == 2 && strings.HasPrefix(errOut.String(), tc.errs)
+		if status != wantStatus || out.String() != tc.out || !errMatch || calls != wantCalls {
 			return fmt.Errorf("run-queue %s: status=%d stdout=%q stderr=%q dispatches=%d", tc.label, status, out.String(), errOut.String(), calls)
 		}
 		if len(forwarded) != wantCalls || (wantCalls == 1 && forwarded[0] != state) {
 			return fmt.Errorf("run-queue %s: forwarded state %q, want %d dispatch with %q", tc.label, forwarded, wantCalls, state)
+		}
+		if tc.native != 0 {
+			wantGates, wantSwap := 1, false
+			if tc.native == 1 {
+				wantGates, wantSwap = 2, true
+			}
+			if infers != 2 || gates != wantGates || (land.swapCommit != "") != wantSwap {
+				return fmt.Errorf("run-queue %s: infers=%d gates=%d swap=%q", tc.label, infers, gates, land.swapCommit)
+			}
 		}
 		if wantCalls == 1 {
 			for k, v := range goalIdentity[tc.pend] {
