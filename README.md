@@ -51,6 +51,8 @@ node --disable-warning=ExperimentalWarning dashboard/server.ts --target BARE_TAR
 
 Open `http://127.0.0.1:6299/`. It is read-only unless you enable steering flags.
 
+After a local run, [prepare a review draft](implementations/typescript/README.md#prepare-a-local-review-draft) for a specific base and head. This checks the reviewed changes against Git and private evidence without publishing anything.
+
 Next, [run your first queue](docs/first-queue.md) for a step-by-step walkthrough that lands a one-file change and shows how Maxxing remembers the work.
 
 ## Implementations

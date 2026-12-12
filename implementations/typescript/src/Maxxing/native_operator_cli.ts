@@ -36,6 +36,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
     telemetry: { min: 1, max: 1, options: { json: flag } },
     events: { min: 1, max: 1, options: { follow: flag, kind: text, goal: text, limit: text, pretty: flag } },
     story: { min: 2, max: 3, options: { format: text, write: text, scorecard: text } },
+    'prepare-review': { min: 6, max: 6, options: {} },
     pause: { min: 1, max: 1, options: { reason: text } },
     resume: { min: 1, max: 1, options: {} },
     drain: { min: 1, max: 1, options: { reason: text } },
@@ -65,6 +66,10 @@ export async function dispatchOperator(command: string, args: readonly string[])
   } else if (command === 'telemetry') {
     const telemetry = buildTelemetry(first);
     console.log(values.json ? singleRootJson(stringifyContractJson(telemetry, 'telemetry', 2)) : formatTelemetry(telemetry));
+  } else if (command === 'prepare-review') {
+    const { prepareReview } = await import('./native_review_draft.ts');
+    const draft = await prepareReview(first, second, third, positionals[3], positionals[4], positionals[5]);
+    console.log(singleRootJson(stringifyContractJson(draft, 'review draft', 2)));
   } else if (command === 'story') {
     const { formatStory, loadStory, writeStory } = await import('./native_story.ts');
     const format = value('format') ?? 'md';

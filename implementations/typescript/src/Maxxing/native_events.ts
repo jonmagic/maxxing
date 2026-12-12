@@ -37,6 +37,10 @@ const digest = (value: string | undefined) => value && /^(?:[a-f0-9]{40}|[a-f0-9
 const timestamp = () => new Date().toISOString();
 
 export function readLocalState(path: string): string | undefined {
+  return readLocalBytes(path)?.toString('utf8');
+}
+
+export function readLocalBytes(path: string): Buffer | undefined {
   let fd: number;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -48,7 +52,7 @@ export function readLocalState(path: string): string | undefined {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() ||
         (stat.mode & 0o077) !== 0 || stat.size > 4 * 1024 * 1024) throw new Error('Unsafe resilience state file');
-    return readFileSync(fd, 'utf8');
+    return readFileSync(fd);
   } finally { closeSync(fd); }
 }
 

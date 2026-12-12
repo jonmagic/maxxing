@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { collectStatus } from '../../../../dashboard/status.ts';
 import { loadMarkdownGoals, writeMarkdownGoal } from './native_markdown_goals.ts';
 import { readLandings } from './native_landings.ts';
-import { appendEvent, pendingApprovals, readEvents, writeJsonAtomic } from './native_operator_state.ts';
+import { appendEvent, pendingApprovals, readEvents, stateFiles, writeJsonAtomic } from './native_operator_state.ts';
 import { loadScorecard, scorecardEvents } from './native_scorecard.ts';
 import type { OperatorStatus } from './native_status.ts';
 import type { Story } from './native_story.ts';
@@ -146,6 +146,36 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.equal(view.approvals.length, 0);
     const event = JSON.parse(cli('events', state, '--goal', goal.id, '--kind', 'goal.landed', '--limit', '1'));
     assert.deepEqual([event.attemptId, event.commit, event.contractHash], [approval.attemptId, final, hash]);
+    const reviewArgs = ['prepare-review', bare, state, goals, settings, base, final];
+    const review = JSON.parse(cli(...reviewArgs));
+    assert.deepEqual([review.kind, review.status, review.base, review.head], ['review-draft', 'needs-human', base, final]);
+    assert.equal(review.title, goal.title);
+    assert.equal(review.commits.length, 1);
+    const [change] = review.commits;
+    assert.deepEqual([change.goalId, change.commit, change.files], [goal.id, final, ['marker.txt']]);
+    assert.match(review.body, /1 check.*independent review.*1 health/i);
+    assert.doesNotMatch(JSON.stringify(review), /The marker is clear|after\\n|Fixture pause|maxxing-integration-/);
+    const refused = (args: string[], reason: RegExp) => {
+      const r = spawnSync(process.execPath, ['--no-addons', entry, ...args], command);
+      assert.notEqual(r.status, 0);
+      assert.equal(r.stdout, '');
+      assert.match(r.stderr, reason);
+    };
+    refused([...reviewArgs.slice(0, -1), 'a'.repeat(40)], /head does not match/i);
+    refused([...reviewArgs.slice(0, -2), final, final], /empty review range/i);
+    const changedSettings = join(root, 'changed-settings.json');
+    const differentHealth = ['true'];
+    writeJsonAtomic(changedSettings, { ...JSON.parse(readFileSync(settings, 'utf8')), health: [differentHealth] });
+    refused([...reviewArgs.slice(0, -3), changedSettings, base, final], /verification evidence/i);
+    const patch = join(state, 'evidence', approval.attemptId, 'candidate.diff');
+    const recorded = readFileSync(patch);
+    try {
+      appendFileSync(patch, 'unreviewed change');
+      refused(reviewArgs, /reviewed diff/i);
+    } finally {
+      writeFileSync(patch, recorded);
+    }
+    assert.equal(tip(), final);
     const scorecard = join(root, 'scorecard.json');
     const attempts = readEvents(state, { kind: 'attempt.started' });
     const plan = attempts.find(row => row.goalId === 'planner');
@@ -204,6 +234,72 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.equal(await run(), 0);
     assert.equal(readEvents(state, { kind: 'engine.draining' }).length, 1);
     assert.equal((await dashboard()).engine.state, 'draining');
+    const foreign = git(`--git-dir=${bare}`, 'commit-tree', `${final}^{tree}`, '-p', final, '-m', 'Not a Maxxing landing');
+    git(`--git-dir=${bare}`, 'update-ref', 'refs/heads/main', foreign, final);
+    refused([...reviewArgs.slice(0, -1), foreign], /linear range of native landings/);
+
+    // Rehearse a separate target with an outcome but no prewritten goals.
+    const target = join(root, 'units.git');
+    const privateState = join(root, 'units-state');
+    const manifest = join(root, 'units.json');
+    const rules = join(root, 'units-settings.json');
+    const local = (...args: string[]) => git(`--git-dir=${target}`, ...args);
+    writeFileSync(join(repo, 'units.js'), 'module.exports = n => n;\n');
+    writeFileSync(join(repo, 'usage.txt'), 'Temperature\n');
+    git('-C', repo, 'add', '--', 'units.js', 'usage.txt');
+    git('-C', repo, 'commit', '-qm', 'Temperature fixture');
+    git('init', '-q', '--bare', '--template=', '--initial-branch=main', target);
+    local('fetch', '-q', '--no-tags', '--no-write-fetch-head', repo, 'main:main');
+    const initial = local('rev-parse', 'main');
+    writeJsonAtomic(manifest, {
+      objective: 'Convert Celsius to Fahrenheit and document the output unit.', goals: [], openAiCallsPerDay: 0,
+      openAiBuilder: { provider: 'openai', model: 'unused', effort: 'low' },
+      copilotBuilder: { provider: 'copilot', model: 'builder', effort: 'low' },
+      copilotReviewer: { provider: 'copilot', model: 'judge', effort: 'low' },
+    });
+    const conversionCheck = ['node', '-e', "const f=require('./units.js');if(f(0)!==32||f(100)!==212)process.exit(1)"];
+    const syntaxCheck = ['node', '--check', 'units.js'];
+    writeJsonAtomic(rules, {
+      branch: 'main', landing: 'local', editable: ['units.js', 'usage.txt'], protected: [],
+      checks: [conversionCheck], health: [syntaxCheck],
+    });
+    const steps = [
+      { id: 'conversion', title: 'Convert Celsius to Fahrenheit', path: 'units.js', old: 'n => n', value: 'n => n * 9 / 5 + 32' },
+      { id: 'unit-label', title: 'Label Fahrenheit output', path: 'usage.txt', old: 'Temperature', value: 'Temperature (Fahrenheit)' },
+    ];
+    let built = 0, reviewed = 0;
+    const result = await runTargetLoop(target, privateState, manifest, rules, undefined, async (route, prompt) => {
+      if (prompt.startsWith('{')) {
+        assert.match(prompt, /units\.js/);
+        assert.match(prompt, /usage\.txt/);
+        return JSON.stringify({ goals: steps.map(({ id, title, path }, i) => ({
+          id, title, acceptance: title, nonGoals: ['No other features'], whyNow: 'Meet the requested outcome',
+          dependsOn: i ? ['conversion'] : [], editableFiles: [path], contextFiles: [], checks: [],
+        })) });
+      }
+      if (route.model === 'builder') {
+        const { id, path, old, value } = steps[built++];
+        assert.ok(prompt.includes(id));
+        return JSON.stringify({ edits: [{ path, old, new: value }] });
+      }
+      assert.equal(route.model, 'judge');
+      assert.ok(JSON.parse(prompt.slice(prompt.indexOf('\n') + 1)).diff.includes(steps[reviewed++].value));
+      return '{"accept":true,"reason":"Matches the expected change."}';
+    });
+    assert.deepEqual([result, built, reviewed], [0, 2, 2]);
+    const head = local('rev-parse', 'main');
+    const refs = local('show-ref');
+    const journalBefore = readFileSync(join(privateState, stateFiles.events));
+    const packet = JSON.parse(cli('prepare-review', target, privateState, manifest, rules, initial, head));
+    assert.deepEqual(packet.commits.map((c: { goalId: string }) => c.goalId), ['conversion', 'unit-label']);
+    const restricted = join(root, 'restricted.json');
+    writeJsonAtomic(restricted, { ...JSON.parse(readFileSync(rules, 'utf8')), protected: ['units.js'] });
+    refused(['prepare-review', target, privateState, manifest, restricted, initial, head], /protected or out-of-scope/);
+    assert.equal(local('show', 'main:usage.txt'), 'Temperature (Fahrenheit)');
+    assert.equal(local('show-ref'), refs);
+    assert.equal(local('remote'), '');
+    assert.equal(git('-C', repo, 'rev-parse', 'HEAD'), initial);
+    assert.deepEqual(readFileSync(join(privateState, stateFiles.events)), journalBefore);
   } finally {
     stop.abort();
     await running?.catch(() => undefined);

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runCommand } from './native_command.ts';
 import type { CommandResult } from './native_command.ts';
-import { activeContract, keys, landingContract, rollbackBlobs, trailerMatch, trailerValue, type HistoryCommit, type Trailers } from './native_git_history.ts';
+import { activeContract, keys, landingContract, landingIdentity, rollbackBlobs, trailerMatch, trailerValue, type HistoryCommit, type Trailers } from './native_git_history.ts';
 import { isEditableSourcePath, isSourceGuidePath, isSourcePath, sourceProfiles } from './native_profile.ts';
 import type { SourceLanguage } from './native_profile.ts';
 
@@ -420,6 +420,35 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
     tree: pinned.tree,
     async landing() {
       return transaction(landing);
+    },
+    async reviewRange(base: string, head: string) {
+      check(!source && oid(head) === commit, 'review head does not match target main');
+      check(oid(base) !== head, 'empty review range');
+      return transaction(async snapshot => {
+        check(snapshot === initial.snapshot, 'target changed before review');
+        const range = [];
+        let bytes = 0;
+        for (let id = head; id !== base;) {
+          check(range.length < 32, 'review range exceeds 32 commits');
+          const body = commitBody(await verified('commit', id));
+          const identity = landingIdentity(await git(trailerArgs, body.message));
+          check(identity && body.parents.length === 1, 'review requires a linear range of native landings');
+          const parent = body.parents[0];
+          const paths = await git(['diff-tree', '-r', '-z', '--name-only', '--no-renames', '--no-commit-id', parent, body.tree, '--']);
+          check(paths.length > 0 && paths.at(-1) === 0, 'missing review paths');
+          const files = utf8.decode(paths.subarray(0, -1)).split('\0');
+          files.forEach(authorize);
+          const patch = await git(patchArgs(parent, body.tree));
+          bytes += patch.length;
+          check(patch.length > 0 && bytes <= cap, 'empty or oversized review patch');
+          await unchanged(snapshot);
+          range.push({ ...identity, commit: id, files, patch });
+          id = parent;
+        }
+        check(commitBody(await verified('commit', base)).tree !== pinned.tree, 'review has no net changes');
+        await unchanged(snapshot);
+        return range.reverse();
+      });
     },
     async stageRollback(): Promise<string> {
       return transaction(async snapshot => {

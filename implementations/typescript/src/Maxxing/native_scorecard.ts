@@ -5,6 +5,7 @@ import { evidenceDirectory } from './native_failures.ts';
 import type { Landing, LandingHistory } from './native_landings.ts';
 import { isCommitId, isGoalId, isRecord, readEvidenceJournal, readTextFile, type EventRecord } from './native_operator_state.ts';
 import { reviewVerdict } from './native_review.ts';
+import type { TargetSettings } from './native_target.ts';
 
 export type Scorecard = Readonly<{
   from: string; until: string; attempts: number; failedAttempts: number;
@@ -22,17 +23,21 @@ export function scorecardEvents(stateDir: string): EventRecord[] {
   return events;
 }
 
-function passed(folder: string, name: string) {
+function passed(folder: string, name: string, kind: 'check' | 'health', commands?: TargetSettings['checks']) {
   const raw = readLocalState(join(folder, name));
   if (!raw) return false;
   const doc = parseJson(raw);
   return isRecord(doc) && Array.isArray(doc.results) && doc.results.length > 0 &&
-    doc.results.every(r => isRecord(r) && r.passed === true && r.termination === 'exit' && r.exitCode === 0 && r.signal === null);
+    (!commands || doc.results.length === commands.length) &&
+    doc.results.every((r, i) => isRecord(r) && r.passed === true && r.termination === 'exit' && r.exitCode === 0 && r.signal === null &&
+      (!commands || (r.kind === kind && JSON.stringify(r.args) === JSON.stringify(commands[i]))));
 }
 
-function verified(stateDir: string, landing: Landing, events: readonly EventRecord[]) {
+type EvidenceIdentity = Pick<Landing, 'goalId' | 'contractHash' | 'attemptId' | 'commit'>;
+
+export function verifiedLanding(stateDir: string, landing: EvidenceIdentity, events: readonly EventRecord[], settings?: TargetSettings) {
   const { attemptId, contractHash, goalId, commit } = landing;
-  if (!attemptId || !contractHash || !landing.files.length) return false;
+  if (!attemptId || !contractHash) return false;
   const chain = events.filter(e => ['attempt.started', 'check.finished', 'review.finished', 'health.finished',
     'attempt.failed', 'attempt.succeeded', 'goal.landed'].includes(e.kind));
   if (chain.length !== 6 || chain.some(e => e.attemptId !== attemptId || e.contractHash !== contractHash || e.goalId !== goalId) ||
@@ -43,7 +48,7 @@ function verified(stateDir: string, landing: Landing, events: readonly EventReco
       chain[4].kind !== 'attempt.succeeded' || chain[4].outcome !== 'succeeded' || chain[4].commit !== commit ||
       chain[5].kind !== 'goal.landed' || chain[5].outcome !== 'landed' || chain[5].commit !== commit) return false;
   const folder = evidenceDirectory(stateDir, attemptId);
-  if (!folder || !passed(folder, 'gate.json') || !passed(folder, 'health.json')) return false;
+  if (!folder || !passed(folder, 'gate.json', 'check', settings?.checks) || !passed(folder, 'health.json', 'health', settings?.health)) return false;
   const review = readLocalState(join(folder, 'review-retry.json')) ?? readLocalState(join(folder, 'review.json'));
   return review !== undefined && reviewVerdict(review).approved;
 }
@@ -104,7 +109,7 @@ export function loadScorecard(path: string, stateDir: string, history: LandingHi
       requireCard(isCommitId(commit) && !seenCommits.has(commit), 'invalid or duplicate commit');
       const landing = landings.get(commit);
       seenCommits.add(commit);
-      if (!landing?.attemptId || !verified(stateDir, landing, window.attempts.get(landing.attemptId) ?? [])) {
+      if (!landing?.attemptId || !landing.files.length || !verifiedLanding(stateDir, landing, window.attempts.get(landing.attemptId) ?? [])) {
         complete = false;
         continue;
       }

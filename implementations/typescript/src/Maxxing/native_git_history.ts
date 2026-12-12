@@ -43,13 +43,21 @@ export function trailerMatch(block: Buffer, expected: Trailers): boolean {
   });
 }
 
-export function landingContract(block: Buffer): { goal: string; contractHash: string } | undefined {
+export function landingIdentity(block: Buffer) {
   const fields = trailerFields(block);
   for (const key of [...keys, 'Attempt-Id'] as const) {
     const value = unique(fields, key);
     if (value === undefined || !trailerValue(key, value)) return undefined;
   }
-  if (!fields.has('rollback-of')) return { goal: unique(fields, 'Goal-Id')!, contractHash: unique(fields, 'Contract-Hash')! };
+  if (!fields.has('rollback-of')) return {
+    goalId: unique(fields, 'Goal-Id')!, contractHash: unique(fields, 'Contract-Hash')!,
+    ambitionId: unique(fields, 'Ambition-Id')!, attemptId: unique(fields, 'Attempt-Id')!,
+  };
+}
+
+export function landingContract(block: Buffer): { goal: string; contractHash: string } | undefined {
+  const identity = landingIdentity(block);
+  if (identity) return { goal: identity.goalId, contractHash: identity.contractHash };
 }
 
 export async function activeContract(head: string, expected: Trailers, read: (id: string) => Promise<HistoryCommit>): Promise<boolean> {

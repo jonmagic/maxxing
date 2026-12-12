@@ -158,6 +158,18 @@ Before parking a workspace goal for a failed check or rejected review, `run-targ
 
 The offline selfcheck covers workspace isolation and protected-path rejection. The live proof landed a one-line edit inside a 213 KB disposable target file with an unchanged protected file, then replayed at the same commit without credentials. `run` and `run-queue` continue to use patch builders.
 
+### Prepare a local review draft
+
+For a dedicated `run-target` repository, record the approved full `main` commit ID before work begins (`BASE`) and the proposed full `main` commit ID after landing (`HEAD`). Use the same goals directory or queue JSON, state and settings as the run.
+
+```sh
+node --no-addons implementations/typescript/src/Maxxing/main.ts prepare-review BARE_TARGET STATE_DIRECTORY QUEUE_OR_GOALS SETTINGS_JSON BASE HEAD
+```
+
+The command prints a `needs-human` JSON draft with a title, Markdown body, exact revision range and per-commit paths and evidence IDs. It walks up to 32 consecutive local target landings from the current head back to the specified base. Each commit must match the configured or planner-admitted contract, current path rules, recorded diff bytes, check and health commands, independent approval and any required operator approval. Stale heads, merges, rollbacks, missing evidence and empty changes are refused. This inspects prior evidence; it does not rerun commands or independently judge whether the result meets the intended outcome.
+
+Inspect the draft and the actual diff locally. The draft omits raw patches, provider replies and command output, but goal titles and paths can still be private. It never creates a branch, contacts GitHub, opens a PR or grants publication authority. The offline integration fixture uses scripted providers to plan two dependent changes from an empty queue and assemble a draft in a disposable repository with no remote.
+
 ### Sync or draft a goal explicitly
 
 The loop stays local unless you run `pull` or `push`. Sync accepts a canonical local bare repository path or a GitHub HTTPS repository URL. It fetches into a disposable repository, checks the paths touched by incoming commits (even edits later undone), and verifies the new tip's health before moving a ref. Both commands refuse divergence or a change to the destination tip during verification. Push uses normal Git fast-forward rules, never force. For authenticated GitHub sync, use `MAXXING_SYNC_GITHUB_TOKEN` and make `gh` available to Git's credential helper.
