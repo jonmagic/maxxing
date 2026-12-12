@@ -9,10 +9,13 @@ import (
 
 const (
 	version = "maxxing-go 0.1.0\n"
-	usage   = "Usage: maxxing-go --help | --version | selfcheck\n"
+	usage   = "Usage: maxxing-go --help | --version | selfcheck | queue <store> <goal-id> <ambition-id> <contract-hash>\n"
 )
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == "queue" {
+		return goQueueCommand(args, stdout, stderr)
+	}
 	if len(args) == 1 {
 		switch args[0] {
 		case "--version":
@@ -117,6 +120,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 				return 1
 			}
 			return writeOutput(stdout, stderr, "PASS GoQueueReplayDispatchFixture\n")
+		case "--fixture-go-queue-command":
+			if err := goQueueCommandFixture(); err != nil {
+				fmt.Fprintf(stderr, "GoQueueCommandFixture: %v\n", err)
+				return 1
+			}
+			return writeOutput(stdout, stderr, "PASS GoQueueCommandFixture\n")
 		case "--fixture-go-git-land":
 			if err := goGitLandFixture(); err != nil {
 				fmt.Fprintf(stderr, "GoGitLandFixture: %v\n", err)
@@ -138,7 +147,7 @@ func writeOutput(stdout, stderr io.Writer, text string) int {
 }
 
 func selfcheck(stdout, stderr io.Writer) int {
-	const expectedUsage = "Usage: maxxing-go --help | --version | selfcheck\n"
+	const expectedUsage = usage
 	cases := []struct {
 		args   []string
 		status int
@@ -162,6 +171,12 @@ func selfcheck(stdout, stderr io.Writer) int {
 	var out, errOut bytes.Buffer
 	if status := run([]string{"--fixture-go-queue-replay-dispatch"}, &out, &errOut); status != 0 || out.String() != "PASS GoQueueReplayDispatchFixture\n" || errOut.Len() != 0 {
 		fmt.Fprintf(stderr, "selfcheck failed for queue replay dispatch: status=%d stdout=%q stderr=%q\n", status, out.String(), errOut.String())
+		return 1
+	}
+	out.Reset()
+	errOut.Reset()
+	if status := run([]string{"--fixture-go-queue-command"}, &out, &errOut); status != 0 || out.String() != "PASS GoQueueCommandFixture\n" || errOut.Len() != 0 {
+		fmt.Fprintf(stderr, "selfcheck failed for queue command: status=%d stdout=%q stderr=%q\n", status, out.String(), errOut.String())
 		return 1
 	}
 	out.Reset()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -224,6 +225,29 @@ const (
 	goQueueAlreadyLanded   = "already-landed"
 	goQueueDispatchPending = "dispatch-pending"
 )
+
+var queuePin = pinGit
+
+// queueDispatch is the hook for native execution; builder/reviewer wiring is not part of this command yet.
+var queueDispatch = func() error { return nil }
+
+// goQueueCommand handles: queue <store> <goal-id> <ambition-id> <contract-hash>.
+func goQueueCommand(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 5 || args[0] != "queue" || !gitPinTrailerID(args[2]) || !gitPinTrailerID(args[3]) || !gitLowerHex(args[4], 64) {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	p, err := queuePin(args[1])
+	if err == nil {
+		var state string
+		state, err = p.replayDispatch(map[string]string{"Goal-Id": args[2], "Ambition-Id": args[3], "Contract-Hash": args[4]}, queueDispatch)
+		if err == nil {
+			return writeOutput(stdout, stderr, state+"\n")
+		}
+	}
+	fmt.Fprintf(stderr, "queue: %v\n", err)
+	return 1
+}
 
 // replayDispatch consults pinned history before any dispatch: an exact trailer
 // match is already landed, no match dispatches once, and history errors never dispatch.

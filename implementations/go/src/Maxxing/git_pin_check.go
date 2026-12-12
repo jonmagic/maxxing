@@ -494,6 +494,84 @@ func goQueueReplayDispatchFixture() error {
 	return nil
 }
 
+// goQueueCommandFixture drives the production queue command through run with a
+// scripted pinned store and counts dispatches.
+func goQueueCommandFixture() error {
+	oldPin, oldDispatch := queuePin, queueDispatch
+	defer func() { queuePin, queueDispatch = oldPin, oldDispatch }()
+	e := pinCheckExpected()
+	args := []string{"queue", stPath(""), e["Goal-Id"], e["Ambition-Id"], e["Contract-Hash"]}
+	tree := pinCheckObjectOf("tree", nil)
+	big := []int{8387584, 8387584, 8387584, 8387584, 4096, 0}
+	for _, tc := range []struct {
+		label string
+		sizes []int
+		match bool
+		out   string
+		calls int
+		want  string
+	}{
+		{"landed", []int{0}, true, goQueueAlreadyLanded + "\n", 0, ""},
+		{"pending", []int{0}, false, goQueueDispatchPending + "\n", 1, ""},
+		{"history error", big, false, "", 0, "history byte limit"},
+	} {
+		chain := make([]pinCheckObject, len(tc.sizes))
+		var parent []string
+		for i := len(chain) - 1; i >= 0; i-- {
+			chain[i] = pinCheckCommit(tree.id, tc.sizes[i], parent...)
+			parent = []string{chain[i].id}
+		}
+		f := newPinCheck(chain[0].id, pinCheckConfig)
+		queuePin = func(store string) (*pinnedGit, error) { return f.pin(store) }
+		calls := 0
+		queueDispatch = func() error { calls++; return nil }
+		f.planPin(chain[0], tree)
+		f.gate()
+		for i, o := range chain {
+			if tc.want != "" && i == len(chain)-1 {
+				f.object(o)
+				break
+			}
+			var block []byte
+			if tc.match {
+				block = pinCheckTrailers()
+			}
+			f.visit(o, block)
+		}
+		var out, errOut bytes.Buffer
+		status := run(args, &out, &errOut)
+		wantStatus := 0
+		if tc.want != "" {
+			wantStatus = 1
+		}
+		var scriptErr error
+		if tc.want != "" {
+			scriptErr = errors.New(errOut.String())
+		} else if errOut.Len() != 0 {
+			return fmt.Errorf("queue %s: unexpected stderr %q", tc.label, errOut.String())
+		}
+		if err := f.finish("queue "+tc.label, scriptErr, tc.want); err != nil {
+			return err
+		}
+		if status != wantStatus || out.String() != tc.out || calls != tc.calls {
+			return fmt.Errorf("queue %s: status=%d stdout=%q dispatches=%d", tc.label, status, out.String(), calls)
+		}
+	}
+	queuePin = func(string) (*pinnedGit, error) { return nil, errors.New("pin must not run") }
+	queueDispatch = func() error { return errors.New("dispatch must not run") }
+	for _, bad := range [][]string{
+		{"queue"}, args[:4], append(append([]string{}, args...), "extra"),
+		{"queue", args[1], "", args[3], args[4]}, {"queue", args[1], args[2], "bad id", args[4]},
+		{"queue", args[1], args[2], args[3], strings.ToUpper(args[4])}, {"queue", args[1], args[2], args[3], "af"},
+	} {
+		var out, errOut bytes.Buffer
+		if status := run(bad, &out, &errOut); status != 2 || out.Len() != 0 || errOut.String() != usage {
+			return fmt.Errorf("queue arguments %q: status=%d stdout=%q stderr=%q", bad, status, out.String(), errOut.String())
+		}
+	}
+	return nil
+}
+
 func goGitPinFixture() error {
 	for _, check := range []func() error{
 		pinCheckFailures, pinCheckFiles, func() error { return pinCheckBudget(0) },
