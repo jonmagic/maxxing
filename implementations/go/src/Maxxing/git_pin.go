@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -228,8 +229,13 @@ const (
 
 var queuePin = pinGit
 
-// queueDispatch is the hook for native execution; builder/reviewer wiring is not part of this command yet.
-var queueDispatch = func() error { return nil }
+var errQueueDispatchUnimplemented = errors.New("native dispatch is not implemented")
+
+func unimplementedQueueDispatch() error { return errQueueDispatchUnimplemented }
+
+// queueDispatch is the hook for native execution; builder/reviewer wiring is not part of this command yet,
+// so the default fails instead of reporting pending work.
+var queueDispatch = unimplementedQueueDispatch
 
 // goQueueCommand handles: queue <store> <goal-id> <ambition-id> <contract-hash>.
 func goQueueCommand(args []string, stdout, stderr io.Writer) int {

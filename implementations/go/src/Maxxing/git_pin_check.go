@@ -510,10 +510,12 @@ func goQueueCommandFixture() error {
 		out   string
 		calls int
 		want  string
+		dflt  bool
 	}{
-		{"landed", []int{0}, true, goQueueAlreadyLanded + "\n", 0, ""},
-		{"pending", []int{0}, false, goQueueDispatchPending + "\n", 1, ""},
-		{"history error", big, false, "", 0, "history byte limit"},
+		{"landed", []int{0}, true, goQueueAlreadyLanded + "\n", 0, "", false},
+		{"pending", []int{0}, false, goQueueDispatchPending + "\n", 1, "", false},
+		{"history error", big, false, "", 0, "history byte limit", false},
+		{"unimplemented default", []int{0}, false, "", 0, "", true},
 	} {
 		chain := make([]pinCheckObject, len(tc.sizes))
 		var parent []string
@@ -525,6 +527,9 @@ func goQueueCommandFixture() error {
 		queuePin = func(store string) (*pinnedGit, error) { return f.pin(store) }
 		calls := 0
 		queueDispatch = func() error { calls++; return nil }
+		if tc.dflt {
+			queueDispatch = unimplementedQueueDispatch
+		}
 		f.planPin(chain[0], tree)
 		f.gate()
 		for i, o := range chain {
@@ -541,12 +546,16 @@ func goQueueCommandFixture() error {
 		var out, errOut bytes.Buffer
 		status := run(args, &out, &errOut)
 		wantStatus := 0
-		if tc.want != "" {
+		if tc.want != "" || tc.dflt {
 			wantStatus = 1
 		}
 		var scriptErr error
 		if tc.want != "" {
 			scriptErr = errors.New(errOut.String())
+		} else if tc.dflt {
+			if errOut.String() != "queue: "+errQueueDispatchUnimplemented.Error()+"\n" {
+				return fmt.Errorf("queue %s: stderr=%q", tc.label, errOut.String())
+			}
 		} else if errOut.Len() != 0 {
 			return fmt.Errorf("queue %s: unexpected stderr %q", tc.label, errOut.String())
 		}
