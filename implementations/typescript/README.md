@@ -87,7 +87,7 @@ The examples below omit the `node --no-addons implementations/typescript/src/Max
 | `retry STATE ID [--guidance TEXT]` / `dismiss STATE ID [--reason TEXT]` | Retries a parked or dismissed goal with optional builder guidance, or skips the goal without treating it as landed. |
 | `approve STATE ID --attempt ATTEMPT --commit SHA [--note TEXT]` / `reject STATE ID --attempt ATTEMPT --commit SHA [--reason TEXT]` | Decides the exact verified candidate shown in status. Rejecting discards it and keeps feedback private for the next explicit retry. |
 
-`run-target` rechecks pauses, drains and dismissals after Git history inspection, before starting the first builder attempt or a retry. These controls do not cancel a build already in progress.
+The loop checks operator requests again after Git history inspection. An explicit retry can make a goal that failed earlier in the same run eligible before the next planning pass. Only dispatch consumes the request, and unfinished prerequisites still block it. `run-target` also rechecks pauses, drains and dismissals before starting each builder attempt. These controls do not cancel a build already in progress.
 
 `events.jsonl` records dotted events such as `attempt.started`, `attempt.failed`, `goal.landed`, `goal.escalated`, `approval.requested`, and `action.applied`. `active-attempt.json` is the current process heartbeat; the CLI and dashboard show whether that process still exists. `paused.json`, `drain.json`, `retry-requests/`, `dismissed/`, and `approvals/` are local operator requests, not evidence that a command landed. Only Git's `Goal-Id` and `Contract-Hash` trailers establish a landing. Keep the whole state directory private even if you share the dashboard's bounded view.
 

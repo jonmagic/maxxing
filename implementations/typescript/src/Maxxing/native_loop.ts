@@ -448,16 +448,21 @@ export async function runLoop(
 
   let dispatched: string | undefined;
   for (;;) {
-    const boundary = operator?.boundary();
-    if (boundary?.stop) return { line: `wait ${boundary.stop} ${boundary.stop === 'stopped' ? 'signal' : 'resume'}`, status: boundary.stop === 'paused' ? 1 : 0 };
+    const stop = operator?.boundary().stop;
+    if (stop) return { line: `wait ${stop} ${stop === 'stopped' ? 'signal' : 'resume'}`, status: stop === 'paused' ? 1 : 0 };
     const landingTip = planner === undefined ? undefined : await planner.readTip();
     const landed = await io.readLanded(landingTip, known, admitted);
     if (dispatched !== undefined && !landed.has(dispatched)) {
       failGoal(dispatched, new Error('goal did not land on main'));
     }
     dispatched = undefined;
-    const parked = new Set([...Object.keys(failures).filter(id => failures[id].count >= maxAttempts(id) && !boundary?.retries.has(id)),
-      ...failedThisRun, ...(boundary?.dismissed ?? [])]);
+    // Operator requests can arrive during the history scan. A fresh retry also
+    // overrides the same-run failure guard until dispatch consumes the request.
+    const boundary = operator?.boundary();
+    if (boundary?.stop) continue;
+    const parked = new Set([...failedThisRun, ...Object.keys(failures).filter(id => failures[id].count >= maxAttempts(id))]);
+    for (const id of boundary?.retries ?? []) parked.delete(id);
+    for (const id of boundary?.dismissed ?? []) parked.add(id);
     const snapshot = loopSnapshot(scheduled, landed, parked, planner?.objective);
     const action = nextAction(snapshot);
     if (action.kind === 'plan') {

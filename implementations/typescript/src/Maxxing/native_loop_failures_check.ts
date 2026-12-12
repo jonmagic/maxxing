@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { requestGoalRetry } from './native_actions.ts';
 import { openEngineEvents } from './native_events.ts';
 import { openFailureHistory } from './native_failures.ts';
 import { NativeInferenceError } from './native_inference.ts';
-import { parseFailures, recordFailure, runLoop } from './native_loop.ts';
+import { parseFailures, recordFailure, repositoryLoopState, runLoop } from './native_loop.ts';
+import { openOperatorGate } from './native_operator_gate.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
 
@@ -92,6 +94,25 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     assert.equal(record.has('admitted.json'), false);
     await plan(false);
     assert.deepEqual(dispatches, ['first', 'next']);
+
+    const files = repositoryLoopState(state);
+    const operator = openOperatorGate(state, openEngineEvents(state));
+    const attempts: Array<string | undefined> = [];
+    await runLoop([goal('retry-during-scan')], {
+      readLanded() {
+        if (attempts.length === 1) requestGoalRetry(state, 'retry-during-scan', 'Use the corrected input');
+        return new Set();
+      },
+      runGoal(_id, _contract, guidance) {
+        attempts.push(guidance);
+        if (attempts.length > 2) assert.fail('Retry request was reused');
+        throw new Error('Candidate rejected');
+      },
+      reportFailure(_id, error) { assert.match(String(error), /Candidate rejected/); },
+    }, undefined, files, undefined, operator, () => 1);
+    assert.deepEqual(attempts, [undefined, 'Use the corrected input']);
+    assert.equal(operator.boundary().retries.size, 0);
+    assert.equal(parseFailures(files.readFailures())['retry-during-scan'].count, 1);
   } finally {
     rmSync(state, { recursive: true });
   }
