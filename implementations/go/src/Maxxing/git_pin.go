@@ -246,7 +246,7 @@ func goQueueCommand(args []string, stdout, stderr io.Writer) int {
 	p, err := queuePin(args[1])
 	if err == nil {
 		var state string
-		state, err = p.replayDispatch(map[string]string{"Goal-Id": args[2], "Ambition-Id": args[3], "Contract-Hash": args[4]}, queueDispatch)
+		state, err = p.replayDispatch(queueDispatch, map[string]string{"Goal-Id": args[2], "Ambition-Id": args[3], "Contract-Hash": args[4]})
 		if err == nil {
 			return writeOutput(stdout, stderr, state+"\n")
 		}
@@ -256,7 +256,7 @@ func goQueueCommand(args []string, stdout, stderr io.Writer) int {
 }
 
 // goRunQueueCommand handles: run-queue <bare-target> <state-directory> <queue-json>.
-// It selects the first manifest goal and bridges into replay-aware dispatch.
+// It bridges every manifest goal, in order, into replay-aware dispatch.
 func goRunQueueCommand(args []string, stdout, stderr io.Writer) int {
 	if len(args) != 4 || args[0] != "run-queue" || !filepath.IsAbs(args[2]) || strings.ContainsRune(args[2], 0) || args[3] == "" || strings.ContainsRune(args[3], 0) {
 		fmt.Fprint(stderr, usage)
@@ -287,32 +287,38 @@ func runQueueManifest(store, manifestPath string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("queue manifest: %w", err)
 	}
-	goal := manifest.Goals[0]
-	hash, err := behavioralContractHash(goal)
-	if err != nil {
-		return "", err
+	goals := make([]map[string]string, len(manifest.Goals))
+	for i, goal := range manifest.Goals {
+		hash, err := behavioralContractHash(goal)
+		if err != nil {
+			return "", err
+		}
+		goals[i] = map[string]string{"Goal-Id": goal.ID, "Ambition-Id": goal.AmbitionID, "Contract-Hash": hash}
 	}
 	p, err := queuePin(store)
 	if err != nil {
 		return "", err
 	}
-	return p.replayDispatch(map[string]string{"Goal-Id": goal.ID, "Ambition-Id": goal.AmbitionID, "Contract-Hash": hash}, queueDispatch)
+	return p.replayDispatch(queueDispatch, goals...)
 }
 
-// replayDispatch consults pinned history before any dispatch: an exact trailer
-// match is already landed, no match dispatches once, and history errors never dispatch.
-func (p *pinnedGit) replayDispatch(trailers map[string]string, dispatch func() error) (string, error) {
-	landed, err := p.completed(trailers)
-	if err != nil {
-		return "", fmt.Errorf("replay history check: %w", err)
+// replayDispatch consults pinned history in goal order before any dispatch: it reports
+// already-landed only when every goal's trailers match, otherwise it dispatches once
+// for the first pending goal, and history errors never dispatch.
+func (p *pinnedGit) replayDispatch(dispatch func() error, goals ...map[string]string) (string, error) {
+	for _, trailers := range goals {
+		landed, err := p.completed(trailers)
+		if err != nil {
+			return "", fmt.Errorf("replay history check: %w", err)
+		}
+		if !landed {
+			if err := dispatch(); err != nil {
+				return "", err
+			}
+			return goQueueDispatchPending, nil
+		}
 	}
-	if landed {
-		return goQueueAlreadyLanded, nil
-	}
-	if err := dispatch(); err != nil {
-		return "", err
-	}
-	return goQueueDispatchPending, nil
+	return goQueueAlreadyLanded, nil
 }
 
 func (p *pinnedGit) completed(trailers map[string]string) (bool, error) {

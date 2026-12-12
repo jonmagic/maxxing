@@ -479,7 +479,7 @@ func goQueueReplayDispatchFixture() error {
 			f.visit(o, block)
 		}
 		calls := 0
-		state, err := p.replayDispatch(pinCheckExpected(), func() error { calls++; return tc.fail })
+		state, err := p.replayDispatch(func() error { calls++; return tc.fail }, pinCheckExpected())
 		if tc.fail != nil {
 			if err != tc.fail {
 				return fmt.Errorf("%s: error=%v, want exact %v", tc.label, err, tc.fail)
@@ -607,23 +607,27 @@ func goRunQueueFixture() error {
 	if err != nil {
 		return err
 	}
-	goal := manifest.Goals[0]
-	hash, err := behavioralContractHash(goal)
-	if err != nil {
-		return err
+	goalTrailers := make([][]byte, len(manifest.Goals))
+	for i, goal := range manifest.Goals {
+		hash, err := behavioralContractHash(goal)
+		if err != nil {
+			return err
+		}
+		goalTrailers[i] = []byte(fmt.Sprintf("Goal-Id: %s\nAmbition-Id: %s\nContract-Hash: %s\n", goal.ID, goal.AmbitionID, hash))
 	}
-	trailers := []byte(fmt.Sprintf("Goal-Id: %s\nAmbition-Id: %s\nContract-Hash: %s\n", goal.ID, goal.AmbitionID, hash))
 	tree := pinCheckObjectOf("tree", nil)
 	state := filepath.Join(dir, "state")
 	args := []string{"run-queue", stPath(""), state, manifestPath}
 	for _, tc := range []struct {
-		label string
-		match bool
-		out   string
-		errs  string
+		label  string
+		landed []bool // trailers present for each goal, in order
+		checks int    // history scans before the queue decision
+		out    string
+		errs   string
 	}{
-		{"landed", true, goRunQueueLanded(), ""},
-		{"pending", false, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n"},
+		{"landed", []bool{true, true}, 2, goRunQueueLanded(), ""},
+		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n"},
+		{"pending", []bool{false, true}, 1, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n"},
 	} {
 		commit := pinCheckCommit(tree.id, 0)
 		f := newPinCheck(commit.id, pinCheckConfig)
@@ -631,19 +635,21 @@ func goRunQueueFixture() error {
 		calls := 0
 		queueDispatch = func() error { calls++; return unimplementedQueueDispatch() }
 		f.planPin(commit, tree)
-		f.gate()
-		var block []byte
-		if tc.match {
-			block = trailers
+		for i := 0; i < tc.checks; i++ {
+			f.gate()
+			var block []byte
+			if tc.landed[i] {
+				block = goalTrailers[i]
+			}
+			f.visit(commit, block)
 		}
-		f.visit(commit, block)
 		var out, errOut bytes.Buffer
 		status := run(args, &out, &errOut)
 		if err := f.finish("run-queue "+tc.label, nil, ""); err != nil {
 			return err
 		}
 		wantStatus, wantCalls := 0, 0
-		if !tc.match {
+		if tc.errs != "" {
 			wantStatus, wantCalls = 1, 1
 		}
 		if status != wantStatus || out.String() != tc.out || errOut.String() != tc.errs || calls != wantCalls {
