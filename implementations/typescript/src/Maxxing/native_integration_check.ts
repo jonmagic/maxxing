@@ -181,6 +181,9 @@ export async function validateIntegrationFixture(): Promise<void> {
     const plan = attempts.find(row => row.goalId === 'planner');
     const baseline = attempts.find(row => row.goalId === goal.id && row.attemptId !== approval.attemptId);
     assert.ok(plan?.attemptId && baseline?.attemptId);
+    const emptyPlan = readEvents(state, { kind: 'plan.finished' });
+    assert.equal(emptyPlan.length, 1);
+    assert.deepEqual([emptyPlan[0].attemptId, emptyPlan[0].category], [plan.attemptId, 'empty']);
     appendEvent(state, { kind: 'attempt.started', attemptId: 'failed', goalId: 'other', summary: 'Another attempt' });
     const failure = appendEvent(state, { kind: 'attempt.failed', attemptId: 'failed', goalId: 'other', summary: 'Check failed' });
     const cohort = {
@@ -200,6 +203,11 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.equal(measured.verifiedPerUsd, 0.5);
     const history = readLandings(bare);
     const journal = scorecardEvents(state);
+    const legacy = journal.map(e => e.kind === 'plan.finished'
+      ? { ...e, attemptId: undefined, goalId: undefined, contractHash: undefined } : e);
+    assert.equal(loadScorecard(scorecard, state, history, legacy).billedUsd, 2);
+    const unpaired = [...legacy, { ...failure, kind: 'plan.finished', outcome: 'finished', attemptId: undefined, goalId: undefined }];
+    assert.equal(loadScorecard(scorecard, state, history, unpaired).billedUsd, null);
     const withoutReview = journal.filter(e => e.kind !== 'review.finished');
     assert.equal(loadScorecard(scorecard, state, history, withoutReview).verifiedOutcomes, 0);
     const reverted = { ...history, landings: [], rolledBack: [final] };
@@ -289,9 +297,26 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.deepEqual([result, built, reviewed], [0, 2, 2]);
     const head = local('rev-parse', 'main');
     const refs = local('show-ref');
+    const unitsEvents = scorecardEvents(privateState);
+    const unitPlans = unitsEvents.filter(e => e.kind === 'attempt.started' && e.goalId === 'planner');
+    assert.equal(unitPlans.length, 1);
+    const finishes = unitsEvents.filter(e => e.kind === 'plan.finished');
+    assert.equal(finishes.length, 1, 'cooldown must not manufacture a second planner completion');
+    assert.equal(finishes[0].attemptId, unitPlans[0].attemptId);
+    assert.equal(finishes[0].category, 'proposed');
+    const skip = unitsEvents.find(e => e.kind === 'plan.skipped');
+    assert.ok(skip && skip.category === 'cooldown' && !skip.attemptId);
     const journalBefore = readFileSync(join(privateState, stateFiles.events));
     const packet = JSON.parse(cli('prepare-review', target, privateState, manifest, rules, initial, head));
     assert.deepEqual(packet.commits.map((c: { goalId: string }) => c.goalId), ['conversion', 'unit-label']);
+    const starts = unitsEvents.filter(e => e.kind === 'attempt.started');
+    writeJsonAtomic(scorecard, {
+      version: 1, from: starts[0].ts, until: new Date().toISOString(),
+      outcomes: { conversion: packet.commits.map((c: { commit: string }) => c.commit) },
+      billing: { complete: true, usdByAttempt: Object.fromEntries(starts.map(e => [e.attemptId, 1])) },
+    });
+    const unitsScore = loadScorecard(scorecard, privateState, readLandings(target), unitsEvents);
+    assert.equal(unitsScore.verifiedPerUsd, 1 / starts.length, 'a skip must not invalidate an otherwise complete window');
     const restricted = join(root, 'restricted.json');
     writeJsonAtomic(restricted, { ...JSON.parse(readFileSync(rules, 'utf8')), protected: ['units.js'] });
     refused(['prepare-review', target, privateState, manifest, restricted, initial, head], /protected or out-of-scope/);

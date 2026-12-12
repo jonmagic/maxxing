@@ -8,13 +8,15 @@ import { openFailureHistory } from './native_failures.ts';
 import { NativeInferenceError } from './native_inference.ts';
 import { parseFailures, recordFailure, repositoryLoopState, runLoop } from './native_loop.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
+import { readEvents } from './native_operator_state.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
 
 export async function validateLoopFailuresFixture(): Promise<void> {
   const state = mkdtempSync(join(tmpdir(), 'maxxing-planner-evidence-'));
   try {
-    const history = openFailureHistory(state, openEngineEvents(state));
+    const events = openEngineEvents(state);
+    const history = openFailureHistory(state, events);
     const hash = 'a'.repeat(64);
     const attempt = 'b'.repeat(32);
     const folder = join(state, 'evidence', attempt);
@@ -55,9 +57,11 @@ export async function validateLoopFailuresFixture(): Promise<void> {
         },
         now: () => i * 600_000, readFailures: () => '{"broken":{"count":2,"reason":"token=private-key"}}',
         readState: file => record.get(file), writeState: (file, value) => { record.set(file, value); },
-      });
+      }, undefined, { events, history });
     }
     assert.equal(calls, 3);
+    assert.equal(readEvents(state, { kind: 'plan.finished' }).length, 3);
+    assert.equal(readEvents(state, { kind: 'plan.skipped' })[0]?.category, 'empty-pass-limit');
     assert.equal(record.has('admitted.json'), false);
     const held = record.get('proposals.json');
     assert.ok(Array.isArray(held) && held.length === 3 && held.every(entry => entry.reason === 'needs-human'));
@@ -134,12 +138,30 @@ export async function validateLoopFailuresFixture(): Promise<void> {
         return '{"goals":[],"reason":"complete"}';
       },
       now: () => 0,
-    });
+    }, undefined, { events, history });
     assert.equal((await runTarget()).status, 1);
     assert.deepEqual(work, ['core', 'independent']);
     assert.equal(files.readState('planner.json'), undefined);
+    assert.equal(readEvents(state, { kind: 'plan.skipped' }).at(-1)?.category, 'retry-pending');
     assert.equal((await runTarget()).status, 0);
     assert.deepEqual(work, ['core', 'independent', 'core', 'plan']);
+
+    const failPlan = (prepare: boolean) => runLoop([], {
+      readLanded: () => new Set(), runGoal: () => assert.fail('Unexpected dispatch'), reportFailure: () => assert.fail('Not a goal'),
+    }, {
+      ...files, objective: 'Plan work', manifestGoals: [], reviewer: { provider: 'copilot', model: 'fixture', effort: 'low' },
+      readTip: () => 'd'.repeat(40), readObjective: () => 'Plan work', now: () => 600_001,
+      readTree() { if (prepare) throw new Error('Tree unavailable'); return []; },
+      async infer() { throw new Error('Provider unavailable'); },
+    }, undefined, { events, history });
+    const prior = readEvents(state, { kind: 'attempt.started' }).length;
+    await assert.rejects(failPlan(true), /Tree unavailable/);
+    assert.equal(readEvents(state, { kind: 'attempt.started' }).length, prior);
+    assert.equal(readEvents(state, { kind: 'plan.failed' }).length, 1);
+    await assert.rejects(failPlan(false), /Provider unavailable/);
+    const failed = readEvents(state, { kind: 'plan.finished' }).at(-1);
+    assert.ok(failed?.attemptId && failed.outcome === 'failed');
+    assert.equal(failed.attemptId, readEvents(state, { kind: 'attempt.started' }).at(-1)?.attemptId);
   } finally {
     rmSync(state, { recursive: true });
   }

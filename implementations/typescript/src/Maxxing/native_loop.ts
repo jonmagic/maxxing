@@ -300,14 +300,20 @@ export function plannerTreeRequest(landingTip: string): Readonly<{ tree: string;
   return { tree: landingTip, prefix: sourceProfiles.typescript.root };
 }
 
+function skippedPlan(reason: 'cooldown' | 'empty-pass-limit' | 'escalations-pending' | 'retry-pending', events?: EngineEvents) {
+  const line = `plan skipped: ${reason}`;
+  events?.emit({ kind: 'plan.skipped', category: reason, outcome: 'skipped', summary: line });
+  return { line };
+}
+
 async function runPlan(
   planner: PlannerIO, before: PassView, last: PassRecord | null, known: ReadonlySet<string>,
   landed: ReadonlySet<string>, friction: ReturnType<typeof parkedFriction>, pending: readonly unknown[],
-  readTree: () => Promise<PlannerTree>, admitted: ReadonlyMap<string, Fields>,
+  readTree: () => Promise<PlannerTree>, admitted: ReadonlyMap<string, Fields>, events?: EngineEvents,
 ): Promise<{ line: string; batch?: { proposals: readonly unknown[]; record: PassRecord } }> {
-  if (friction.length >= 3) return { line: 'plan skipped: escalations-pending' };
+  if (friction.length >= 3) return skippedPlan('escalations-pending', events);
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: plannerCooldownMs, emptyPassLimit: 3 });
-  if (!decision.allowed) return { line: `plan skipped: ${decision.reason}` };
+  if (!decision.allowed) return skippedPlan(decision.reason, events);
   const { paths, sizes } = await readTree();
   const { target } = planner;
   const scopedPaths = target ? paths.filter(target.scope).sort() : paths;
@@ -487,7 +493,7 @@ export async function runLoop(
       if (planner.target && scheduled.some(({ id, dependsOn }) => failedThisRun.has(id) &&
         Object.hasOwn(failures, id) && failures[id].count < maxAttempts(id) &&
         !landed.has(id) && !boundary?.dismissed.has(id) && dependsOn.every(dep => landed.has(dep)))) {
-        return { line: 'plan skipped: retry-pending', status: 1 };
+        return { ...skippedPlan('retry-pending', resilience?.events), status: 1 };
       }
       const existing = new Set([...known, ...reserved]);
       let plan: Awaited<ReturnType<typeof runPlan>>;
@@ -500,10 +506,13 @@ export async function runLoop(
             attemptId: randomUUID(), attemptNumber: 1, strategy: 'direct', phase: 'planning',
             provider: route.provider, model: route.model, baseCommit: before.landingTip });
           return planner.planInWorkspace ? planner.planInWorkspace(landingTip, prompt) : planner.infer(route, prompt);
-        } }, before, last, existing, landed, friction, pending, readTree, admitted);
-        resilience?.events.emit({ kind: 'plan.finished', outcome: 'finished', summary: 'Planner pass finished' });
+        } }, before, last, existing, landed, friction, pending, readTree, admitted, resilience?.events);
+        activity?.emit({ kind: 'plan.finished', outcome: 'finished', category: plan.batch ? 'proposed' : 'empty',
+          summary: plan.batch ? 'Planner returned proposals' : 'Planner returned no goals' });
       } catch (error) {
-        resilience?.events.emit({ kind: 'plan.finished', outcome: 'failed', category: classifyFailure(error), summary: 'Planner pass failed' });
+        const failure = { outcome: 'failed', category: classifyFailure(error), summary: 'Planner pass failed' };
+        if (activity) activity.emit({ kind: 'plan.finished', ...failure });
+        else resilience?.events.emit({ kind: 'plan.failed', ...failure });
         throw new PlannerPassError(failureReason(error), { cause: error });
       } finally {
         activity?.close();

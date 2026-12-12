@@ -14,7 +14,8 @@ export type EventKind = 'engine.started' | 'engine.paused' | 'engine.resumed' | 
   'approval.requested' | 'approval.decided' | 'approval.cancelled' | 'approval.stale' |
   'attempt.started' | 'attempt.phase' | 'attempt.failed' | 'attempt.succeeded' |
   'check.finished' | 'review.finished' | 'health.finished' | 'goal.landed' | 'goal.parked' |
-  'goal.escalated' | 'goal.improved' | 'rollback.applied' | 'plan.finished' | 'provider.outage' | 'action.applied' |
+  'goal.escalated' | 'goal.improved' | 'rollback.applied' | 'plan.finished' | 'plan.skipped' | 'plan.failed' |
+  'provider.outage' | 'action.applied' |
   'triage.retry' | 'triage.escalate' | 'triage.failed';
 export type EngineEvent = Readonly<{
   kind: EventKind; goalId?: string; contractHash?: string; attemptId?: string; strategy?: Strategy;

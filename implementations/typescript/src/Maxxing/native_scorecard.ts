@@ -61,12 +61,13 @@ function utc(value: unknown): value is string {
 function collectAttempts(events: readonly EventRecord[], start: number, end: number) {
   const attempts = new Map<string, EventRecord[]>();
   let splitAttempt = false, failedAttempts = 0;
-  // The queue is serial. Planner, baseline health and post-failure triage
-  // finish without an attempt ID, unlike the candidate's own verification.
+  // The queue is serial. Legacy planner completions, baseline health and
+  // post-failure triage can lack an attempt ID.
   let current: EventRecord | undefined;
   for (const e of events) {
     const time = Date.parse(e.ts);
     const inside = time >= start && time < end;
+    if (e.kind === 'engine.started') current = undefined;
     if (e.kind === 'attempt.started') {
       current = e;
       if (!inside) continue;
@@ -80,6 +81,11 @@ function collectAttempts(events: readonly EventRecord[], start: number, end: num
       e.goalId === current.goalId && e.contractHash === current.contractHash;
     const id = e.attemptId ?? (implicit ? current?.attemptId : undefined);
     const rows = id ? attempts.get(id) : undefined;
+    if (e.kind === 'plan.finished') {
+      if (inside && (current?.goalId !== 'planner' || current.attemptId !== id ||
+          (e.attemptId && (e.goalId !== 'planner' || e.contractHash !== current.contractHash)))) splitAttempt = true;
+      current = undefined;
+    }
     if (inside !== (rows !== undefined)) splitAttempt = true;
     if (!inside) continue;
     rows?.push(e);

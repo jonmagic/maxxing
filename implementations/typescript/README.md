@@ -97,6 +97,8 @@ The loop checks operator requests again after Git history inspection. An explici
 
 `events.jsonl` records dotted events such as `attempt.started`, `attempt.failed`, `goal.landed`, `goal.escalated`, `approval.requested`, and `action.applied`. `active-attempt.json` is the current process heartbeat; the CLI and dashboard show whether that process still exists. `paused.json`, `drain.json`, `retry-requests/`, `dismissed/`, and `approvals/` are local operator requests, not evidence that a command landed. Only Git's `Goal-Id` and `Contract-Hash` trailers establish a landing. Keep the whole state directory private even if you share the dashboard's bounded view.
 
+`plan.finished` carries the planning attempt ID, including on failure. Its successful categories distinguish `empty` from `proposed`; a proposal is not yet an admission. `plan.skipped` records a cooldown, empty-pass limit, pending escalations or pending retry without creating an attempt. `plan.failed` reports a preparation failure before inference. Neither needs a billing entry. Older journals can contain unlinked completions; the scorecard leaves billing unknown when it cannot match them to a single planner attempt.
+
 ### Verified progress per dollar
 
 Run `story BARE_REPO STATE --scorecard FILE --format json` against a TypeScript event journal. In the scorecard, group commits by independently useful outcome, not by patch count. The operator judges which changes belong together and whether they deliver the behavior. Use full commit hashes and a UTC interval including `from` but excluding `until`. The following example uses synthetic identifiers and prices.
