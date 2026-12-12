@@ -606,8 +606,8 @@ func goRunQueueFixture() error {
 	oldPin, oldDispatch := queuePin, queueDispatch
 	defer func() { queuePin, queueDispatch = oldPin, oldDispatch }()
 	const sample = goSourcePrefix + "sample.go"
-	manifestJSON := `{"openAiCallsPerDay":0,"openAiBuilder":{"provider":"openai","model":"a","effort":"low"},"copilotBuilder":{"provider":"copilot","model":"b","effort":"low"},"copilotReviewer":{"provider":"copilot","model":"c","effort":"high"},"goals":[{"id":"first","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]},{"id":"second","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]}]}`
-	badManifest := []byte(strings.Replace(manifestJSON, `"openAiCallsPerDay":0`, `"openAiCallsPerDay":11`, 1))
+	manifestJSON := `{"openAiCallsPerDay":3,"openAiBuilder":{"provider":"openai","model":"a","effort":"low"},"copilotBuilder":{"provider":"copilot","model":"b","effort":"low"},"copilotReviewer":{"provider":"copilot","model":"c","effort":"high"},"goals":[{"id":"first","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]},{"id":"second","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]}]}`
+	badManifest := []byte(strings.Replace(manifestJSON, `"openAiCallsPerDay":3`, `"openAiCallsPerDay":11`, 1))
 	manifest, err := parseQueueManifest([]byte(manifestJSON))
 	if err != nil {
 		return err
@@ -684,6 +684,11 @@ func goRunQueueFixture() error {
 				if forwardedGoals[0].Trailers[k] != v {
 					return fmt.Errorf("run-queue %s: forwarded %s=%q, want %q", tc.label, k, forwardedGoals[0].Trailers[k], v)
 				}
+			}
+			if rt := forwardedGoals[0].Runtime; rt.OpenAICallsPerDay != 3 || rt.OpenAIBuilder.Model != "a" || rt.CopilotBuilder.Model != "b" ||
+				rt.CopilotReviewer.Model != "c" || rt.CopilotReviewer.Effort != "high" || rt.OpenAIBuilder.Provider != "openai" ||
+				!reflect.DeepEqual(rt, queueRuntime{manifest.OpenAICallsPerDay, manifest.OpenAIBuilder, manifest.CopilotBuilder, manifest.CopilotReviewer}) {
+				return fmt.Errorf("run-queue %s: forwarded runtime %+v", tc.label, rt)
 			}
 			if !reflect.DeepEqual(forwardedGoals[0].Contract, manifest.Goals[tc.pend]) || forwardedGoals[0].Contract.ID != manifest.Goals[tc.pend].ID ||
 				len(forwardedGoals[0].Contract.EditableFiles) != 1 || forwardedGoals[0].Contract.EditableFiles[0] != sample ||

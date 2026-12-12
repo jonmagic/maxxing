@@ -233,9 +233,19 @@ var errQueueDispatchUnimplemented = errors.New("native dispatch is not implement
 
 // queuePendingGoal pairs a goal's identity trailers with its full manifest contract.
 // The single-goal queue command knows only the trailers, so Contract is zero there.
+// Runtime carries the manifest-level execution settings and is zero for the single-goal queue command.
 type queuePendingGoal struct {
 	Trailers map[string]string
 	Contract queueGoal
+	Runtime  queueRuntime
+}
+
+// queueRuntime is the operator-controlled manifest state a dispatcher needs to run a goal.
+type queueRuntime struct {
+	OpenAICallsPerDay int
+	OpenAIBuilder     queueRoute
+	CopilotBuilder    queueRoute
+	CopilotReviewer   queueRoute
 }
 
 func unimplementedQueueDispatch(string, queuePendingGoal) error { return errQueueDispatchUnimplemented }
@@ -301,13 +311,14 @@ func runQueueManifestBytes(store, stateDirectory string, data []byte) (string, e
 	if err != nil {
 		return "", fmt.Errorf("queue manifest: %w", err)
 	}
+	runtime := queueRuntime{manifest.OpenAICallsPerDay, manifest.OpenAIBuilder, manifest.CopilotBuilder, manifest.CopilotReviewer}
 	goals := make([]queuePendingGoal, len(manifest.Goals))
 	for i, goal := range manifest.Goals {
 		hash, err := behavioralContractHash(goal)
 		if err != nil {
 			return "", err
 		}
-		goals[i] = queuePendingGoal{Trailers: map[string]string{"Goal-Id": goal.ID, "Ambition-Id": goal.AmbitionID, "Contract-Hash": hash}, Contract: goal}
+		goals[i] = queuePendingGoal{Trailers: map[string]string{"Goal-Id": goal.ID, "Ambition-Id": goal.AmbitionID, "Contract-Hash": hash}, Contract: goal, Runtime: runtime}
 	}
 	p, err := queuePin(store)
 	if err != nil {
