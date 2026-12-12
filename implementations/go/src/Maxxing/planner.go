@@ -86,7 +86,7 @@ func planPrompt(input planInput) (string, error) {
 // planProposals always enforces source-path shape; when an inventory is supplied, every file must also be listed in it.
 func planProposals(raw string, existingIDs map[string]struct{}, inventory ...string) (planResult, error) {
 	var sourcePaths map[string]struct{}
-	if len(inventory) > 0 {
+	if inventory != nil {
 		sourcePaths = make(map[string]struct{}, len(inventory))
 		for _, p := range inventory {
 			sourcePaths[p] = struct{}{}

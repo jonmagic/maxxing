@@ -234,5 +234,14 @@ func checkPlannerProposals() error {
 			return fmt.Errorf("%s: shape-valid reply without inventory failed: %v", tc.name, err)
 		}
 	}
+	if _, err := planProposals(one, existingIDs, []string{}...); err != errInvalidPlannerReply {
+		return fmt.Errorf("empty inventory: got error %v; want common invalid planner reply error", err)
+	}
+	if got, err := planProposals(one, existingIDs, []string(nil)...); err != nil || !reflect.DeepEqual(got, planResult{Goals: []proposedGoal{first}}) {
+		return fmt.Errorf("nil inventory: got %+v, error %v", got, err)
+	}
+	if got, err := planProposals(`{"goals":[],"reason":"x"}`, existingIDs, []string{}...); err != nil || len(got.Goals) != 0 || got.Reason != "x" {
+		return fmt.Errorf("empty inventory with no goals: got %+v, error %v", got, err)
+	}
 	return nil
 }
