@@ -390,6 +390,7 @@ export async function runLoop(
     const pending: Fields[] = [];
     const reserved = new Set(proposals.flatMap(entry =>
       isRecord(entry) && entry.reason === 'needs-human' && typeof entry.id === 'string' ? [entry.id] : []));
+    const available = new Set(landed);
     const start = scheduled.length;
     let changed = false;
     for (const entry of proposals) {
@@ -409,6 +410,12 @@ export async function runLoop(
           : Object.hasOwn(entry, 'contextFiles') ? boundedProposal(entry, known, (await readTree()).paths) : boundedProposal(entry, known);
       }
       const proposal = bounded && !hasInvalidExpectedOutput(bounded.checks) ? bounded : undefined;
+      const missing = planner.target && proposal?.dependsOn.find(id => !available.has(id));
+      if (missing !== undefined && proposal) {
+        pending.push({ ...entry, reason: 'needs-human', detail: `Dependency not landed or admitted in this batch: ${missing}` });
+        reserved.add(proposal.id);
+        continue;
+      }
       const decision = proposal && decideProposalAdmission(
         proposal, await readTree(), planner.ambitionId ?? 'guide-refresh', planner.regressionChecks ?? [], planner.target,
       );
@@ -425,6 +432,7 @@ export async function runLoop(
       admitted.set(id, contract);
       scheduled.push({ id, dependsOn });
       known.add(id);
+      if (!parked.has(id)) available.add(id);
     }
     const added = scheduled.length > start;
     if (added) {

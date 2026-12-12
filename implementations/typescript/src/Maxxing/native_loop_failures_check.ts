@@ -56,6 +56,42 @@ export async function validateLoopFailuresFixture(): Promise<void> {
       });
     }
     assert.equal(calls, 3);
+    assert.equal(record.has('admitted.json'), false);
+    const held = record.get('proposals.json');
+    assert.ok(Array.isArray(held) && held.length === 3 && held.every(entry => entry.reason === 'needs-human'));
+
+    const landed = new Set(['done']);
+    const dispatches: string[] = [];
+    const proposal = (id: string, dependency: string) => ({ id, dependsOn: [dependency], title: id,
+      whyNow: 'Fixture', acceptance: 'Pass', nonGoals: [], editableFiles: ['file'], contextFiles: [], checks: [] });
+    record.clear();
+    const plan = (blocked: boolean) => runLoop([goal('done'), goal('dismissed'), goal('waiting', 'dismissed')], {
+      readLanded: () => landed,
+      runGoal(id) { dispatches.push(id); landed.add(id); },
+      reportFailure(_id, error) { throw error; },
+    }, {
+      objective: 'Dispatch independent work', reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'low' },
+      manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: true },
+      readTip: () => 'b'.repeat(40), readObjective: () => 'Dispatch independent work',
+      readTree: () => ({ paths: ['file'], sizes: new Map([['file', 42]]) }),
+      async infer(_route, prompt) {
+        const { recentLandings, existingIds } = JSON.parse(prompt);
+        assert.deepEqual(recentLandings, ['done']);
+        assert.ok(existingIds.includes('dismissed'));
+        return JSON.stringify({ goals: blocked
+          ? [proposal('duplicate', 'dismissed'), proposal('indirect', 'waiting')]
+          : [proposal('first', 'done'), proposal('next', 'first')] });
+      },
+      now: () => blocked ? 0 : 600_000, readFailures: () => null, readState: file => record.get(file),
+      writeState: (file, value) => { record.set(file, value); },
+    }, undefined, undefined, {
+      boundary: () => ({ stop: undefined, dismissed: new Set(['dismissed']), retries: new Set<string>() }),
+      retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+    });
+    await plan(true);
+    assert.equal(record.has('admitted.json'), false);
+    await plan(false);
+    assert.deepEqual(dispatches, ['first', 'next']);
   } finally {
     rmSync(state, { recursive: true });
   }
