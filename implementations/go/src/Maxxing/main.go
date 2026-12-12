@@ -178,6 +178,18 @@ func selfcheck(stdout, stderr io.Writer) int {
 		}
 	}
 	var out, errOut bytes.Buffer
+	if status := run([]string{"--fixture-go-command"}, &out, &errOut); status != 0 || out.String() != "PASS GoCommandFixture\n" || errOut.Len() != 0 {
+		fmt.Fprintf(stderr, "selfcheck failed for command: status=%d stdout=%q stderr=%q\n", status, out.String(), errOut.String())
+		return 1
+	}
+	out.Reset()
+	errOut.Reset()
+	if status := run([]string{"--fixture-go-contracts"}, &out, &errOut); status != 0 || out.String() != "PASS GoContractsFixture\n" || errOut.Len() != 0 {
+		fmt.Fprintf(stderr, "selfcheck failed for contracts: status=%d stdout=%q stderr=%q\n", status, out.String(), errOut.String())
+		return 1
+	}
+	out.Reset()
+	errOut.Reset()
 	if status := run([]string{"--fixture-go-queue-replay-dispatch"}, &out, &errOut); status != 0 || out.String() != "PASS GoQueueReplayDispatchFixture\n" || errOut.Len() != 0 {
 		fmt.Fprintf(stderr, "selfcheck failed for queue replay dispatch: status=%d stdout=%q stderr=%q\n", status, out.String(), errOut.String())
 		return 1
