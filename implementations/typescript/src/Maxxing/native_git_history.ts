@@ -36,7 +36,10 @@ function unique(fields: ReturnType<typeof trailerFields>, key: string): string |
 }
 
 export function trailerMatch(block: Buffer, expected: Trailers): boolean {
-  const fields = trailerFields(block);
+  return matches(trailerFields(block), expected);
+}
+
+function matches(fields: ReturnType<typeof trailerFields>, expected: Trailers): boolean {
   return keys.every(key => {
     const value = unique(fields, key);
     return value !== undefined && trailerValue(key, value) && value === expected[key];
@@ -60,11 +63,14 @@ export function landingContract(block: Buffer): { goal: string; contractHash: st
   if (identity) return { goal: identity.goalId, contractHash: identity.contractHash };
 }
 
-export async function activeContract(head: string, expected: Trailers, read: (id: string) => Promise<HistoryCommit>): Promise<boolean> {
+export async function activeContracts(head: string, expected: ReadonlyMap<string, Trailers>,
+  read: (id: string) => Promise<HistoryCommit>): Promise<Set<string>> {
+  const landed = new Set<string>();
+  if (!expected.size) return landed;
   const pending = [head];
   const seen = new Set(pending);
   const undone = new Set<string>();
-  const matches = new Set<string>();
+  const branched = new Map<string, string>();
   let linear = true;
   for (const id of pending) {
     const { parents, tree, trailers } = await read(id);
@@ -76,9 +82,15 @@ export async function activeContract(head: string, expected: Trailers, read: (id
       requireThat(landingContract(landing.trailers) && landing.parents.length === 1 && landing.tree !== tree &&
         (await read(landing.parents[0])).tree === tree, 'Rollback-Of did not restore the landing parent');
       undone.add(culprit);
-    } else if (trailerMatch(trailers, expected) && !undone.has(id)) {
-      if (linear) return true;
-      matches.add(id);
+    } else if (!undone.has(id)) {
+      const goal = unique(fields, 'Goal-Id');
+      const contract = goal && expected.get(goal);
+      if (contract && matches(fields, contract)) {
+        // After a merge another parent may still undo this exact commit.
+        if (linear) landed.add(contract['Goal-Id']);
+        else branched.set(id, contract['Goal-Id']);
+        if (landed.size === expected.size) return landed;
+      }
     }
     if (parents.length > 1) linear = false;
     for (const parent of parents) {
@@ -88,7 +100,8 @@ export async function activeContract(head: string, expected: Trailers, read: (id
       pending.push(parent);
     }
   }
-  return [...matches].some(id => !undone.has(id));
+  for (const [id, goal] of branched) if (!undone.has(id)) landed.add(goal);
+  return landed;
 }
 
 type TreeEntry = { mode: string; id: string };

@@ -37,9 +37,8 @@ export async function readMainLanded(repository: string, goalIds: ReadonlySet<st
     if (code !== 0) throw new Error(`git log failed (${signal ?? code})`);
   });
   const [landed] = await Promise.all([readLandedTrailers(git.stdout, goalIds), exited]);
-  for (const id of landed) {
+  return pinned.completedGoals(Array.from(landed, id => {
     const goal = getContract(id);
-    if (!await pinned.completed({ 'Goal-Id': id, 'Ambition-Id': goal.ambitionId, 'Contract-Hash': contractHash(goal) })) landed.delete(id);
-  }
-  return landed;
+    return { 'Goal-Id': id, 'Ambition-Id': goal.ambitionId, 'Contract-Hash': contractHash(goal) };
+  }));
 }

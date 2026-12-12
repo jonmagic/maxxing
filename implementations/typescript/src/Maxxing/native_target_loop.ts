@@ -92,12 +92,10 @@ export async function runTargetLoop(repository: string, state: string, manifest:
             }
             healthyTip = git.commit;
           }
-          const landed = new Set<string>();
-          for (const id of ids) {
+          return git.completedGoals(Array.from(ids, id => {
             const [goal] = parseTargetQueue(manifestFor(id, admitted.get(id)), settings).goals;
-            if (await git.completed(targetTrailers(goal, source.markdown.get(id)?.contractHash))) landed.add(id);
-          }
-          return landed;
+            return targetTrailers(goal, source.markdown.get(id)?.contractHash);
+          }));
         },
         async runGoal(id, admitted, guidance, finalAttempt) {
           const goalManifest = manifestFor(id, admitted);

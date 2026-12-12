@@ -300,6 +300,19 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.equal(local('remote'), '');
     assert.equal(git('-C', repo, 'rev-parse', 'HEAD'), initial);
     assert.deepEqual(readFileSync(join(privateState, stateFiles.events)), journalBefore);
+
+    const replayManifest = join(root, 'units-replay.json');
+    writeJsonAtomic(replayManifest, { ...JSON.parse(readFileSync(manifest, 'utf8')),
+      goals: JSON.parse(readFileSync(join(privateState, 'admitted.json'), 'utf8')) });
+    const prompts: Array<readonly string[]> = [];
+    const replay = await runTargetLoop(target, join(root, 'units-replay-state'), replayManifest, rules, undefined, async (_, prompt) => {
+      prompts.push(JSON.parse(prompt).recentLandings);
+      return '{"goals":[],"reason":"Both changes are already retained."}';
+    });
+    assert.equal(replay, 0);
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(prompts[0], ['unit-label', 'conversion'], 'the planner sees the newest landing first, not its prerequisite');
+    assert.equal(local('show-ref'), refs);
   } finally {
     stop.abort();
     await running?.catch(() => undefined);

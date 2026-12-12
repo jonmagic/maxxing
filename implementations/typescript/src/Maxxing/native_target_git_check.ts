@@ -7,6 +7,7 @@ import { executable, gitIO, pinTargetGit } from './native_git.ts';
 import type { GitIO } from './native_git.ts';
 import type { TargetSettings } from './native_target.ts';
 import { stageTargetWith } from './native_target_git.ts';
+import { activeContracts, type HistoryCommit } from './native_git_history.ts';
 
 export function targetGitFixturePlan(directory: string): Readonly<{ store: string; initArgs: readonly string[]; cleanupPath: string }> {
   const store = join(directory, 'target.git');
@@ -283,6 +284,9 @@ async function completedHistoryCacheScenario(): Promise<void> {
   // Landed trailers on both tip and ancestor still resolve accurately from cache.
   assert.equal(await pinned.completed(g1), true);
   assert.equal(await pinned.completed(g2), true);
+  assert.deepEqual([...await pinned.completedGoals([g1, missing1, g2])], ['goal-2', 'goal-1']);
+  assert.deepEqual([...await pinned.completedGoals([g1, { ...g2, 'Contract-Hash': g1Hash }])], ['goal-1']);
+  await assert.rejects(pinned.completedGoals([g1, g1]), /duplicate goal/);
   assert.equal(commitReads, 0);
   assert.equal(trailerReads, 0);
 
@@ -330,8 +334,28 @@ async function completedHistoryCacheScenario(): Promise<void> {
   assert.equal(trailerReads, 2);
 }
 
+async function checkRollbackOrder(): Promise<void> {
+  const goal = (id: string) => ({ 'Goal-Id': id, 'Ambition-Id': 'amb', 'Contract-Hash': '1'.repeat(64) });
+  const trailers = (id: string) => b(`Goal-Id: ${id}\nAmbition-Id: amb\nContract-Hash: ${'1'.repeat(64)}\nAttempt-Id: trial\n`);
+  const commits: Record<string, HistoryCommit> = {
+    merge: { parents: ['bad', 'undo'], tree: 'base', trailers: empty },
+    bad: { parents: ['good'], tree: 'broken', trailers: trailers('repaired') },
+    undo: { parents: ['bad'], tree: 'base', trailers: b('Rollback-Of: bad\n') },
+    good: { parents: ['earlier'], tree: 'base', trailers: trailers('other') },
+    earlier: { parents: [], tree: 'old', trailers: trailers('repaired') },
+  };
+  const expected = new Map(['repaired', 'other'].map(id => [id, goal(id)]));
+  const read = async (id: string) => commits[id];
+  assert.deepEqual([...await activeContracts('merge', expected, read)], ['other', 'repaired']);
+  commits.earlier.trailers = empty;
+  assert.deepEqual([...await activeContracts('merge', expected, read)], ['other']);
+  commits.undo.tree = 'unrelated';
+  await assert.rejects(activeContracts('merge', expected, read), /did not restore/);
+}
+
 export async function validateTargetGitFixture(): Promise<void> {
   await scenario(false);
   await completedHistoryCacheScenario();
+  await checkRollbackOrder();
 }
 export async function runTargetGitFixture(): Promise<void> { await scenario(true); }

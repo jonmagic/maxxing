@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runCommand } from './native_command.ts';
 import type { CommandResult } from './native_command.ts';
-import { activeContract, keys, landingContract, landingIdentity, rollbackBlobs, trailerMatch, trailerValue, type HistoryCommit, type Trailers } from './native_git_history.ts';
+import { activeContracts, keys, landingContract, landingIdentity, rollbackBlobs, trailerMatch, trailerValue, type HistoryCommit, type Trailers } from './native_git_history.ts';
 import { isEditableSourcePath, isSourceGuidePath, isSourcePath, sourceProfiles } from './native_profile.ts';
 import type { SourceLanguage } from './native_profile.ts';
 
@@ -415,6 +415,45 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
     await unchanged(snapshot);
     return contract === undefined ? null : { ...contract, tree: pinned.tree, parent: pinned.parents[0] };
   }
+  async function completedGoals(contracts: readonly Trailers[]) {
+    const expected = new Map<string, Trailers>();
+    for (const trailers of contracts) {
+      const copy = { ...trailers };
+      check(keys.every(key => typeof copy[key] === 'string' && trailerValue(key, copy[key])), 'invalid contract trailers');
+      check(!expected.has(copy['Goal-Id']), 'duplicate goal in history lookup');
+      expected.set(copy['Goal-Id'], copy);
+    }
+    return transaction(async snapshot => {
+      if (historySnapshot !== snapshot) {
+        historyCache.clear();
+        historySnapshot = snapshot;
+      }
+      let bytes = 0;
+      const visited = new Set<string>();
+      async function read(id: string): Promise<HistoryCommit> {
+        const cached = historyCache.get(id);
+        if (cached) {
+          if (!visited.has(id)) {
+            check((bytes += cached.bytes) <= aggregate, 'history byte limit');
+            visited.add(id);
+          }
+          return cached.commit;
+        }
+        const body = await verified('commit', id);
+        check((bytes += body.length) <= aggregate, 'history byte limit');
+        const parsed = commitBody(body);
+        await unchanged(snapshot);
+        const result: HistoryCommit = { tree: parsed.tree, parents: parsed.parents, trailers: await git(trailerArgs, parsed.message) };
+        await unchanged(snapshot);
+        visited.add(id);
+        historyCache.set(id, { commit: result, bytes: body.length });
+        return result;
+      }
+      const completed = await activeContracts(commit, expected, read);
+      await unchanged(snapshot);
+      return completed;
+    });
+  }
   return Object.freeze({
     commit,
     tree: pinned.tree,
@@ -487,39 +526,9 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
         return bytes;
       });
     },
+    completedGoals,
     async completed(trailers: Trailers): Promise<boolean> {
-      const expected = { ...trailers };
-      check(keys.every(key => typeof expected[key] === 'string' && trailerValue(key, expected[key])), 'invalid contract trailers');
-      return transaction(async snapshot => {
-        if (historySnapshot !== snapshot) {
-          historyCache.clear();
-          historySnapshot = snapshot;
-        }
-        let bytes = 0;
-        const visited = new Set<string>();
-        async function read(id: string): Promise<HistoryCommit> {
-          const cached = historyCache.get(id);
-          if (cached) {
-            if (!visited.has(id)) {
-              check((bytes += cached.bytes) <= aggregate, 'history byte limit');
-              visited.add(id);
-            }
-            return cached.commit;
-          }
-          const body = await verified('commit', id);
-          check((bytes += body.length) <= aggregate, 'history byte limit');
-          const parsed = commitBody(body);
-          await unchanged(snapshot);
-          const result: HistoryCommit = { tree: parsed.tree, parents: parsed.parents, trailers: await git(trailerArgs, parsed.message) };
-          await unchanged(snapshot);
-          visited.add(id);
-          historyCache.set(id, { commit: result, bytes: body.length });
-          return result;
-        }
-        const completed = await activeContract(commit, expected, read);
-        await unchanged(snapshot);
-        return completed;
-      });
+      return (await completedGoals([trailers])).size === 1;
     },
     async stage(edits: readonly Edit[], indexPath: string): Promise<string> {
       check(edits.length > 0 && edits.length <= 256, 'invalid edit count');

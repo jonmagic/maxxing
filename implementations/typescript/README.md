@@ -144,6 +144,8 @@ Both loops can roll back an unhealthy Maxxing landing at startup or after landin
 
 Use a private state directory for each dedicated target. To inspect multiple runs without sharing provider evidence, pass their bare repository, state directory, and queue manifest to the [dashboard](../../dashboard/README.md).
 
+The planner receives retained goals in Git history order, starting at the pinned tip, rather than in the order they were added to the queue. The steering summary shows the first 20. Older verified goals remain available as prerequisites. The history walk matches goal, ambition and contract hash, and excludes verified rollbacks.
+
 ### Let the builder use workspace tools
 
 Set `"builderMode": "workspace"` in the target settings to use `copilotBuilder` with file tools instead of sending source files in a patch prompt. The default is `"patch"`. Workspace mode can read the disposable checkout, so only use it for repositories you're authorized to send to Copilot. It doesn't give the agent shell, Git, web, or MCP tools. Maxxing collects the changed files, rejects edits outside the goal's `editableFiles`, and runs the same checks, independent review, health check, and ref update as patch mode. Large files don't need to fit in the builder prompt; the resulting diff still needs to fit the review prompt.
