@@ -635,9 +635,9 @@ func goRunQueueFixture() error {
 		retry  bool
 	}{
 		{"landed", []bool{true, true}, 2, goRunQueueLanded(), "", -1, false},
-		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n", 1, false},
-		{"pending", []bool{false, true}, 1, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n", 0, false},
-		{"pending-retry", []bool{false, true}, 1, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n", 0, true},
+		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 1, false},
+		{"pending", []bool{false, true}, 1, "", "run-queue: pending goal id=first ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 0, false},
+		{"pending-retry", []bool{false, true}, 1, "", "run-queue: pending goal id=first ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 0, true},
 	} {
 		caseJSON := manifestJSON
 		if tc.retry {

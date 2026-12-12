@@ -325,7 +325,12 @@ func runQueueManifestBytes(store, stateDirectory string, data []byte) (string, e
 	if err != nil {
 		return "", err
 	}
-	return p.replayDispatch(func(goal queuePendingGoal) error { return queueDispatch(stateDirectory, goal) }, goals...)
+	return p.replayDispatch(func(goal queuePendingGoal) error {
+		if err := queueDispatch(stateDirectory, goal); err != nil {
+			return fmt.Errorf("pending goal id=%s ambitionId=%s: %w", goal.Trailers["Goal-Id"], goal.Trailers["Ambition-Id"], err)
+		}
+		return nil
+	}, goals...)
 }
 
 // replayDispatch consults pinned history in goal order before any dispatch: it reports
