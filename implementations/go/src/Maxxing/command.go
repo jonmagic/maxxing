@@ -108,23 +108,17 @@ func commandInput(input []byte) (*os.File, error) {
 	if len(input) == 0 {
 		return os.Open(os.DevNull)
 	}
-	file, err := os.CreateTemp("", "maxxing-stdin-")
+	r, w, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Remove(file.Name()); err != nil {
-		file.Close()
-		return nil, err
-	}
-	if _, err := file.Write(input); err != nil {
-		file.Close()
-		return nil, err
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		file.Close()
-		return nil, err
-	}
-	return file, nil
+	// Write asynchronously so inputs larger than the pipe buffer cannot block.
+	// The write fails and ends once the read end is closed.
+	go func() {
+		defer w.Close()
+		_, _ = w.Write(input)
+	}()
+	return r, nil
 }
 
 func runCommand(o CommandOptions) (CommandResult, error) {
