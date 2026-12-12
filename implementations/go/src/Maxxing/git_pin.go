@@ -294,6 +294,33 @@ func canonicalAbsPath(path string) bool {
 	return filepath.IsAbs(path) && !strings.ContainsRune(path, 0) && filepath.Clean(path) == path
 }
 
+var queueResolvePath = filepath.EvalSymlinks
+
+func queuePathWithin(path, root string) bool {
+	return path == root || strings.HasPrefix(path, strings.TrimSuffix(root, "/")+"/")
+}
+
+// checkQueueStoragePaths rejects overlapping store/state paths and paths whose physical location differs.
+func checkQueueStoragePaths(store, state string) error {
+	if queuePathWithin(store, state) || queuePathWithin(state, store) {
+		return errors.New("state and store overlap")
+	}
+	if physical, err := queueResolvePath(store); err != nil || physical != store {
+		return errors.New("store path is not canonical")
+	}
+	if physical, err := queueResolvePath(filepath.Dir(state)); err != nil || physical != filepath.Dir(state) {
+		return errors.New("state path is not canonical")
+	}
+	if physical, err := queueResolvePath(state); err == nil {
+		if physical != state {
+			return errors.New("state path is not canonical")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return errors.New("state path is not canonical")
+	}
+	return nil
+}
+
 func runQueueManifest(store, stateDirectory, manifestPath string) (string, error) {
 	file, err := os.Open(manifestPath)
 	if err != nil {
@@ -309,6 +336,9 @@ func runQueueManifest(store, stateDirectory, manifestPath string) (string, error
 
 // runQueueManifestBytes validates manifest bytes and bridges every goal into replay-aware dispatch.
 func runQueueManifestBytes(store, stateDirectory string, data []byte) (string, error) {
+	if err := checkQueueStoragePaths(store, stateDirectory); err != nil {
+		return "", err
+	}
 	if len(data) > maxManifestBytes {
 		return "", fmt.Errorf("queue manifest exceeds %d bytes", maxManifestBytes)
 	}

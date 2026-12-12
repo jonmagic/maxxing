@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"reflect"
 	"strings"
 	"syscall"
@@ -603,8 +604,9 @@ func goQueueCommandFixture() error {
 // goRunQueueFixture drives the production run-queue entrypoint from a manifest file
 // with a scripted pinned store.
 func goRunQueueFixture() error {
-	oldPin, oldDispatch := queuePin, queueDispatch
-	defer func() { queuePin, queueDispatch = oldPin, oldDispatch }()
+	oldPin, oldDispatch, oldResolve := queuePin, queueDispatch, queueResolvePath
+	defer func() { queuePin, queueDispatch, queueResolvePath = oldPin, oldDispatch, oldResolve }()
+	queueResolvePath = func(path string) (string, error) { return path, nil }
 	const sample = goSourcePrefix + "sample.go"
 	manifestJSON := `{"openAiCallsPerDay":3,"openAiBuilder":{"provider":"openai","model":"a","effort":"low"},"copilotBuilder":{"provider":"copilot","model":"b","effort":"low"},"copilotReviewer":{"provider":"copilot","model":"c","effort":"high"},"goals":[{"id":"first","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]},{"id":"second","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]}]}`
 	badManifest := []byte(strings.Replace(manifestJSON, `"openAiCallsPerDay":3`, `"openAiCallsPerDay":11`, 1))
@@ -729,6 +731,32 @@ func goRunQueueFixture() error {
 	} {
 		if result, err := runQueueManifestBytes(args[1], state, data); err == nil || result != "" {
 			return fmt.Errorf("run-queue manifest %s: result=%q err=%v", label, result, err)
+		}
+	}
+	physical := map[string]string{}
+	queueResolvePath = func(path string) (string, error) {
+		if p, ok := physical[path]; ok {
+			if p == "" {
+				return "", os.ErrNotExist
+			}
+			return p, nil
+		}
+		return path, nil
+	}
+	for label, tc := range map[string]struct {
+		store, state string
+		alias        map[string]string
+	}{
+		"state-inside-store": {args[1], args[1] + "/state", nil},
+		"store-inside-state": {args[1], "/", nil},
+		"same":               {args[1], args[1], nil},
+		"store-alias":        {args[1], state, map[string]string{args[1]: "/elsewhere"}},
+		"state-alias":        {args[1], state, map[string]string{state: "/elsewhere"}},
+		"state-parent-alias": {args[1], "/parent/state", map[string]string{"/parent": "/elsewhere"}},
+	} {
+		physical = tc.alias
+		if result, err := runQueueManifestBytes(tc.store, tc.state, []byte(manifestJSON)); err == nil || result != "" {
+			return fmt.Errorf("run-queue storage %s: result=%q err=%v", label, result, err)
 		}
 	}
 	return nil
