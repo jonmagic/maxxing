@@ -445,10 +445,12 @@ func goQueueReplayDispatchFixture() error {
 		state string
 		calls int
 		want  string
+		fail  error
 	}{
-		{"exact landing skips dispatch", []int{0}, true, goQueueAlreadyLanded, 0, ""},
-		{"no landing dispatches once", []int{0}, false, goQueueDispatchPending, 1, ""},
-		{"history limit does not dispatch", big, false, "", 0, "history byte limit"},
+		{"exact landing skips dispatch", []int{0}, true, goQueueAlreadyLanded, 0, "", nil},
+		{"no landing dispatches once", []int{0}, false, goQueueDispatchPending, 1, "", nil},
+		{"history limit does not dispatch", big, false, "", 0, "history byte limit", nil},
+		{"dispatch failure propagates", []int{0}, false, "", 1, "", errors.New("dispatch sentinel")},
 	} {
 		chain := make([]pinCheckObject, len(tc.sizes))
 		var parent []string
@@ -475,7 +477,13 @@ func goQueueReplayDispatchFixture() error {
 			f.visit(o, block)
 		}
 		calls := 0
-		state, err := p.replayDispatch(pinCheckExpected(), func() error { calls++; return nil })
+		state, err := p.replayDispatch(pinCheckExpected(), func() error { calls++; return tc.fail })
+		if tc.fail != nil {
+			if err != tc.fail {
+				return fmt.Errorf("%s: error=%v, want exact %v", tc.label, err, tc.fail)
+			}
+			err = nil
+		}
 		if err := f.finish(tc.label, err, tc.want); err != nil {
 			return err
 		}
