@@ -231,9 +231,10 @@ var queuePin = pinGit
 
 var errQueueDispatchUnimplemented = errors.New("native dispatch is not implemented")
 
-func unimplementedQueueDispatch() error { return errQueueDispatchUnimplemented }
+func unimplementedQueueDispatch(string) error { return errQueueDispatchUnimplemented }
 
-// queueDispatch is the hook for native execution; builder/reviewer wiring is not part of this command yet,
+// queueDispatch is the hook for native execution and receives the validated absolute state directory
+// (empty for the single-goal queue command); builder/reviewer wiring is not part of this command yet,
 // so the default fails instead of reporting pending work.
 var queueDispatch = unimplementedQueueDispatch
 
@@ -246,7 +247,7 @@ func goQueueCommand(args []string, stdout, stderr io.Writer) int {
 	p, err := queuePin(args[1])
 	if err == nil {
 		var state string
-		state, err = p.replayDispatch(queueDispatch, map[string]string{"Goal-Id": args[2], "Ambition-Id": args[3], "Contract-Hash": args[4]})
+		state, err = p.replayDispatch(func() error { return queueDispatch("") }, map[string]string{"Goal-Id": args[2], "Ambition-Id": args[3], "Contract-Hash": args[4]})
 		if err == nil {
 			return writeOutput(stdout, stderr, state+"\n")
 		}
@@ -262,7 +263,7 @@ func goRunQueueCommand(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
-	state, err := runQueueManifest(args[1], args[3])
+	state, err := runQueueManifest(args[1], args[2], args[3])
 	if err != nil {
 		fmt.Fprintf(stderr, "run-queue: %v\n", err)
 		return 1
@@ -270,7 +271,7 @@ func goRunQueueCommand(args []string, stdout, stderr io.Writer) int {
 	return writeOutput(stdout, stderr, state+"\n")
 }
 
-func runQueueManifest(store, manifestPath string) (string, error) {
+func runQueueManifest(store, stateDirectory, manifestPath string) (string, error) {
 	file, err := os.Open(manifestPath)
 	if err != nil {
 		return "", err
@@ -280,11 +281,11 @@ func runQueueManifest(store, manifestPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return runQueueManifestBytes(store, data)
+	return runQueueManifestBytes(store, stateDirectory, data)
 }
 
 // runQueueManifestBytes validates manifest bytes and bridges every goal into replay-aware dispatch.
-func runQueueManifestBytes(store string, data []byte) (string, error) {
+func runQueueManifestBytes(store, stateDirectory string, data []byte) (string, error) {
 	if len(data) > maxManifestBytes {
 		return "", fmt.Errorf("queue manifest exceeds %d bytes", maxManifestBytes)
 	}
@@ -304,7 +305,7 @@ func runQueueManifestBytes(store string, data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return p.replayDispatch(queueDispatch, goals...)
+	return p.replayDispatch(func() error { return queueDispatch(stateDirectory) }, goals...)
 }
 
 // replayDispatch consults pinned history in goal order before any dispatch: it reports
