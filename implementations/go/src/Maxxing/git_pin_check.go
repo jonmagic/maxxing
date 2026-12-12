@@ -691,6 +691,7 @@ func goRunQueueFixture() error {
 	queueDispatch = func(string, map[string]string) error { return errors.New("dispatch must not run") }
 	for _, bad := range [][]string{
 		{"run-queue"}, args[:3], append(append([]string{}, args...), "extra"),
+		{"run-queue", "relative", state, manifestPath}, {"run-queue", args[1] + "\x00", state, manifestPath},
 		{"run-queue", args[1], "relative", manifestPath}, {"run-queue", args[1], state, ""},
 	} {
 		var out, errOut bytes.Buffer
