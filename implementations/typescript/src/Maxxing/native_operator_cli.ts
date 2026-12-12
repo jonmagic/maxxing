@@ -1,5 +1,6 @@
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { stringifyContractJson } from './native_contracts.ts';
+import { singleRootJson } from './native_command.ts';
 import { buildTelemetry, isGoalId, requireDirectory, type EventRecord, type Telemetry } from './native_operator_state.ts';
 
 export function formatTelemetry(telemetry: Telemetry): string {
@@ -59,17 +60,18 @@ export async function dispatchOperator(command: string, args: readonly string[])
     const { buildOperatorStatus, formatOperatorStatus, formatOperatorStatusJson } = await import('./native_status.ts');
     const status = buildOperatorStatus({ target: first, stateDir: second ?? '.maxxing/state', goalsSource: third,
       needsYouLimit: values.json ? Infinity : undefined });
-    console.log(values.json ? formatOperatorStatusJson(status) : formatOperatorStatus(status));
+    console.log(values.json ? singleRootJson(formatOperatorStatusJson(status)) : formatOperatorStatus(status));
     return status.git.error ? 1 : 0;
   } else if (command === 'telemetry') {
     const telemetry = buildTelemetry(first);
-    console.log(values.json ? stringifyContractJson(telemetry, 'telemetry', 2) : formatTelemetry(telemetry));
+    console.log(values.json ? singleRootJson(stringifyContractJson(telemetry, 'telemetry', 2)) : formatTelemetry(telemetry));
   } else if (command === 'story') {
     const { formatStory, loadStory, writeStory } = await import('./native_story.ts');
     const format = value('format') ?? 'md';
     if (format !== 'md' && format !== 'json') throw new Error('--format must be md or json');
     const story = loadStory({ target: first, stateDir: second, goalsSource: third });
-    const output = formatStory(story, format);
+    const rendered = formatStory(story, format);
+    const output = format === 'json' ? singleRootJson(rendered) : rendered;
     const path = value('write');
     if (path === undefined) process.stdout.write(output.endsWith('\n') ? output : `${output}\n`);
     else writeStory(path, output);
@@ -82,7 +84,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
     const limit = Number(rawLimit);
     if (!/^[1-9]\d*$/.test(rawLimit) || !Number.isSafeInteger(limit)) throw new Error('--limit must be a positive integer');
     const kind = value('kind');
-    const onEvent = (event: EventRecord) => console.log(values.pretty ? formatEventLine(event) : stringifyContractJson(event, 'event'));
+    const onEvent = (event: EventRecord) => console.log(values.pretty ? formatEventLine(event) : singleRootJson(stringifyContractJson(event, 'event')));
     for (const event of readEvents(first, { kind, goalId, limit })) onEvent(event);
     if (values.follow) {
       const controller = new AbortController();

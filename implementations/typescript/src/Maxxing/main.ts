@@ -240,7 +240,27 @@ async function main(args: string[]): Promise<number> {
     return watch ? watchRepository(run, state) : run();
   }
   const { dispatch } = await import('./cli.ts');
-  return dispatch(args);
+  if (!args.includes('--json') || args.includes('--follow')) return dispatch(args);
+  const { singleRootJson } = await import('./native_command.ts');
+  const original = process.stdout.write;
+  const chunks: string[] = [];
+  process.stdout.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
+    chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+    const callback = rest.find(item => typeof item === 'function') as (() => void) | undefined;
+    callback?.();
+    return true;
+  }) as typeof process.stdout.write;
+  let code: number;
+  try {
+    code = await dispatch(args);
+  } finally {
+    process.stdout.write = original;
+  }
+  const output = chunks.join('');
+  if (code !== 0 && output.trim() === '') return code;
+  singleRootJson(output);
+  process.stdout.write(output);
+  return code;
 }
 
 if (import.meta.main) {

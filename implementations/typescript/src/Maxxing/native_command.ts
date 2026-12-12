@@ -33,6 +33,17 @@ type WorkspaceProgress = Readonly<{
   windowMs: number;
 }>;
 
+// Single guard for JSON-contract output: exactly one non-empty root JSON value.
+export function singleRootJson(output: string): string {
+  if (output.trim() === '') throw new Error('Invalid native contract: expected exactly one root JSON value, got empty output');
+  try {
+    JSON.parse(output);
+  } catch {
+    throw new Error('Invalid native contract: expected exactly one root JSON value');
+  }
+  return output;
+}
+
 function rejectProxy(value: unknown): void {
   if (types.isProxy(value)) throw new TypeError('Command arguments cannot be proxies');
 }
