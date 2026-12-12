@@ -113,6 +113,33 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     assert.deepEqual(attempts, [undefined, 'Use the corrected input']);
     assert.equal(operator.boundary().retries.size, 0);
     assert.equal(parseFailures(files.readFailures())['retry-during-scan'].count, 1);
+
+    const ready = [goal('core'), goal('independent')];
+    const completed = new Set<string>();
+    const work: string[] = [];
+    const runTarget = () => runLoop(ready, {
+      readLanded: () => completed,
+      runGoal(id) {
+        work.push(id);
+        if (work.length === 1) throw new Error('Candidate rejected');
+        completed.add(id);
+      },
+      reportFailure(_id, error) { assert.match(String(error), /Candidate rejected/); },
+    }, {
+      ...files, objective: 'Finish the queue', reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'low' },
+      manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: true },
+      readTip: () => 'c'.repeat(40), readObjective: () => 'Finish the queue', readTree: () => [],
+      async infer() {
+        work.push('plan');
+        return '{"goals":[],"reason":"complete"}';
+      },
+      now: () => 0,
+    });
+    assert.equal((await runTarget()).status, 1);
+    assert.deepEqual(work, ['core', 'independent']);
+    assert.equal(files.readState('planner.json'), undefined);
+    assert.equal((await runTarget()).status, 0);
+    assert.deepEqual(work, ['core', 'independent', 'core', 'plan']);
   } finally {
     rmSync(state, { recursive: true });
   }

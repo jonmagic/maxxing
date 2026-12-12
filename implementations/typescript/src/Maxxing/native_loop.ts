@@ -482,6 +482,13 @@ export async function runLoop(
         });
       const { pending, added, reserved } = await admitProposals(planner, saved, current ? last : null, readTree, landed, parked);
       if (added) continue;
+      // New proposals can otherwise keep this pass alive indefinitely while
+      // failedThisRun prevents an ordinary retry until the next pass.
+      if (planner.target && scheduled.some(({ id, dependsOn }) => failedThisRun.has(id) &&
+        Object.hasOwn(failures, id) && failures[id].count < maxAttempts(id) &&
+        !landed.has(id) && !boundary?.dismissed.has(id) && dependsOn.every(dep => landed.has(dep)))) {
+        return { line: 'plan skipped: retry-pending', status: 1 };
+      }
       const existing = new Set([...known, ...reserved]);
       let plan: Awaited<ReturnType<typeof runPlan>>;
       let activity: ReturnType<EngineEvents['begin']> | undefined;
