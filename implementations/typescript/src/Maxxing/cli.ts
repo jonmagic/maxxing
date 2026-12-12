@@ -229,7 +229,7 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
       console.error(usage);
       return 2;
     }
-    return import('./native_doctor.ts').then(({ runGuardrails, formatGuardrails, formatGuardrailsJson }) => {
+    return import('./native_guardrails.ts').then(({ runGuardrails, formatGuardrails, formatGuardrailsJson }) => {
       const report = runGuardrails(rest[0]);
       console.log(json ? formatGuardrailsJson(report) : formatGuardrails(report));
       return report.ok ? 0 : 1;
