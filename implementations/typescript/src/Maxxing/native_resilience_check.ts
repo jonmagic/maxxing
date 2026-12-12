@@ -10,6 +10,10 @@ import { runLoop } from './native_loop.ts';
 import { buildTriagePrompt, canRunTriage, parseTriageReply } from './native_triage.ts';
 import { detectLandedReversal, validateAllowReversalGlobs, type LandedCommitSnapshot } from './native_reversal.ts';
 
+import { applyReviewerBaseline, compareReviewerBaseline, corpusHash, evaluateReviewerCorpus, formatEvalReport,
+  formatEvalReportJson, starterReviewerCorpus } from './native_eval_reviewer.ts';
+import { reviewVerdict } from './native_review.ts';
+
 function validateReversalGuard(): void {
   const live: LandedCommitSnapshot[] = [
     { commit: 'c1', goalId: 'g1', files: [
@@ -87,9 +91,36 @@ function validateTriage(): void {
   }
 }
 
+function validateReviewerEval(): void {
+  assert.ok(starterReviewerCorpus.length >= 6);
+  assert.equal(corpusHash(starterReviewerCorpus), corpusHash(starterReviewerCorpus.map(item => ({ raw: item.raw, label: item.label, id: item.id }))));
+  assert.match(corpusHash(starterReviewerCorpus), /^[0-9a-f]{64}$/);
+  const report = evaluateReviewerCorpus(starterReviewerCorpus);
+  assert.equal(report.ok, true);
+  assert.equal(report.mismatches, 0);
+  assert.equal(report.matched, report.total);
+  const flawed = evaluateReviewerCorpus(starterReviewerCorpus, item =>
+    item.id === 'reject-fenced' ? 'approve' : item.id === 'accept-clean' ? 'reject' : reviewVerdict(item.raw).approved ? 'approve' : 'reject');
+  assert.equal(flawed.ok, false);
+  assert.equal(flawed.falseAccepts, 1);
+  assert.equal(flawed.falseRejects, 1);
+  assert.equal(flawed.mismatches, 2);
+  assert.deepEqual(compareReviewerBaseline(report, report), { corpusMatched: true, deltaMatched: 0, regressed: false });
+  assert.equal(applyReviewerBaseline(report, report).ok, true);
+  const regressed = applyReviewerBaseline(flawed, report);
+  assert.deepEqual(regressed.baselineComparison, { corpusMatched: true, deltaMatched: -2, regressed: true });
+  assert.equal(regressed.ok, false);
+  const changed = applyReviewerBaseline(report, { corpusHash: 'f'.repeat(64), matched: report.matched });
+  assert.equal(changed.baselineComparison?.corpusMatched, false);
+  assert.equal(changed.ok, false);
+  assert.deepEqual(JSON.parse(formatEvalReportJson(report)), report);
+  assert.match(formatEvalReport(flawed), /MISMATCH reject-fenced/);
+}
+
 export async function validateResilienceFixture(): Promise<void> {
   validateReversalGuard();
   validateTriage();
+  validateReviewerEval();
   const root = mkdtempSync(join(tmpdir(), 'maxxing-resilience-'));
   const events = openEngineEvents(root);
   const history = openFailureHistory(root, events);

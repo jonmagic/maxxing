@@ -15,7 +15,8 @@ const usage = `Usage: maxxing-typescript --help | --version | selfcheck
   pull BARE_REPO STATE SETTINGS REMOTE | push BARE_REPO STATE SETTINGS REMOTE
   intake OWNER/REPO ISSUE SETTINGS EDITABLE_PATH...
   doctor [BARE_REPO] [--json]
-  guardrails [REPO] [--json]`;
+  guardrails [REPO] [--json]
+  eval-reviewer [--baseline FILE] [--json]`;
 
 const operatorFixtures = {
   'markdown-goals': async () => (await import('./native_markdown_goals_check.ts')).validateMarkdownGoalsFixture(),
@@ -232,6 +233,34 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
     return import('./native_guardrails.ts').then(({ runGuardrails, formatGuardrails, formatGuardrailsJson }) => {
       const report = runGuardrails(rest[0]);
       console.log(json ? formatGuardrailsJson(report) : formatGuardrails(report));
+      return report.ok ? 0 : 1;
+    });
+  }
+  if (command === 'eval-reviewer') {
+    let json = false;
+    let baselineFile: string | undefined;
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === '--json' && !json) json = true;
+      else if (args[i] === '--baseline' && baselineFile === undefined && i + 1 < args.length && !args[i + 1].startsWith('--')) baselineFile = args[++i];
+      else {
+        console.error(usage);
+        return 2;
+      }
+    }
+    return import('./native_eval_reviewer.ts').then(async mod => {
+      let report = mod.evaluateReviewerCorpus(mod.starterReviewerCorpus);
+      if (baselineFile !== undefined) {
+        try {
+          const { readFileSync } = await import('node:fs');
+          const baseline = JSON.parse(readFileSync(baselineFile, 'utf8'));
+          if (typeof baseline?.corpusHash !== 'string' || !Number.isInteger(baseline.matched)) throw new Error('invalid baseline');
+          report = mod.applyReviewerBaseline(report, baseline);
+        } catch {
+          console.error(`Invalid baseline file: ${baselineFile}`);
+          return 2;
+        }
+      }
+      console.log(json ? mod.formatEvalReportJson(report) : mod.formatEvalReport(report));
       return report.ok ? 0 : 1;
     });
   }
