@@ -178,6 +178,30 @@ export async function validateLoopPlannerFixture(): Promise<void> {
   ]);
   const last = (emptyPasses: number): PassRecord => ({ ...view, finishedAt: 1000, emptyPasses });
   const wake = 601000;
+  for (const workspace of [false, true]) {
+    const state = new Map<string, unknown>();
+    const landed = new Set<string>();
+    let calls = 0;
+    const run = (now: number) => runLoop([], {
+      readLanded: () => landed,
+      runGoal(id) { landed.add(id); },
+      reportFailure(_id, error) { throw error; },
+    }, {
+      objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace },
+      readTip: () => view.landingTip, readObjective: () => objective,
+      readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 180_000]]) }),
+      async infer(_route, prompt) {
+        assert.equal(prompt.includes('40000-byte'), !workspace);
+        return JSON.stringify({ goals: [{ ...first, id: `large-${++calls}`, dependsOn: [], editableFiles: [readOnly], contextFiles: [], checks: [] }] });
+      },
+      now: () => now, readFailures: () => null, readState: file => state.get(file),
+      writeState(file, value) { state.set(file, value); },
+    });
+    for (let i = 0; i < 4; i++) await run(i * wake);
+    assert.equal(calls, workspace ? 4 : 3);
+    assert.equal(landed.size, workspace ? 4 : 0);
+    assert.equal((state.get('proposals.json') as unknown[]).length, workspace ? 0 : 3);
+  }
   const cases: {
     name: string;
     last?: PassRecord;
@@ -212,7 +236,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     ] as const).map(([name, outputs, admit]) => {
       const item = { ...first, checks: outputs.map((expectedOutput, i) => ({ ...first.checks[i], expectedOutput })) };
       return {
-        name, raw: JSON.stringify({ goals: [item] }), emptyPasses: 0,
+        name, raw: JSON.stringify({ goals: [item] }), emptyPasses: admit ? 0 : 1,
         ...(admit ? { admitted: [item], line: 'plan skipped: cooldown' }
           : { pending: [item], line: 'planned 1 proposals' }),
       };
@@ -224,7 +248,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       [contextProposal, 39998, null],
     ] as const).map(([item, editableBytes, budgetReason]) => ({
       name: `${editableBytes} editable bytes and ${item.contextFiles?.length ?? 0} context bytes`,
-      raw: JSON.stringify({ goals: [item] }), budgetReason, emptyPasses: 0,
+      raw: JSON.stringify({ goals: [item] }), budgetReason, emptyPasses: budgetReason === null ? 0 : 1,
       tree: {
         paths: [...budgetFiles, ...contextFiles, ...filler],
         sizes: new Map<string, number>([
@@ -249,12 +273,12 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     {
       name: 'unknown dependency alone needs a human; nothing dispatches',
       raw: JSON.stringify({ goals: [missingDep] }),
-      pending: [missingDep], emptyPasses: 0, line: 'planned 1 proposals',
+      pending: [missingDep], emptyPasses: 1, line: 'planned 1 proposals',
     },
     {
       name: 'protected path and its dependent need a human; nothing dispatches',
       raw: JSON.stringify({ goals: [protectedPath, second] }),
-      pending: [protectedPath, second], emptyPasses: 0, line: 'planned 2 proposals',
+      last: last(2), pending: [protectedPath, second], emptyPasses: 3, line: 'planned 2 proposals',
     },
     {
       name: 'an unclassified saved protected proposal needs a human',
@@ -318,7 +342,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     {
       name: 'pending human review does not satisfy a dependency for admission',
       prior: [needsHuman(protectedPath)],
-      raw: JSON.stringify({ goals: [second] }), pending: [second], emptyPasses: 0, line: 'planned 1 proposals',
+      raw: JSON.stringify({ goals: [second] }), pending: [second], emptyPasses: 1, line: 'planned 1 proposals',
     },
     { name: 'cooldown skips', last: last(2), now: wake - 1, line: 'plan skipped: cooldown' },
     { name: 'three empty passes skip after cooldown', last: last(3), line: 'plan skipped: empty-pass-limit' },
@@ -523,7 +547,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       'failures.json', 'failures.json',
       ...(recovered ? ['admitted.json', 'proposals.json'] : test.recovery ? ['proposals.json'] : []),
       ...(proposed
-        ? ['proposals.json', 'planner.json', ...(newAdmission ? ['admitted.json'] : []), 'proposals.json']
+        ? ['proposals.json', 'planner.json', ...(newAdmission ? ['admitted.json', 'planner.json'] : []), 'proposals.json']
         : passed ? ['planner.json'] : []),
     ], test.name);
     assert.deepEqual(state.get('planner.json'), passed

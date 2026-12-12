@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { readLocalState, writeAtomic, type AttemptEvents, type EngineEvents, type Strategy } from './native_events.ts';
+import { readLocalState, sanitizeSummary, writeAtomic, type AttemptEvents, type EngineEvents, type Strategy } from './native_events.ts';
 
 const uncounted = ['provider-outage', 'rate-limit', 'network', 'budget-exhausted', 'interrupted',
   'fenced', 'superseded', 'unverified-base'] as const;
@@ -106,6 +106,36 @@ function privateDirectory(path: string) {
   return path;
 }
 
+function planningEvidence(stateDir: string, row: AttemptRecord) {
+  const { attempt, category, signature } = row;
+  const summary = { attempt, category, signature };
+  if (!/^[a-f0-9]{32}$/.test(attempt)) return summary;
+  const root = join(stateDir, 'evidence');
+  const folder = join(root, attempt);
+  for (const directory of [root, folder]) {
+    const stat = lstatSync(directory, { throwIfNoEntry: false });
+    if (!stat) return summary;
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error('Unsafe attempt evidence directory');
+  }
+  const reply = readLocalState(join(folder, 'builder-reply.txt'));
+  if (reply !== undefined) {
+    const tools = [...reply.matchAll(/<invoke\s+name=["'](glob|grep|bash|view|edit|create|apply_patch)["']/g)];
+    return { ...summary, stage: 'builder reply rejected before checks', capturedBytes: Buffer.byteLength(reply),
+      shape: tools.length ? 'tool invocation in patch reply' : 'invalid edit proposal',
+      tools: [...new Set(tools.map(match => match[1]))] };
+  }
+  const gate = readLocalState(join(folder, 'gate.json'));
+  if (!gate) return summary;
+  const results: unknown = JSON.parse(gate).results;
+  if (!Array.isArray(results)) throw new Error('Invalid gate evidence');
+  const failed = results.find(result => result.passed === false);
+  const tail = (stream: string) => sanitizeSummary(Buffer.from(stream, 'base64').toString('utf8'), 'tail');
+  return { ...summary, gate: failed ? { termination: failed.termination, exitCode: failed.exitCode,
+    stdout: tail(failed.stdout), stderr: tail(failed.stderr) } : 'passed' };
+}
+
+export type PlanningEvidence = readonly ReturnType<typeof planningEvidence>[];
+
 export function openFailureHistory(stateDir: string, events: EngineEvents) {
   const ledger = join(stateDir, 'attempt-history.json');
   const load = (): Record<string, { goalId: string; history: History }> => JSON.parse(readLocalState(ledger) ?? '{}');
@@ -113,6 +143,10 @@ export function openFailureHistory(stateDir: string, events: EngineEvents) {
   return {
     read(contractHash: string): History {
       return load()[contractHash]?.history ?? { attempts: [] };
+    },
+    evidence(contractHash: string) {
+      const history = load()[contractHash]?.history;
+      return history?.attempts.filter(row => row.outcome === 'failed').slice(-2).map(row => planningEvidence(stateDir, row));
     },
     record(goalId: string, contractHash: string, row: AttemptRecord, diagnostics?: string) {
       const records = load();

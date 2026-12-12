@@ -125,8 +125,8 @@ export function validatePlannerPassFixture(): void {
     [stale, 0, 1],
     [invalid, 1, 2],
     [empty, 1, 2],
-    [proposedOne, 0, 0],
-    [proposedTwo, 0, 0],
+    [proposedOne, 1, 2],
+    [proposedTwo, 1, 2],
   ] as const) {
     for (const [prior, emptyPasses] of [
       [null, resetCount], [last, carriedCount],

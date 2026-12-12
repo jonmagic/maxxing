@@ -57,6 +57,7 @@ export function settlePass(before: PassView, after: PassView, raw: string, exist
 export function recordPass(last: PassRecord | null, before: PassView, outcome: PassOutcome, now: number): PassRecord {
   if (!nonnegative(now) || (last !== null && !nonnegative(last.emptyPasses))) invalidInput();
   const carried = last !== null && matches(last, before) ? last.emptyPasses : 0;
-  const emptyPasses = outcome.kind === 'proposed' ? 0 : outcome.kind === 'stale' ? carried : carried + 1;
+  // A proposal is not progress until admission makes work runnable.
+  const emptyPasses = outcome.kind === 'stale' ? carried : carried + 1;
   return { ambitionHash: before.ambitionHash, landingTip: before.landingTip, finishedAt: now, emptyPasses };
 }

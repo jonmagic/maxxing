@@ -179,6 +179,27 @@ const passive = new Set(['session.info', 'session.indexed_search', 'instruction.
   'assistant.turn_start', 'model.call_start', 'model.call_finished', 'model.call_final_result',
   'assistant.turn_end', 'session.usage_checkpoint', 'assistant.idle']);
 
+// Workspace planning permits intermediate tool turns, unlike tool-free review.
+export function workspacePlanAnswer(bytes: Buffer, model: string): string {
+  const log = events(bytes);
+  const result = log.pop();
+  requireReply(result?.type === 'result' && result.exitCode === 0);
+  let answer: string | undefined;
+  for (const event of log) {
+    requireReply(event.type !== 'result' && event.type !== 'session.error');
+    if (event.type !== 'assistant.message') continue;
+    const data = record(event.data);
+    requireReply(answer === undefined && data.model === model);
+    if (data.phase === 'commentary' || Array.isArray(data.toolRequests) && data.toolRequests.length) continue;
+    if (data.phase === undefined && data.content === '') continue;
+    requireReply((data.phase === 'final' || data.phase === 'final_answer' || data.phase === undefined) &&
+      empty(data.toolRequests) && nonblank(data.content));
+    answer = data.content;
+  }
+  requireReply(answer !== undefined);
+  return answer;
+}
+
 function copilotAnswer(bytes: Buffer, model: string): string {
   const inexactIntegers = new WeakSet<object>();
   // Check the original decimal before rounding can hide a fractional part.
@@ -513,6 +534,13 @@ export async function validateInferenceFixture(): Promise<void> {
     reasoningText: 'not an answer', reasoningBlocks: [{ type: 'text', text: 'not an answer' }] };
   const reasoning = event('assistant.reasoning', { model, content: 'not an answer', reasoningId: 'r', rte: false });
   const result = { type: 'result', timestamp, sessionId: 'fixture', exitCode: 0, usage: {} };
+  const planning = [event('assistant.message', { ...message, phase: 'commentary', content: 'Reading source' }),
+    event('assistant.message', { ...message, toolRequests: [{ name: 'view' }] }),
+    event('tool.execution_complete', { content: 'not the plan' }), event('assistant.message', message)];
+  assert.equal(workspacePlanAnswer(jsonl([...planning, result]), model), 'answer');
+  assert.throws(() => workspacePlanAnswer(jsonl(planning), model));
+  assert.throws(() => workspacePlanAnswer(jsonl([...planning, planning.at(-1), result]), model));
+  assert.throws(() => workspacePlanAnswer(jsonl([...planning, { ...result, exitCode: 1 }]), model));
   const log: RecordValue[] = [
     event('session.start', { selectedModel: model, reasoningEffort: 'low', version: 1, producer: 'copilot',
       copilotVersion: '1', startTime: timestamp, contextTier: 'default', autoTier: false, sessionLimits: {},

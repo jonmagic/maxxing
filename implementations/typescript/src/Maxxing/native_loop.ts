@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { goalHash, parseJson, parseQueue, type Goal as GoalContract } from './native_contracts.ts';
-import type { EngineEvents } from './native_events.ts';
-import { boundDiagnostic, classifyFailure, EngineFailure, failureMessage, isCounted, type openFailureHistory } from './native_failures.ts';
+import { sanitizeSummary, type EngineEvents } from './native_events.ts';
+import { boundDiagnostic, classifyFailure, EngineFailure, failureMessage, isCounted, type openFailureHistory, type PlanningEvidence } from './native_failures.ts';
 import { executable, pinGit } from './native_git.ts';
 import { readGoalSource } from './native_goal_source.ts';
 import { runInference } from './native_inference.ts';
@@ -45,7 +45,9 @@ export type PlannerIO = StateIO & {
   reviewer: Parameters<typeof runInference>[0];
   manifestGoals: readonly GoalContract[];
   regressionChecks?: GoalContract['checks'];
-  target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[] };
+  target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[]; workspace?: boolean };
+  evidence?(id: string, admitted?: Fields): PlanningEvidence | undefined;
+  planInWorkspace?(tip: string, prompt: string): Promise<string>;
   steering?: Steering;
   readTip(): string | Promise<string>;
   readTree(request: ReturnType<typeof plannerTreeRequest>): PlannerTreeResult | Promise<PlannerTreeResult>;
@@ -55,7 +57,7 @@ export type PlannerIO = StateIO & {
 };
 type LoopIO = {
   readLanded(landingTip: string | undefined, goalIds: ReadonlySet<string>, admitted: ReadonlyMap<string, Fields>): ReadonlySet<string> | Promise<ReadonlySet<string>>;
-  runGoal(id: string, admitted?: Fields, guidance?: string): void | Promise<void>;
+  runGoal(id: string, admitted?: Fields, guidance?: string, finalAttempt?: boolean): void | Promise<void>;
   reportFailure(id: string, error: unknown): void;
 };
 
@@ -240,7 +242,7 @@ function decideProposalAdmission(
   for (const path of combinedPaths) {
     if (!sizes.has(path) && paths.includes(path)) throw new Error(`Missing landing-tip byte count for ${path}`);
   }
-  const budgetReason = editableBudgetReason(combinedPaths, sizes);
+  const budgetReason = target?.workspace ? null : editableBudgetReason(combinedPaths, sizes);
   if (budgetReason !== null) return { contract: null, budgetReason };
   const body = `Acceptance: ${acceptance}\n\nNon-goals:\n${nonGoals.map(item => `- ${item}`).join('\n')}\n\nWhy now: ${whyNow}`;
   return {
@@ -301,8 +303,8 @@ export function plannerTreeRequest(landingTip: string): Readonly<{ tree: string;
 async function runPlan(
   planner: PlannerIO, before: PassView, last: PassRecord | null, known: ReadonlySet<string>,
   landed: ReadonlySet<string>, friction: ReturnType<typeof parkedFriction>, pending: readonly unknown[],
-  readTree: () => Promise<PlannerTree>,
-): Promise<{ line: string; proposals?: readonly unknown[] }> {
+  readTree: () => Promise<PlannerTree>, admitted: ReadonlyMap<string, Fields>,
+): Promise<{ line: string; batch?: { proposals: readonly unknown[]; record: PassRecord } }> {
   if (friction.length >= 3) return { line: 'plan skipped: escalations-pending' };
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: plannerCooldownMs, emptyPassLimit: 3 });
   if (!decision.allowed) return { line: `plan skipped: ${decision.reason}` };
@@ -311,11 +313,20 @@ async function runPlan(
   const scopedPaths = target ? paths.filter(target.scope).sort() : paths;
   const data = target ? { sourcePaths: scopedPaths } : plannerPromptData(paths, planner.manifestGoals);
   const regressionChecks = planner.regressionChecks ?? [];
+  const evidence = planner.evidence;
+  if (evidence) {
+    friction = friction.map(({ id, reason }) => ({
+      id, reason: sanitizeSummary(reason), evidence: evidence(id, admitted.get(id)),
+    }));
+  }
   const raw = await planner.infer(planner.reviewer, planPrompt({
     objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction,
     steering: planner.steering && buildPlannerSteeringBlock(planner.steering, { recentLandings: [...landed], friction }).text,
     ...data,
-    ...(target ? { targetChecks: target.checks } : regressionChecks.length
+    ...(target ? { targetChecks: target.checks, workspace: target.workspace,
+      held: pending.slice(-6).flatMap(item => isRecord(item) && typeof item.id === 'string'
+        ? [{ id: sanitizeSummary(item.id), reason: typeof item.detail === 'string' ? sanitizeSummary(item.detail) : 'needs-human' }] : []),
+    } : regressionChecks.length
       ? { exampleChecks: [...plannerPromptData(paths, planner.manifestGoals).exampleChecks, ...regressionChecks] } : {}),
   }, sizes));
   const after = {
@@ -334,7 +345,7 @@ async function runPlan(
     // Retain proposals before recording a completed pass that can trigger cooldown.
     planner.writeState('proposals.json', proposals);
     planner.writeState('planner.json', record);
-    return { line: `planned ${outcome.goals.length} proposals`, proposals };
+    return { line: `planned ${outcome.goals.length} proposals`, batch: { proposals, record } };
   }
   planner.writeState('planner.json', record);
   if (outcome.kind === 'empty') return { line: `planned none: ${outcome.reason}` };
@@ -373,12 +384,13 @@ export async function runLoop(
     admitted.set(scheduled[i].id, restored.queue.goals[i]);
   }
   async function admitProposals(
-    planner: PlannerIO, proposals: readonly unknown[], current: boolean, readTree: () => Promise<PlannerTree>,
+    planner: PlannerIO, proposals: readonly unknown[], record: PassRecord | null, readTree: () => Promise<PlannerTree>,
+    landed: ReadonlySet<string>, parked: ReadonlySet<string>,
   ) {
     const pending: Fields[] = [];
     const reserved = new Set(proposals.flatMap(entry =>
       isRecord(entry) && entry.reason === 'needs-human' && typeof entry.id === 'string' ? [entry.id] : []));
-    const count = stored.length;
+    const start = scheduled.length;
     let changed = false;
     for (const entry of proposals) {
       if (!isRecord(entry)) throw new Error('Invalid proposals.json');
@@ -391,7 +403,7 @@ export async function runLoop(
       // The admitted state can already include this proposal even if cleanup was interrupted.
       if (typeof entryId === 'string' && admitted.has(entryId)) continue;
       let bounded: ProposedGoal | undefined;
-      if (current && !(typeof entryId === 'string' && reserved.has(entryId))) {
+      if (record && !(typeof entryId === 'string' && reserved.has(entryId))) {
         bounded = planner.target
           ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope)
           : Object.hasOwn(entry, 'contextFiles') ? boundedProposal(entry, known, (await readTree()).paths) : boundedProposal(entry, known);
@@ -414,8 +426,14 @@ export async function runLoop(
       scheduled.push({ id, dependsOn });
       known.add(id);
     }
-    const added = stored.length > count;
-    if (added) planner.writeState('admitted.json', stored);
+    const added = scheduled.length > start;
+    if (added) {
+      planner.writeState('admitted.json', stored);
+      if (record?.emptyPasses && scheduled.slice(start).some(goal =>
+        !parked.has(goal.id) && goal.dependsOn.every(id => landed.has(id)))) {
+        planner.writeState('planner.json', { ...record, emptyPasses: 0 });
+      }
+    }
     if (changed) planner.writeState('proposals.json', pending);
     return { pending, added, reserved };
   }
@@ -449,18 +467,20 @@ export async function runLoop(
           if (result.length === 0) return { paths: result, sizes: new Map<string, number>() };
           throw new Error('Planner tree requires landing-tip byte counts');
         });
-      const { pending, added, reserved } = await admitProposals(planner, saved, current, readTree);
+      const { pending, added, reserved } = await admitProposals(planner, saved, current ? last : null, readTree, landed, parked);
       if (added) continue;
       const existing = new Set([...known, ...reserved]);
       let plan: Awaited<ReturnType<typeof runPlan>>;
       let activity: ReturnType<EngineEvents['begin']> | undefined;
       try {
+        const friction = parkedFriction(failures).filter(({ id }) =>
+          known.has(id) && !landed.has(id) && !boundary?.dismissed.has(id));
         plan = await runPlan({ ...planner, infer(route, prompt) {
           activity = resilience?.events.begin({ goalId: 'planner', contractHash: before.ambitionHash,
             attemptId: randomUUID(), attemptNumber: 1, strategy: 'direct', phase: 'planning',
             provider: route.provider, model: route.model, baseCommit: before.landingTip });
-          return planner.infer(route, prompt);
-        } }, before, last, existing, landed, parkedFriction(failures), pending, readTree);
+          return planner.planInWorkspace ? planner.planInWorkspace(landingTip, prompt) : planner.infer(route, prompt);
+        } }, before, last, existing, landed, friction, pending, readTree, admitted);
         resilience?.events.emit({ kind: 'plan.finished', outcome: 'finished', summary: 'Planner pass finished' });
       } catch (error) {
         resilience?.events.emit({ kind: 'plan.finished', outcome: 'failed', category: classifyFailure(error), summary: 'Planner pass failed' });
@@ -468,15 +488,16 @@ export async function runLoop(
       } finally {
         activity?.close();
       }
-      const { line, proposals } = plan;
-      if (proposals && (await admitProposals(planner, proposals, true, readTree)).added) continue;
+      const { line, batch } = plan;
+      if (batch && (await admitProposals(planner, batch.proposals, batch.record, readTree, landed, parked)).added) continue;
       return { ...finishLoop(action, snapshot), line };
     }
     if (action.kind !== 'dispatch') return finishLoop(action, snapshot);
     try {
       const guidance = operator?.retry(action.taskId);
       if (operator) failures = parseFailures(state?.readFailures() ?? null);
-      await io.runGoal(action.taskId, admitted.get(action.taskId), guidance);
+      const count = Object.hasOwn(failures, action.taskId) ? failures[action.taskId].count : 0;
+      await io.runGoal(action.taskId, admitted.get(action.taskId), guidance, count + 1 >= maxAttempts(action.taskId));
       dispatched = action.taskId;
     } catch (error) {
       failGoal(action.taskId, error);

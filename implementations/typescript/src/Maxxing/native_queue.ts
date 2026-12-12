@@ -255,9 +255,13 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
       return;
     }
     try { return { attempt, edits: parseEdits(raw) }; } catch (error) {
-      try { await attempt.write('builder-reply.txt', boundedUtf8(raw, builderReplyCap)); } catch {}
-      if (!label) throw error;
-      attempts?.fail(error);
+      try { await attempt.write('builder-reply.txt', boundedUtf8(raw, builderReplyCap)); }
+      catch (writeError) { diagnose(`Could not save builder reply for ${attempt.id}: ${String(writeError)}`); }
+      const failure = error instanceof Error && error.message.startsWith('Invalid native contract:') &&
+        classifyFailure(error) === 'patch-failed' ? new EngineFailure('patch-failed',
+          `Builder reply rejected before checks: ${error.message}`, error) : error;
+      if (!label) throw failure;
+      attempts?.fail(failure);
       diagnose(`${label} proposal failed contract validation; switching to a fresh Copilot attempt`);
     }
   }
@@ -645,8 +649,8 @@ export async function validateQueueFixture(): Promise<void> {
     await assert.rejects(() => chooseProposal(captureState, {
       openAiCallsPerDay: 0, openAiBuilder: builders.openai, copilotBuilder: builders.copilot,
     }, false, 'contract', () => {}, () => {
-      throw new Error('invalid builder json');
-    }, async () => reply, () => {}), /invalid builder json/);
+      throw new Error('Invalid native contract: expected JSON value');
+    }, async () => reply, () => {}), /Builder reply rejected before checks: Invalid native contract: expected JSON value/);
     if (expectedBytes === null) {
       assert.equal(written.size, 0);
     } else {

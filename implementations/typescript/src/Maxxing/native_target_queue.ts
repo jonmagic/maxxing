@@ -6,6 +6,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { CommandStalledError, runCommand } from './native_command.ts';
 import { parseJson, planEdits, targetGoalHash, unwrapJsonFence } from './native_contracts.ts';
 import type { Connectivity } from './native_connectivity.ts';
+import { readLocalState, writeAtomic } from './native_events.ts';
 import { canRepairCandidate, classifyFailure, EngineFailure, goalAttempts, strategyInstruction, type AttemptState } from './native_failures.ts';
 import { pinTargetGit } from './native_git.ts';
 import { loadQueueSteering, readGoalSource } from './native_goal_source.ts';
@@ -23,6 +24,7 @@ import type { TargetGateReceipt } from './native_target_gate.ts';
 import { stageTarget } from './native_target_git.ts';
 import { checkTargetStoragePaths, parseTargetQueue } from './native_target_manifest.ts';
 import type { TargetGoal, TargetQueue } from './native_target_manifest.ts';
+import { buildTriagePrompt, canRunTriage, parseTriageReply, type TriageDecision } from './native_triage.ts';
 import { collectWorkspaceEdits } from './native_workspace_builder.ts';
 
 const cap = 128 * 1024;
@@ -101,7 +103,7 @@ function storagePaths(repository: string, state: string): { store: string; state
   return { store, stateDir: checkTargetStoragePaths(store, state) };
 }
 
-async function scratch<T>(store: string, state: string, use: (root: string) => Promise<T>): Promise<T> {
+export async function scratch<T>(store: string, state: string, use: (root: string) => Promise<T>): Promise<T> {
   const parent = realpathSync.native(tmpdir());
   for (const protectedPath of [store, state]) {
     const rest = relative(protectedPath, parent);
@@ -424,10 +426,48 @@ export async function runTargetQueue(repository: string, statePath: string, mani
 
       let diagnostic: { check: object } | { review: string } | undefined;
       let candidateTree: string | undefined;
+      let candidateDiff: Buffer | undefined;
+      let triageGuidance: string | undefined;
+      async function triage(category: string): Promise<boolean> {
+        const current = execution?.triageCurrent;
+        if (!workspaceMode || !current || approval || !diagnostic || !candidateDiff || triageGuidance) return false;
+        const contractHash = trailers['Contract-Hash'];
+        const path = join(stateDir, `triage-${contractHash}.json`);
+        const usedTriageHashes = new Set(readLocalState(path) === undefined ? [] : [contractHash]);
+        if (!canRunTriage({ goalId: goal.id, category, contractHash, usedTriageHashes }).allowed) return false;
+        const assertCurrent = () => {
+          if (!current()) throw new EngineFailure('superseded', 'Target inputs changed during triage');
+          const boundary = control?.boundary();
+          if (boundary?.stop || boundary?.dismissed.has(goal.id)) throw new EngineFailure('interrupted', 'Operator stopped triage');
+        };
+        assertCurrent();
+        const context = { goalId: goal.id, category, contractHash };
+        let decision: TriageDecision;
+        try {
+          const prompt = buildTriagePrompt({ goalId: goal.id, title: goal.title, body: goal.body, category,
+            editableFiles: goal.editableFiles,
+            diagnostic: 'review' in diagnostic ? diagnostic.review : 'Target checks rejected the candidate.',
+            diffExcerpt: candidateDiff.toString('utf8'),
+            checkLogExcerpt: 'check' in diagnostic ? JSON.stringify(diagnostic.check) : undefined });
+          decision = parseTriageReply(await infer(queue.copilotReviewer, prompt));
+        } catch (error) {
+          state.events?.emit({ ...context, kind: 'triage.failed', summary: 'Read-only triage failed; retaining the original failure' });
+          steps.report(`Triage failed for ${goal.id}: ${error instanceof Error ? error.message : String(error)}`);
+          return false;
+        }
+        assertCurrent();
+        // Persist before dispatch so a crash or an operator retry cannot renew the allowance.
+        writeAtomic(path, JSON.stringify({ ...context, ...decision }) + '\n');
+        state.events?.emit({ ...context, kind: `triage.${decision.action}`, summary: `Read-only triage: ${decision.action}` });
+        if (decision.action !== 'retry') return false;
+        triageGuidance = decision.guidance;
+        return true;
+      }
       async function runCandidate(round: number) {
         candidateTree = undefined;
+        candidateDiff = undefined;
         const buildRequest = () => ({ goal: goal.id, contract: bounded(goalJson, 'Goal'),
-          diagnostic: diagnostic ?? attempts.diagnostic(), operatorGuidance: guidance, steering });
+          diagnostic: diagnostic ?? attempts.diagnostic(), operatorGuidance: guidance, triageGuidance, steering });
         const { attempt, edits } = workspaceMode ? await (async () => {
           state.connectivity?.assertAvailable(queue.copilotBuilder);
           const attempt = await state.newAttempt();
@@ -453,6 +493,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         requireThat(tree === pinnedTree, 'Staged target tree differs from pinned base');
         await repair?.check(tree, attempt);
         const recordedDiff = repair && await git.diff(tree);
+        candidateDiff = recordedDiff;
         if (recordedDiff) await attempt.write('candidate.diff', recordedDiff);
 
         attempts.current()?.phase('checking');
@@ -473,6 +514,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
           throw new EngineFailure('check-failed', `Target checks rejected the candidate: ${JSON.stringify(diagnostic.check)}`);
         }
         const diff = recordedDiff ?? await git.diff(tree);
+        candidateDiff = diff;
         if (!recordedDiff) await attempt.write('candidate.diff', diff);
         const request = steps.reviewPrompt(steering ? JSON.stringify({ contract: goal, steering }) : goalJson, git.commit, tree, diff, evidence('checks', checks, true));
         requireThat(Buffer.byteLength(request) <= reviewRequestLimit, 'Review evidence exceeds the reviewer limit');
@@ -523,6 +565,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
           try { attempts.fail(error, candidateTree); } catch (recorded) { failure = recorded; }
           const category = classifyFailure(failure);
           if (queue.retryFailedCandidate && round === 0 && canRepairCandidate(category)) continue;
+          if (await triage(category)) continue;
           if (!execution && category === 'oscillation') state.history?.escalate(goal.id, trailers['Contract-Hash'], category);
           throw failure;
         }

@@ -7,6 +7,7 @@ import { openEngineEvents } from './native_events.ts';
 import { canRepairCandidate, classifyFailure, EngineFailure, failureSignature, goalAttempts, isCounted,
   nextStrategy, openFailureHistory, oscillates, strategyInstruction, type AttemptRecord } from './native_failures.ts';
 import { runLoop } from './native_loop.ts';
+import { buildTriagePrompt, canRunTriage, parseTriageReply } from './native_triage.ts';
 import { detectLandedReversal, validateAllowReversalGlobs, type LandedCommitSnapshot } from './native_reversal.ts';
 
 function validateReversalGuard(): void {
@@ -34,8 +35,43 @@ function validateReversalGuard(): void {
   assert.equal(detectLandedReversal(live, both, { approval: 'human' }), null);
 }
 
+function validateTriage(): void {
+  const hash = 'c'.repeat(64);
+  const base = { goalId: 'g1', contractHash: hash, category: 'check-failed', usedTriageHashes: new Set<string>() };
+  assert.equal(canRunTriage(base).allowed, true);
+  assert.equal(canRunTriage({ ...base, category: 'review-rejected' }).allowed, true);
+  for (const category of ['oscillation', 'landed-reversal', 'operator-rejected', 'provider-outage', 'patch-failed', 'hung', 'timeout']) {
+    assert.equal(canRunTriage({ ...base, category }).allowed, false);
+  }
+  assert.equal(canRunTriage({ ...base, goalId: 'repair-g1' }).allowed, false);
+  assert.equal(canRunTriage({ ...base, usedTriageHashes: new Set([hash]) }).allowed, false);
+  assert.equal(canRunTriage({ ...base, usedTriageHashes: new Set(['d'.repeat(64)]) }).allowed, true);
+  const prompt = buildTriagePrompt({ goalId: 'g1', title: 'T', body: 'B', category: 'check-failed',
+    diagnostic: 'D'.repeat(10_000), diffExcerpt: 'F'.repeat(10_000), checkLogExcerpt: 'L'.repeat(10_000) + 'failure detail' });
+  assert.match(prompt, /failure detail$/);
+  assert.throws(() => buildTriagePrompt({ goalId: 'g1', title: 'T', body: 'B'.repeat(72_000),
+    category: 'check-failed', diagnostic: 'D' }), /prompt budget/);
+  assert.ok(prompt.length < 13_000);
+  assert.doesNotMatch(prompt, /D{4001}|F{4001}|L{4001}/);
+  assert.match(prompt, /read-only/);
+  assert.match(prompt, /no tools/);
+  assert.match(prompt, /strict bare JSON/);
+  assert.deepEqual(parseTriageReply('{"action":"retry","guidance":"fix it"}'), { action: 'retry', guidance: 'fix it' });
+  assert.deepEqual(parseTriageReply('{"action":"escalate","diagnosis":"d"}'), { action: 'escalate', diagnosis: 'd' });
+  assert.deepEqual(parseTriageReply('{"action":"escalate","diagnosis":"d","suggestedClarification":"c"}'),
+    { action: 'escalate', diagnosis: 'd', suggestedClarification: 'c' });
+  for (const bad of ['', 'nope', '```json\n{"action":"retry","guidance":"x"}\n```', '[]',
+    '{"action":"retry","guidance":"x","extra":1}', '{"action":"retry"}', '{"action":"retry","guidance":""}',
+    `{"action":"retry","guidance":"${'x'.repeat(1001)}"}`, '{"action":"stop","guidance":"x"}',
+    '{"action":"escalate","diagnosis":""}', '{"action":"escalate","diagnosis":"d","suggestedClarification":""}',
+    '{"action":"escalate","diagnosis":"d","guidance":"x"}']) {
+    assert.throws(() => parseTriageReply(bad), /triage reply/);
+  }
+}
+
 export async function validateResilienceFixture(): Promise<void> {
   validateReversalGuard();
+  validateTriage();
   const root = mkdtempSync(join(tmpdir(), 'maxxing-resilience-'));
   const events = openEngineEvents(root);
   const history = openFailureHistory(root, events);

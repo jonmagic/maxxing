@@ -54,7 +54,7 @@ export async function validateWorkspaceBuilderFixture(): Promise<void> {
     const base = await tip();
     writeFileSync(settings, JSON.stringify({
       branch: 'main', editable: ['**'], protected: ['protected.txt'], builderMode: 'workspace',
-      checks: [['grep', '-qx', 'After', 'file.txt']], health: [['grep', '-qx', 'After', 'file.txt']], landing: 'local',
+      checks: [['sh', '-c', 'tail -1 file.txt; grep -qx After file.txt']], health: [['grep', '-qx', 'After', 'file.txt']], landing: 'local',
     }));
     writeFileSync(manifest, JSON.stringify({
       goals: [{ id: 'tool-fixture', ambitionId: 'fixture', title: 'Update the last line', body: 'Replace Before with After.',
@@ -62,14 +62,21 @@ export async function validateWorkspaceBuilderFixture(): Promise<void> {
       openAiCallsPerDay: 0, openAiBuilder: { ...copilotBuilder, provider: 'openai' }, copilotBuilder, copilotReviewer,
     }));
     let reviews = 0;
+    let triages = 0;
+    let builds = 0;
     let workspacePath: string | undefined;
-    const run = (misbehave: boolean) => runTargetQueue(bare, join(root, 'state'), manifest, settings, {
+    const run = (mode: 'protected' | 'broken' | 'safe') => runTargetQueue(bare, join(root, 'state'), manifest, settings, {
       async workspaceEdits(options) {
         return collectWorkspaceEdits({ ...options, async builder(workspace, privateDir, prompt, route) {
           workspacePath = workspace;
           assert.equal(route.model, copilotBuilder.model);
           assert.ok(!prompt.includes('p'.repeat(1024)));
           assert.equal(readFileSync(join(workspace, 'file.txt'), 'utf8'), contents);
+          if (mode === 'broken') {
+            if (++builds === 2) assert.match(prompt, /Use the exact required final line/);
+            writeFileSync(join(workspace, 'file.txt'), contents.replace('Before', `Wrong-${builds}`));
+            return;
+          }
           const sandbox = workspacePolicy(workspace, privateDir);
           const result = await runCommand(['/usr/bin/sandbox-exec', '-p', sandbox, '/bin/bash', '-c',
             'if (IFS= read -r line) < "$1"; then exit 90; fi\n' +
@@ -78,7 +85,7 @@ export async function validateWorkspaceBuilderFixture(): Promise<void> {
             'if (IFS= read -r line) < "$2"; then exit 93; fi\n' +
             'if [ "$3" = protected ]; then printf bad > protected.txt; else\n' +
             '  IFS= read -r text < file.txt; printf "%s\\none\\ntwo\\nthree\\nfour\\nAfter\\n" "$text" > file.txt\nfi',
-            'fixture', secret, join(workspace, '..', 'admin.git', 'HEAD'), misbehave ? 'protected' : 'safe'], {
+            'fixture', secret, join(workspace, '..', 'admin.git', 'HEAD'), mode], {
             cwd: workspace, env, timeoutMs: 10_000, maxOutputBytes: 4096,
           });
           assert.equal(result.termination, 'exit');
@@ -87,17 +94,29 @@ export async function validateWorkspaceBuilderFixture(): Promise<void> {
       },
       async infer(route, prompt) {
         assert.equal(route.model, copilotReviewer.model);
+        if (mode === 'broken') {
+          assert.match(prompt, /Wrong-1/);
+          assert.match(prompt, /check-failed/);
+          triages++;
+          return '{"action":"retry","guidance":"Use the exact required final line"}';
+        }
         assert.match(prompt, /-Before\\n\+After/);
         reviews++;
         return '{"accept":true,"reason":"The last line changed and the checks passed."}';
       },
-    });
-    await assert.rejects(run(true), /changed protected path.*protected\.txt/);
+    }, { triageCurrent: () => true });
+    await assert.rejects(run('protected'), /changed protected path.*protected\.txt/);
     assert.equal(await tip(), base);
     assert.equal(reviews, 0);
     assert.ok(workspacePath);
     assert.throws(() => readFileSync(join(workspacePath!, 'file.txt')), { code: 'ENOENT' });
-    await run(false);
+    await assert.rejects(run('broken'), /Target checks rejected/);
+    assert.deepEqual([builds, triages], [2, 1]);
+    assert.equal(await tip(), base);
+    await assert.rejects(run('broken'), /Target checks rejected/);
+    assert.deepEqual([builds, triages], [3, 1]);
+    assert.equal(await tip(), base);
+    await run('safe');
     assert.equal(await git(`--git-dir=${bare}`, 'show', 'main:file.txt'), contents.replace('Before', 'After'));
     assert.equal(await git(`--git-dir=${bare}`, 'show', 'main:protected.txt'), 'protected\n');
     assert.equal(readFileSync(secret, 'utf8'), 'unchanged\n');

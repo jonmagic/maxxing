@@ -1,10 +1,64 @@
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openEngineEvents } from './native_events.ts';
+import { openFailureHistory } from './native_failures.ts';
 import { NativeInferenceError } from './native_inference.ts';
 import { parseFailures, recordFailure, runLoop } from './native_loop.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
 
 export async function validateLoopFailuresFixture(): Promise<void> {
+  const state = mkdtempSync(join(tmpdir(), 'maxxing-planner-evidence-'));
+  try {
+    const history = openFailureHistory(state, openEngineEvents(state));
+    const hash = 'a'.repeat(64);
+    const attempt = 'b'.repeat(32);
+    const folder = join(state, 'evidence', attempt);
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    writeFileSync(join(folder, 'builder-reply.txt'), '<invoke name="grep">private content</invoke>', { mode: 0o600 });
+    history.record('broken', hash, { attempt, outcome: 'failed', category: 'patch-failed', strategy: 'direct', timestamp: new Date().toISOString() });
+    const checked = 'c'.repeat(32);
+    const gate = join(state, 'evidence', checked);
+    mkdirSync(gate, { mode: 0o700 });
+    writeFileSync(join(gate, 'gate.json'), JSON.stringify({ results: [{ passed: false, exitCode: 1, termination: 'exit',
+      stdout: Buffer.from('progress '.repeat(200) + 'missing export').toString('base64'),
+      stderr: Buffer.from('token=private-key').toString('base64') }] }), { mode: 0o600 });
+    history.record('broken', hash, { attempt: checked, outcome: 'failed', category: 'check-failed', strategy: 'diagnose', timestamp: new Date().toISOString() });
+    const record = new Map<string, unknown>();
+    let calls = 0;
+    for (let i = 0; i < 4; i++) {
+      await runLoop([goal('broken')], {
+        readLanded: () => new Set(),
+        runGoal() { assert.fail('Should not dispatch a blocked proposal'); },
+        reportFailure(_id, error) { throw error; },
+      }, {
+        objective: 'Repair the blockage', reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'low' },
+        manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: true },
+        readTip: () => 'a'.repeat(40), readObjective: () => 'Repair the blockage',
+        readTree: () => ({ paths: ['file'], sizes: new Map([['file', 42]]) }),
+        evidence: () => history.evidence(hash),
+        async infer() { return assert.fail('Workspace plan used patch inference'); },
+        async planInWorkspace(tip, prompt) {
+          assert.equal(tip, 'a'.repeat(40));
+          assert.doesNotMatch(prompt, /private content|private-key/);
+          const [{ evidence }] = JSON.parse(prompt).friction;
+          assert.equal(evidence[0].stage, 'builder reply rejected before checks');
+          assert.deepEqual(evidence[0].tools, ['grep']);
+          assert.match(evidence[1].gate.stdout, /missing export$/);
+          assert.equal(evidence[1].gate.stderr, '[redacted]');
+          return JSON.stringify({ goals: [{ id: `blocked-${++calls}`, dependsOn: ['broken'], title: 'Blocked',
+            whyNow: 'Fixture', acceptance: 'Pass', nonGoals: [], editableFiles: ['file'], contextFiles: [], checks: [] }] });
+        },
+        now: () => i * 600_000, readFailures: () => '{"broken":{"count":2,"reason":"token=private-key"}}',
+        readState: file => record.get(file), writeState: (file, value) => { record.set(file, value); },
+      });
+    }
+    assert.equal(calls, 3);
+  } finally {
+    rmSync(state, { recursive: true });
+  }
   const absent = Object.freeze(parseFailures(null));
   assert.deepEqual(absent, {});
   const once = Object.freeze(recordFailure(absent, '__proto__', 'original', false));

@@ -1,5 +1,5 @@
-import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { mkdirSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { EngineFailure } from './native_failures.ts';
 import { pinTargetGit } from './native_git.ts';
 import { readGoalSource } from './native_goal_source.ts';
@@ -10,7 +10,8 @@ import { recoverBrokenLanding, RollbackApplied } from './native_rollback.ts';
 import { withQueueState } from './native_state.ts';
 import { parseTargetSettings, pathAllowed } from './native_target.ts';
 import { checkTargetStoragePaths, parseTargetQueue } from './native_target_manifest.ts';
-import { checkTargetTipHealth, readTargetDocument, runTargetQueue, targetTrailers } from './native_target_queue.ts';
+import { checkoutTargetTree, checkTargetTipHealth, readTargetDocument, runTargetQueue, scratch, targetTrailers } from './native_target_queue.ts';
+import { runCopilotWorkspacePlanner } from './native_workspace_copilot.ts';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -31,6 +32,12 @@ export async function runTargetLoop(repository: string, state: string, manifest:
   const scope = (path: string) => pathAllowed(settings, path);
   const pin = () => pinTargetGit(store, scope);
   const files = repositoryLoopState(stateDir, path => decoder.decode(readTargetDocument(path)));
+  const currentSource = () => {
+    const current = readGoalSource(manifest, readTargetDocument, true);
+    return JSON.stringify(current.input) === JSON.stringify(source.input) &&
+      current.steering?.steeringHash === source.steering?.steeringHash &&
+      readTargetDocument(settingsPath).equals(settingsBytes);
+  };
   const manifestFor = (id: string, admitted?: Record<string, unknown>) =>
     Buffer.from(singleGoalManifest(admitted === undefined ? queue : { ...queue, goals: [admitted] }, id));
   const result = await withQueueState(stateDir, async lease => {
@@ -42,16 +49,23 @@ export async function runTargetLoop(repository: string, state: string, manifest:
       reviewer: parsed.copilotReviewer,
       manifestGoals: [],
       ambitionId: parsed.goals[0]?.ambitionId ?? 'target-objective',
-      target: { scope, checks: settings.checks },
+      target: { scope, checks: settings.checks, workspace: settings.builderMode === 'workspace' },
+      evidence(id, admitted) {
+        const [goal] = parseTargetQueue(manifestFor(id, admitted), settings).goals;
+        return lease.history.evidence(targetTrailers(goal, source.markdown.get(id)?.contractHash)['Contract-Hash']);
+      },
+      planInWorkspace: settings.builderMode === 'workspace' ? (tip, prompt) =>
+        lease.connectivity.call(parsed.copilotReviewer, () => scratch(store, stateDir, async root => {
+          const workspace = join(root, 'workspace');
+          const session = join(root, 'session');
+          await checkoutTargetTree(store, tip, workspace);
+          mkdirSync(session, { mode: 0o700 });
+          return runCopilotWorkspacePlanner(workspace, session, prompt, parsed.copilotReviewer);
+        })) : undefined,
       steering: source.steering,
       readTip: async () => (await pin()).commit,
       readTree: request => readPlannerTree(store, request),
-      readObjective: () => {
-        const current = readGoalSource(manifest, readTargetDocument, true);
-        return JSON.stringify(current.input) === JSON.stringify(source.input) &&
-          current.steering?.steeringHash === source.steering?.steeringHash &&
-          readTargetDocument(settingsPath).equals(settingsBytes) ? objective : undefined;
-      },
+      readObjective: () => currentSource() ? objective : undefined,
       infer: (route, prompt) => lease.connectivity.call(route, () => infer(route, prompt)),
       now: Date.now,
     };
@@ -85,13 +99,14 @@ export async function runTargetLoop(repository: string, state: string, manifest:
           }
           return landed;
         },
-        async runGoal(id, admitted, guidance) {
+        async runGoal(id, admitted, guidance, finalAttempt) {
           const goalManifest = manifestFor(id, admitted);
           await runTargetQueue(store, stateDir, manifest, settingsPath, {
             read: path => path === settingsPath ? settingsBytes : goalManifest,
             state: (_directory, use) => use(lease),
             infer,
-          }, { control: operator, steering: source.steering, markdown: source.markdown.get(id), guidance });
+          }, { control: operator, steering: source.steering, markdown: source.markdown.get(id), guidance,
+            triageCurrent: finalAttempt && settings.builderMode === 'workspace' ? currentSource : undefined });
         },
         reportFailure(id, error) {
           console.error(`Goal ${id} failed: ${error instanceof Error ? error.message : String(error)}`);

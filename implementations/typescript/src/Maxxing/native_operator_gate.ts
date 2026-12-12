@@ -12,6 +12,7 @@ export type GoalExecution = Readonly<{
   steering?: Steering;
   markdown?: MarkdownGoal;
   guidance?: string;
+  triageCurrent?: () => boolean;
 }>;
 
 export function workerSteering(execution: GoalExecution): string | undefined {
