@@ -937,6 +937,7 @@ type fakeManifestInfo struct {
 	size int64
 	mode os.FileMode
 	mod  time.Time
+	ino  uint64
 }
 
 func (i fakeManifestInfo) Name() string {
@@ -960,7 +961,7 @@ func (i fakeManifestInfo) IsDir() bool {
 }
 
 func (i fakeManifestInfo) Sys() any {
-	return nil
+	return &syscall.Stat_t{Ino: i.ino}
 }
 
 // fakeManifestFile serves in-memory bytes; each hook may alter what Stat reports.
@@ -972,6 +973,7 @@ type fakeManifestFile struct {
 	grow    bool // report a larger file after the read
 	touch   bool // report a newer mtime after the read
 	shorten bool // report a larger size before the read than is delivered
+	swap    bool // report a different inode after the read, keeping size, mode and mtime
 }
 
 func (f *fakeManifestFile) Read(p []byte) (int, error) {
@@ -985,7 +987,10 @@ func (f *fakeManifestFile) Read(p []byte) (int, error) {
 func (f *fakeManifestFile) Close() error { return nil }
 func (f *fakeManifestFile) Stat() (os.FileInfo, error) {
 	f.stats++
-	info := fakeManifestInfo{int64(len(f.data)), f.mode, time.Unix(100, 0)}
+	info := fakeManifestInfo{int64(len(f.data)), f.mode, time.Unix(100, 0), 7}
+	if f.stats > 1 && f.swap {
+		info.ino++
+	}
 	if f.shorten {
 		info.size++
 	}
@@ -1022,6 +1027,7 @@ func goRunQueueManifestReadCheck(good []byte) error {
 		"fifo":       {"queue.json", &fakeManifestFile{data: good, mode: os.ModeNamedPipe}},
 		"grew":       {"queue.json", &fakeManifestFile{data: good, grow: true}},
 		"touched":    {"queue.json", &fakeManifestFile{data: good, touch: true}},
+		"swapped":    {"queue.json", &fakeManifestFile{data: good, swap: true}},
 		"short-read": {"queue.json", &fakeManifestFile{data: good, shorten: true}},
 		"oversized":  {"queue.json", &fakeManifestFile{data: make([]byte, maxManifestBytes+1)}},
 	} {

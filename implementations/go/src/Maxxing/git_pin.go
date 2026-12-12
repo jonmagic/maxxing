@@ -664,10 +664,17 @@ func readQueueManifestFile(path string, open func(string, int) (queueManifestFil
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(data)) != before.Size() || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) || after.Mode() != before.Mode() {
+	if int64(len(data)) != before.Size() || after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) || after.Mode() != before.Mode() || !sameManifestIdentity(before, after) {
 		return nil, errors.New("queue manifest changed while reading")
 	}
 	return data, nil
+}
+
+// sameManifestIdentity requires both stats to expose the same device and inode.
+func sameManifestIdentity(a, b os.FileInfo) bool {
+	x, okA := a.Sys().(*syscall.Stat_t)
+	y, okB := b.Sys().(*syscall.Stat_t)
+	return okA && okB && uint64(x.Dev) == uint64(y.Dev) && uint64(x.Ino) == uint64(y.Ino)
 }
 
 // runQueueManifestBytes validates manifest bytes and bridges every goal into replay-aware dispatch.
