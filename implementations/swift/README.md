@@ -9,6 +9,8 @@ implementations/swift/bin/maxxing-swift selfcheck
 
 Look for `selfcheck passed`. The check covers the Swift Git fixture, provider routing, sandbox isolation, and process cleanup.
 
+`Package.swift` exists for GitHub CodeQL Swift autobuild; `build.sh` remains the normal build path. The package preserves the `MaxxingRuntime` and `MaxxingDispatch` boundary from `build.sh`, targets macOS 15 or newer, and can be built and selfchecked from the repository root with `swift build --package-path implementations/swift` and `implementations/swift/.build/debug/maxxing-swift selfcheck`. Compiling the package alone does not prove CodeQL extraction or recurring scanning coverage until a GitHub code scanning run succeeds.
+
 Run the full queue fixture from the repository root to check landing and recovery without an AI account. It uses disposable repositories, local provider scripts, and the Command Line Tools copy of LLDB to stop the queue after Git advances `main`.
 
 ```sh
