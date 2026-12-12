@@ -164,6 +164,12 @@ func selfcheck(stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "selfcheck failed for queue replay dispatch: status=%d stdout=%q stderr=%q\n", status, out.String(), errOut.String())
 		return 1
 	}
+	out.Reset()
+	errOut.Reset()
+	if status := run([]string{"--fixture-go-git-land"}, &out, &errOut); status != 0 || out.String() != "PASS GoGitLandFixture\n" || errOut.Len() != 0 {
+		fmt.Fprintf(stderr, "selfcheck failed for git land: status=%d stdout=%q stderr=%q\n", status, out.String(), errOut.String())
+		return 1
+	}
 	return writeOutput(stdout, stderr, "selfcheck passed\n")
 }
 
