@@ -278,7 +278,7 @@ func goQueueCommand(args []string, stdout, stderr io.Writer) int {
 // goRunQueueCommand handles: run-queue <bare-target> <state-directory> <queue-json>.
 // It bridges every manifest goal, in order, into replay-aware dispatch.
 func goRunQueueCommand(args []string, stdout, stderr io.Writer) int {
-	if len(args) != 4 || args[0] != "run-queue" || !filepath.IsAbs(args[1]) || strings.ContainsRune(args[1], 0) || !filepath.IsAbs(args[2]) || strings.ContainsRune(args[2], 0) || args[3] == "" || strings.ContainsRune(args[3], 0) {
+	if len(args) != 4 || args[0] != "run-queue" || !canonicalAbsPath(args[1]) || !canonicalAbsPath(args[2]) || args[3] == "" || strings.ContainsRune(args[3], 0) {
 		fmt.Fprint(stderr, usage)
 		return 2
 	}
@@ -288,6 +288,10 @@ func goRunQueueCommand(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return writeOutput(stdout, stderr, state+"\n")
+}
+
+func canonicalAbsPath(path string) bool {
+	return filepath.IsAbs(path) && !strings.ContainsRune(path, 0) && filepath.Clean(path) == path
 }
 
 func runQueueManifest(store, stateDirectory, manifestPath string) (string, error) {

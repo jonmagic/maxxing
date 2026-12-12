@@ -715,6 +715,9 @@ func goRunQueueFixture() error {
 		{"run-queue"}, args[:3], append(append([]string{}, args...), "extra"),
 		{"run-queue", "relative", state, manifestPath}, {"run-queue", args[1] + "\x00", state, manifestPath},
 		{"run-queue", args[1], "relative", manifestPath}, {"run-queue", args[1], state, ""},
+		{"run-queue", args[1] + "/", state, manifestPath}, {"run-queue", args[1] + "/../x", state, manifestPath},
+		{"run-queue", args[1], state + "/", manifestPath}, {"run-queue", args[1], state + "/./x", manifestPath},
+		{"run-queue", args[1], "/state//x", manifestPath},
 	} {
 		var out, errOut bytes.Buffer
 		if status := run(bad, &out, &errOut); status != 2 || out.Len() != 0 || errOut.String() != usage {
