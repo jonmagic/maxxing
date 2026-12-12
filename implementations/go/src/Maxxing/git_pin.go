@@ -242,10 +242,11 @@ type queuePendingGoal struct {
 
 // queueRuntime is the operator-controlled manifest state a dispatcher needs to run a goal.
 type queueRuntime struct {
-	OpenAICallsPerDay int
-	OpenAIBuilder     queueRoute
-	CopilotBuilder    queueRoute
-	CopilotReviewer   queueRoute
+	OpenAICallsPerDay    int
+	RetryFailedCandidate bool
+	OpenAIBuilder        queueRoute
+	CopilotBuilder       queueRoute
+	CopilotReviewer      queueRoute
 }
 
 func unimplementedQueueDispatch(string, queuePendingGoal) error { return errQueueDispatchUnimplemented }
@@ -311,7 +312,7 @@ func runQueueManifestBytes(store, stateDirectory string, data []byte) (string, e
 	if err != nil {
 		return "", fmt.Errorf("queue manifest: %w", err)
 	}
-	runtime := queueRuntime{manifest.OpenAICallsPerDay, manifest.OpenAIBuilder, manifest.CopilotBuilder, manifest.CopilotReviewer}
+	runtime := queueRuntime{manifest.OpenAICallsPerDay, manifest.RetryFailedCandidate != nil && *manifest.RetryFailedCandidate, manifest.OpenAIBuilder, manifest.CopilotBuilder, manifest.CopilotReviewer}
 	goals := make([]queuePendingGoal, len(manifest.Goals))
 	for i, goal := range manifest.Goals {
 		hash, err := behavioralContractHash(goal)

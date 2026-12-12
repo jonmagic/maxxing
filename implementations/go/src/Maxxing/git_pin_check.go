@@ -632,11 +632,21 @@ func goRunQueueFixture() error {
 		out    string
 		errs   string
 		pend   int // index of the goal that must be dispatched
+		retry  bool
 	}{
-		{"landed", []bool{true, true}, 2, goRunQueueLanded(), "", -1},
-		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n", 1},
-		{"pending", []bool{false, true}, 1, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n", 0},
+		{"landed", []bool{true, true}, 2, goRunQueueLanded(), "", -1, false},
+		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n", 1, false},
+		{"pending", []bool{false, true}, 1, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n", 0, false},
+		{"pending-retry", []bool{false, true}, 1, "", "run-queue: " + errQueueDispatchUnimplemented.Error() + "\n", 0, true},
 	} {
+		caseJSON := manifestJSON
+		if tc.retry {
+			caseJSON = strings.Replace(manifestJSON, `"openAiCallsPerDay":3`, `"openAiCallsPerDay":3,"retryFailedCandidate":true`, 1)
+		}
+		manifest, err := parseQueueManifest([]byte(caseJSON))
+		if err != nil {
+			return err
+		}
 		commit := pinCheckCommit(tree.id, 0)
 		f := newPinCheck(commit.id, pinCheckConfig)
 		queuePin = func(store string) (*pinnedGit, error) { return f.pin(store) }
@@ -660,7 +670,7 @@ func goRunQueueFixture() error {
 		}
 		var out, errOut bytes.Buffer
 		status := 0
-		if result, err := runQueueManifestBytes(args[1], args[2], []byte(manifestJSON)); err != nil {
+		if result, err := runQueueManifestBytes(args[1], args[2], []byte(caseJSON)); err != nil {
 			status = 1
 			fmt.Fprintf(&errOut, "run-queue: %v\n", err)
 		} else {
@@ -687,7 +697,8 @@ func goRunQueueFixture() error {
 			}
 			if rt := forwardedGoals[0].Runtime; rt.OpenAICallsPerDay != 3 || rt.OpenAIBuilder.Model != "a" || rt.CopilotBuilder.Model != "b" ||
 				rt.CopilotReviewer.Model != "c" || rt.CopilotReviewer.Effort != "high" || rt.OpenAIBuilder.Provider != "openai" ||
-				!reflect.DeepEqual(rt, queueRuntime{manifest.OpenAICallsPerDay, manifest.OpenAIBuilder, manifest.CopilotBuilder, manifest.CopilotReviewer}) {
+				rt.RetryFailedCandidate != tc.retry ||
+				!reflect.DeepEqual(rt, queueRuntime{manifest.OpenAICallsPerDay, tc.retry, manifest.OpenAIBuilder, manifest.CopilotBuilder, manifest.CopilotReviewer}) {
 				return fmt.Errorf("run-queue %s: forwarded runtime %+v", tc.label, rt)
 			}
 			if !reflect.DeepEqual(forwardedGoals[0].Contract, manifest.Goals[tc.pend]) || forwardedGoals[0].Contract.ID != manifest.Goals[tc.pend].ID ||
