@@ -24,11 +24,11 @@ func goPlannerPassFixture() error {
 	}
 
 	const (
-		first      = `{"id":"first","title":" First ","acceptance":"Accept\nfirst","nonGoals":["Leave this alone"],"dependsOn":["already-landed"],"whyNow":"Start here"}`
-		second     = `{"id":"second","title":"Second","acceptance":"Accept second","nonGoals":[],"dependsOn":["first","already-landed"],"whyNow":"After first"}`
+		first      = `{"id":"first","title":" First ","acceptance":"Accept\nfirst","nonGoals":["Leave this alone"],"dependsOn":["already-landed"],"whyNow":"Start here","editableFiles":["a.go"],"contextFiles":[],"checks":[]}`
+		second     = `{"id":"second","title":"Second","acceptance":"Accept second","nonGoals":[],"dependsOn":["first","already-landed"],"whyNow":"After first","editableFiles":["b.go"],"contextFiles":["a.go"],"checks":[]}`
 		oneReply   = `{"goals":[` + first + `]}`
 		twoReply   = `{"goals":[` + first + `,` + second + `]}`
-		reuseReply = `{"goals":[{"id":"already-landed","title":" First ","acceptance":"Accept\nfirst","nonGoals":["Leave this alone"],"dependsOn":[],"whyNow":"Start here"}]}`
+		reuseReply = `{"goals":[{"id":"already-landed","title":" First ","acceptance":"Accept\nfirst","nonGoals":["Leave this alone"],"dependsOn":[],"whyNow":"Start here","editableFiles":["a.go"],"contextFiles":[],"checks":[]}]}`
 		emptyReply = `{"goals":[],"reason":" No proposal\n yet "}`
 	)
 	ids := map[string]struct{}{"already-landed": {}}
