@@ -208,6 +208,19 @@ function frictionSummary(run: RunStatus): HTMLElement[] {
   return lines.length ? [el('div', '', '', [el('h3', '', 'Friction & rework'), ...lines])] : [];
 }
 
+function phaseSummary(run: RunStatus): HTMLElement {
+  const phases = run.stats.phaseDurations ?? [];
+  const body = phases.length
+    ? phases.map(item => el('p', 'muted phase-duration', `${item.phase}: n=${item.count}, avg ${formatMs(item.avgMs)}, max ${formatMs(item.maxMs)}, total ${formatMs(item.totalMs)}`))
+    : [el('p', 'muted phase-duration', 'No phase timing data yet.')];
+  return el('div', '', '', [el('h3', '', 'Phase durations'), ...body]);
+}
+
+function formatMs(value: number | null): string {
+  if (value === null) return 'n/a';
+  return value >= 1000 ? `${(value / 1000).toFixed(1)}s` : `${value}ms`;
+}
+
 function filterBar(current: Status): HTMLElement {
   const options: Array<['all' | Activity, string]> = [['all', 'All'], ['active', 'Active'], ['attention', 'Needs attention'], ['idle', 'Idle']];
   return el('div', 'controls filters', '', options.map(([value, label]) => {
@@ -233,6 +246,7 @@ function runCard(run: RunStatus, time: number): HTMLElement {
     ]),
     hillProgress(run),
     ...frictionSummary(run),
+    phaseSummary(run),
     el('div', '', '', [el('h3', '', 'Now & next'), nowAndNext(run)]),
     el('div', '', '', [el('h3', '', 'Recent ships'), ships(run, time)]),
     el('div', '', '', [el('h3', '', 'Velocity & friction'), friction(run)]),

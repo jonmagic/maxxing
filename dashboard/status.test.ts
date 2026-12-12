@@ -12,8 +12,8 @@ import { goalHash, targetGoalHash } from '../implementations/typescript/src/Maxx
 import { markdownContractHash } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
 import { createDashboard } from './http.ts';
 import type { Dashboard } from './http.ts';
-import { collectStatus } from './status.ts';
-import type { Status, TargetRun } from './status.ts';
+import { collectStatus, phaseDurations } from './status.ts';
+import type { EngineEvent, Status, TargetRun } from './status.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -385,7 +385,7 @@ test('unit: dashboard cards show hill progress and activity filters hide project
   const run = (id: string, state: string, goals: unknown[], active: unknown = null) => ({
     id, name: id, error: null, notices: [], landings: [], escalations: [], approvals: [], needsYou: [], goals,
     engine: { state, paused: null, draining: null, active, providers: [], events: [] },
-    stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] },
+    stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] },
   });
   const working = { goalId: 'g2', phase: 'checking', attemptNumber: 1, strategy: 'direct', provider: 'p', model: '', startedAt: null };
   const status = {
@@ -416,6 +416,22 @@ test('unit: dashboard cards show hill progress and activity filters hide project
   assert.ok(!page.includes('busy-project') && page.includes('quiet-project'));
   choose('attention');
   assert.ok(text(main).includes('No projects match this filter.'));
+});
+
+test('unit: phase durations aggregate count avg max and total per phase', () => {
+  const event = (ts: number, kind: string, summary = ''): EngineEvent =>
+    ({ ts, kind, goalId: 'g', attemptId: 'a1', strategy: null, outcome: null, category: null, firstTry: null, commit: null, summary });
+  assert.deepEqual(phaseDurations([]), []);
+  assert.deepEqual(phaseDurations([
+    event(1000, 'attempt.phase', 'Attempt phase: building'),
+    event(1400, 'attempt.phase', 'Attempt phase: checking'),
+    event(1600, 'attempt.phase', 'Attempt phase: building'),
+    event(2600, 'attempt.phase', 'Attempt phase: checking'),
+    event(2700, 'attempt.succeeded'),
+  ]), [
+    { phase: 'building', count: 2, avgMs: 700, maxMs: 1000, totalMs: 1400 },
+    { phase: 'checking', count: 2, avgMs: 150, maxMs: 200, totalMs: 300 },
+  ]);
 });
 
 test('unit: dashboard cards show first-try rework and top friction as text only', async () => {
@@ -452,8 +468,8 @@ test('unit: dashboard cards show first-try rework and top friction as text only'
     runs: [
       run('busy', { landed: 3, firstTry: 2, firstTryKnown: 3, firstTryRate: 2 / 3, failures: [
         { category: 'patch-failed', count: 4 }, { category: payload, count: 3 }, { category: 'check-failed', count: 2 }, { category: 'extra', count: 1 },
-      ] }),
-      run('fresh', { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] }),
+      ], phaseDurations: [{ phase: 'building', count: 2, avgMs: 700, maxMs: 1000, totalMs: 1400 }] }),
+      run('fresh', { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] }),
     ],
     triage: { engines: 2, activeEngines: 0, landed: 3, firstTryRate: null, needsYou: 0, items: [] },
   };
@@ -469,4 +485,9 @@ test('unit: dashboard cards show first-try rework and top friction as text only'
     `Top friction: patch-failed (4), ${payload} (3), check-failed (2)`,
   ]);
   assert.ok(!all(main).some(node => node.tag === 'img'));
+  const phaseLines = all(main).filter(node => node.className.includes('phase-duration')).map(node => node.textContent);
+  assert.deepEqual(phaseLines, [
+    'building: n=2, avg 700ms, max 1.0s, total 1.4s',
+    'No phase timing data yet.',
+  ]);
 });

@@ -47,8 +47,12 @@ export type Engine = {
   providers: ProviderHealth[];
   events: EngineEvent[];
 };
+export const phaseNames = ['building', 'checking', 'reviewing', 'health'] as const;
+export type PhaseName = typeof phaseNames[number];
+export type PhaseDuration = { phase: PhaseName; count: number; avgMs: number | null; maxMs: number; totalMs: number };
 export type RunStats = {
   landed: number; firstTry: number; firstTryKnown: number; firstTryRate: number | null; failures: { category: string; count: number }[];
+  phaseDurations: PhaseDuration[];
 };
 
 export type Friction = {
@@ -393,6 +397,60 @@ function emptyEngine(state: EngineState): Engine {
   return { state, paused: null, draining: null, active: null, providers: [], events: [] };
 }
 
+const explicitPhases: Readonly<Record<string, PhaseName>> = { check: 'checking', review: 'reviewing', health: 'health' };
+
+function phaseOfEvent(event: EngineEvent): PhaseName | undefined {
+  const name = event.summary.replace(/^Attempt phase:\s*/, '').trim();
+  return name === 'health-checking' ? 'health' : (phaseNames as readonly string[]).includes(name) ? name as PhaseName : undefined;
+}
+
+// Mirrors the CLI telemetry pairing of phase transitions and explicit started/finished events over the bounded event tail.
+export function phaseDurations(events: readonly EngineEvent[]): PhaseDuration[] {
+  const samples: Record<PhaseName, number[]> = { building: [], checking: [], reviewing: [], health: [] };
+  type Open = { phase: PhaseName; at: number; dropped: boolean };
+  const transitions = new Map<string, Open>();
+  const explicit = new Map<string, Open>();
+  const close = (open: Open | undefined, at: number) => {
+    const duration = at - (open?.at ?? NaN);
+    if (open && !open.dropped && Number.isFinite(duration) && duration >= 0) samples[open.phase].push(duration);
+  };
+  for (const event of events) {
+    const at = event.ts;
+    const key = event.attemptId ?? event.goalId ?? '';
+    const [family, action] = event.kind.split('.');
+    const explicitPhase = Object.hasOwn(explicitPhases, family) ? explicitPhases[family] : undefined;
+    if (event.kind === 'attempt.phase') {
+      close(transitions.get(key), at);
+      transitions.delete(key);
+      const phase = phaseOfEvent(event);
+      if (phase) transitions.set(key, { phase, at, dropped: false });
+    } else if (explicitPhase && action === 'started') {
+      const open = transitions.get(key);
+      if (open?.phase === explicitPhase) open.dropped = true;
+      explicit.set(`${key}\0${explicitPhase}`, { phase: explicitPhase, at, dropped: false });
+    } else if (explicitPhase && action === 'finished') {
+      const id = `${key}\0${explicitPhase}`;
+      if (explicit.has(id)) {
+        close(explicit.get(id), at);
+        explicit.delete(id);
+      } else if (transitions.get(key)?.phase === explicitPhase) {
+        close(transitions.get(key), at);
+        transitions.delete(key);
+      }
+    } else if (event.kind === 'attempt.failed' || event.kind === 'attempt.succeeded') {
+      close(transitions.get(key), at);
+      transitions.delete(key);
+      for (const phase of phaseNames) explicit.delete(`${key}\0${phase}`);
+    }
+  }
+  return phaseNames.flatMap(phase => {
+    const values = samples[phase];
+    if (values.length === 0) return [];
+    const totalMs = values.reduce((sum, value) => sum + value, 0);
+    return [{ phase, count: values.length, avgMs: Math.round(totalMs / values.length), maxMs: values.reduce((max, value) => Math.max(max, value), 0), totalMs }];
+  });
+}
+
 function summarize(events: EngineEvent[], goals: GoalStatus[], landed: number): RunStats {
   const done = events.filter(isLanded);
   const known = done.filter(event => event.firstTry !== null);
@@ -408,6 +466,7 @@ function summarize(events: EngineEvent[], goals: GoalStatus[], landed: number): 
   return {
     landed, firstTry, firstTryKnown: known.length, firstTryRate: known.length ? firstTry / known.length : null,
     failures: [...counts].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([category, total]) => ({ category, count: total })),
+    phaseDurations: phaseDurations(events),
   };
 }
 
@@ -556,7 +615,7 @@ async function runStatus(target: TargetRun, id: string): Promise<RunStatus> {
     const message = targetErrors.has((error as Error)?.message) ? (error as Error).message : 'Target status is unavailable';
     return {
       id, name, error: message, notices: [], goals: [], landings: [], engine: emptyEngine('error'),
-      stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] }, friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
+      stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] }, friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
     };
   }
 }
@@ -594,7 +653,7 @@ export async function collectStatus(repo: string, targets: readonly TargetRun[] 
   // runStatus already contains its own failures, so a rejection here is a defect that must still stay on one card.
   const runs = settled.map((result, index) => result.status === 'fulfilled' ? result.value : {
     id: ids[index], name: ids[index], error: 'Target status is unavailable', notices: [], goals: [], landings: [],
-    engine: emptyEngine('error'), stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] },
+    engine: emptyEngine('error'), stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] },
     friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
   });
   const now = Date.now();
