@@ -607,10 +607,16 @@ type fakeLanding struct {
 	swapTip    string
 	swapCommit string
 	swapErr    error
+	context    string
 }
 
 func (l *fakeLanding) regularPaths() ([]string, error) { return nil, nil }
-func (l *fakeLanding) readBlob(string) ([]byte, error)  { return nil, os.ErrNotExist }
+func (l *fakeLanding) readBlob(path string) ([]byte, error) {
+	if l.context != "" && path == l.context {
+		return []byte("package main\n"), nil
+	}
+	return nil, os.ErrNotExist
+}
 func (l *fakeLanding) stage(e []gitLandEdit, _ string) (string, error) {
 	l.staged = e
 	return strings.Repeat("b", 40), nil
@@ -698,7 +704,8 @@ func goRunQueueFixture() error {
 	defer func() { queuePin, queueDispatch, queueResolvePath = oldPin, oldDispatch, oldResolve }()
 	queueResolvePath = func(path string) (string, error) { return path, nil }
 	const sample = goSourcePrefix + "sample.go"
-	manifestJSON := `{"openAiCallsPerDay":3,"openAiBuilder":{"provider":"openai","model":"a","effort":"low"},"copilotBuilder":{"provider":"copilot","model":"b","effort":"low"},"copilotReviewer":{"provider":"copilot","model":"c","effort":"high"},"goals":[{"id":"first","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]},{"id":"second","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]}]}`
+	const ctxPath = goSourcePrefix + "context.go"
+	manifestJSON := `{"openAiCallsPerDay":3,"openAiBuilder":{"provider":"openai","model":"a","effort":"low"},"copilotBuilder":{"provider":"copilot","model":"b","effort":"low"},"copilotReviewer":{"provider":"copilot","model":"c","effort":"high"},"goals":[{"id":"first","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":[],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]},{"id":"second","ambitionId":"amb","title":"t","body":"b","editableFiles":["` + sample + `"],"contextFiles":["` + ctxPath + `"],"checks":[{"args":["selfcheck"],"expectedOutput":"ok"}]}]}`
 	badManifest := []byte(strings.Replace(manifestJSON, `"openAiCallsPerDay":3`, `"openAiCallsPerDay":11`, 1))
 	manifest, err := parseQueueManifest([]byte(manifestJSON))
 	if err != nil {
@@ -725,7 +732,7 @@ func goRunQueueFixture() error {
 		errs   string
 		pend   int // index of the goal that must be dispatched
 		retry  bool
-		native int // 0 refuses via the unimplemented dispatcher, 1 lands in-process, 2 is rejected by review, 3 fails in the builder transport
+		native int // 0 refuses via the unimplemented dispatcher, 1 lands in-process, 2 is rejected by review, 3 fails in the builder transport, 4 has an unreadable context file
 	}{
 		{"landed", []bool{true, true}, 2, goRunQueueLanded(), "", -1, false, 0},
 		{"first-landed-second-pending", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: " + errQueueDispatchUnimplemented.Error() + "\n", 1, false, 0},
@@ -735,6 +742,7 @@ func goRunQueueFixture() error {
 		{"native-rejected", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: review rejected", 1, false, 2},
 		{"native-rejected-retry", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: review rejected", 1, true, 2},
 		{"native-transport-error-retry", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: builder: transport down\n", 1, true, 3},
+		{"native-context-unreadable", []bool{true, false}, 2, "", "run-queue: pending goal id=second ambitionId=amb: read context file " + ctxPath + ": file does not exist\n", 1, false, 4},
 	} {
 		caseJSON := manifestJSON
 		if tc.retry {
@@ -751,6 +759,9 @@ func goRunQueueFixture() error {
 		var forwarded []string
 		var forwardedGoals []queuePendingGoal
 		land := &fakeLanding{}
+		if tc.native != 4 {
+			land.context = ctxPath
+		}
 		infers, gates := 0, 0
 		queueDispatch = func(st string, goal queuePendingGoal) error {
 			calls++
@@ -827,6 +838,8 @@ func goRunQueueFixture() error {
 				wantGates, wantInfers = 2, 4
 			case tc.native == 3:
 				wantGates, wantInfers = 0, 1
+			case tc.native == 4:
+				wantGates, wantInfers = 0, 0
 			}
 			if infers != wantInfers || gates != wantGates || (land.swapCommit != "") != wantSwap {
 				return fmt.Errorf("run-queue %s: infers=%d gates=%d swap=%q", tc.label, infers, gates, land.swapCommit)

@@ -409,10 +409,19 @@ func (a queueNative) attempt(s queueSession, goal queuePendingGoal) error {
 		}
 	}
 	context := map[string]string{}
-	for _, path := range append(append([]string{}, contract.EditableFiles...), contract.ContextFiles...) {
+	for _, path := range contract.EditableFiles {
 		if data, ok := sources[path]; ok {
 			context[path] = string(data)
 		} else if data, err := goal.Land.readBlob(path); err == nil {
+			context[path] = string(data)
+		}
+	}
+	for _, path := range contract.ContextFiles {
+		if data, ok := sources[path]; ok {
+			context[path] = string(data)
+		} else if data, err := goal.Land.readBlob(path); err != nil {
+			return fmt.Errorf("read context file %s: %w", path, err)
+		} else {
 			context[path] = string(data)
 		}
 	}
