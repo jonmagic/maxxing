@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -371,16 +372,54 @@ func (a queueNative) dispatch(state string, goal queuePendingGoal) error {
 	return a.session(state, func(s queueSession) error { return a.attempt(s, goal) })
 }
 
+func gateSignalName(sig syscall.Signal) string {
+	switch sig {
+	case syscall.SIGHUP:
+		return "SIGHUP"
+	case syscall.SIGINT:
+		return "SIGINT"
+	case syscall.SIGQUIT:
+		return "SIGQUIT"
+	case syscall.SIGABRT:
+		return "SIGABRT"
+	case syscall.SIGKILL:
+		return "SIGKILL"
+	case syscall.SIGSEGV:
+		return "SIGSEGV"
+	case syscall.SIGPIPE:
+		return "SIGPIPE"
+	case syscall.SIGTERM:
+		return "SIGTERM"
+	}
+	return fmt.Sprintf("SIG%d", int(sig))
+}
+
 func gateEvidence(results []gateResult) ([]byte, bool, error) {
 	type gateJSON struct {
-		Kind   string   `json:"kind"`
-		Args   []string `json:"args"`
-		Passed bool     `json:"passed"`
+		Kind        string   `json:"kind"`
+		Args        []string `json:"args"`
+		Passed      bool     `json:"passed"`
+		Termination string   `json:"termination"`
+		ExitCode    *int     `json:"exitCode"`
+		Signal      *string  `json:"signal"`
+		Stdout      string   `json:"stdout"`
+		Stderr      string   `json:"stderr"`
 	}
 	evidence := make([]gateJSON, len(results))
 	passed := len(results) >= 2
 	for i, r := range results {
-		evidence[i] = gateJSON{r.kind, r.args, r.passed}
+		var code *int
+		if r.ExitCode >= 0 {
+			exit := r.ExitCode
+			code = &exit
+		}
+		var signal *string
+		if r.Signal != 0 {
+			name := gateSignalName(r.Signal)
+			signal = &name
+		}
+		evidence[i] = gateJSON{r.kind, r.args, r.passed, string(r.Status), code, signal,
+			base64.StdEncoding.EncodeToString(r.Stdout), base64.StdEncoding.EncodeToString(r.Stderr)}
 		passed = passed && r.passed
 	}
 	doc, err := json.Marshal(map[string]any{"passed": passed, "results": evidence})

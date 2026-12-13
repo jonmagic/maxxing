@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -638,12 +639,56 @@ func (l *fakeLanding) compareAndSwap(old, next string) error {
 	return l.swapErr
 }
 
-type fakeSession struct{ receipts []string }
+type fakeSession struct {
+	receipts []string
+	docs     map[string][]byte
+}
 
 func (s *fakeSession) attemptID() string                          { return strings.Repeat("a", 32) }
 func (s *fakeSession) reserveOpenAI(time.Time, int) (bool, error) { return true, nil }
-func (s *fakeSession) receipt(name string, _ []byte) error {
+func (s *fakeSession) receipt(name string, doc []byte) error {
 	s.receipts = append(s.receipts, name)
+	if s.docs == nil {
+		s.docs = map[string][]byte{}
+	}
+	s.docs[name] = doc
+	return nil
+}
+
+func gateFixtureResults(pass bool) []gateResult {
+	code := 1
+	if pass {
+		code = 0
+	}
+	detail := CommandResult{Status: CommandExited, ExitCode: code, Stdout: []byte("out\x00"), Stderr: []byte("err")}
+	return []gateResult{{kind: "build", passed: pass, CommandResult: detail}, {kind: "check", passed: pass, CommandResult: detail}}
+}
+
+// checkGateEvidenceDetail requires every result to carry execution detail.
+func checkGateEvidenceDetail(label, name string, doc []byte, pass bool) error {
+	var parsed struct {
+		Passed  bool `json:"passed"`
+		Results []map[string]any
+	}
+	if err := json.Unmarshal(doc, &parsed); err != nil {
+		return fmt.Errorf("native dispatch %s: %s evidence: %v", label, name, err)
+	}
+	wantCode := float64(1)
+	if pass {
+		wantCode = 0
+	}
+	if parsed.Passed != pass || len(parsed.Results) != 2 {
+		return fmt.Errorf("native dispatch %s: %s evidence %s", label, name, doc)
+	}
+	for _, r := range parsed.Results {
+		if r["termination"] != "exit" || r["exitCode"] != wantCode || r["signal"] != nil ||
+			r["stdout"] != "b3V0AA==" || r["stderr"] != "ZXJy" || r["passed"] != pass {
+			return fmt.Errorf("native dispatch %s: %s evidence lacks execution detail: %s", label, name, doc)
+		}
+		if _, ok := r["args"]; !ok {
+			return fmt.Errorf("native dispatch %s: %s evidence lacks args: %s", label, name, doc)
+		}
+	}
 	return nil
 }
 
@@ -682,7 +727,7 @@ func goNativeDispatchFixture() error {
 			snapshot: func(string, map[string][]byte) (string, func(), error) { return "/snap", func() {}, nil },
 			gate: func(string, map[string][]byte, []queueCheck, string, string) ([]gateResult, error) {
 				gates++
-				return []gateResult{{kind: "build", passed: tc.gatePass}, {kind: "check", passed: tc.gatePass}}, nil
+				return gateFixtureResults(tc.gatePass), nil
 			},
 			session: func(_ string, run func(queueSession) error) error { return run(session) },
 		}
@@ -695,7 +740,15 @@ func goNativeDispatchFixture() error {
 		if infers != tc.infers || gates != tc.gates || (land.swapCommit != "") != (tc.swaps == 1) {
 			return fmt.Errorf("native dispatch %s: infers=%d gates=%d swap=%q", tc.label, infers, gates, land.swapCommit)
 		}
+		if tc.gates > 0 {
+			if err := checkGateEvidenceDetail(tc.label, "gate.json", session.docs["gate.json"], tc.gatePass); err != nil {
+				return err
+			}
+		}
 		if tc.swaps == 1 {
+			if err := checkGateEvidenceDetail(tc.label, "health.json", session.docs["health.json"], true); err != nil {
+				return err
+			}
 			if land.swapTip != strings.Repeat("d", 40) || !strings.Contains(land.message, "Attempt-Id: "+session.attemptID()+"\n") || !strings.Contains(land.message, "Goal-Id: "+trailers["Goal-Id"]+"\n") {
 				return fmt.Errorf("native dispatch %s: tip=%q message=%q", tc.label, land.swapTip, land.message)
 			}
@@ -779,6 +832,7 @@ func goRunQueueFixture() error {
 			land.paths = []string{sample}
 		}
 		infers, gates := 0, 0
+		var sessions []*fakeSession
 		queueDispatch = func(st string, goal queuePendingGoal) error {
 			calls++
 			forwarded = append(forwarded, st)
@@ -805,9 +859,13 @@ func goRunQueueFixture() error {
 				snapshot: func(string, map[string][]byte) (string, func(), error) { return "/snap", func() {}, nil },
 				gate: func(string, map[string][]byte, []queueCheck, string, string) ([]gateResult, error) {
 					gates++
-					return []gateResult{{kind: "build", passed: true}, {kind: "check", passed: true}}, nil
+					return gateFixtureResults(true), nil
 				},
-				session: func(_ string, run func(queueSession) error) error { return run(&fakeSession{}) },
+				session: func(_ string, run func(queueSession) error) error {
+					s := &fakeSession{}
+					sessions = append(sessions, s)
+					return run(s)
+				},
 			}
 			return native.dispatch(st, goal)
 		}
@@ -844,6 +902,18 @@ func goRunQueueFixture() error {
 		errMatch := errOut.String() == tc.errs || tc.native == 2 && strings.HasPrefix(errOut.String(), tc.errs)
 		if status != wantStatus || out.String() != tc.out || !errMatch || calls != wantCalls {
 			return fmt.Errorf("run-queue %s: status=%d stdout=%q stderr=%q dispatches=%d", tc.label, status, out.String(), errOut.String(), calls)
+		}
+		for _, s := range sessions {
+			if doc, ok := s.docs["gate.json"]; ok {
+				if err := checkGateEvidenceDetail("run-queue "+tc.label, "gate.json", doc, true); err != nil {
+					return err
+				}
+			} else if gates > 0 {
+				return fmt.Errorf("run-queue %s: gate.json receipt missing", tc.label)
+			}
+		}
+		if tc.native == 1 && (len(sessions) != 1 || checkGateEvidenceDetail("run-queue "+tc.label, "health.json", sessions[0].docs["health.json"], true) != nil) {
+			return fmt.Errorf("run-queue %s: health.json lacks execution detail", tc.label)
 		}
 		if len(forwarded) != wantCalls || (wantCalls > 0 && forwarded[0] != state) {
 			return fmt.Errorf("run-queue %s: forwarded state %q, want %d dispatch with %q", tc.label, forwarded, wantCalls, state)
