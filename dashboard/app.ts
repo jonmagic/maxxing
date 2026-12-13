@@ -631,10 +631,42 @@ function todayChangesPage(current: Status, kind: string, runId?: string): Page {
   ] };
 }
 
+// The server keeps ambition.md verbatim, so a leading Markdown heading is dropped and paragraphs are shown as plain text.
+function ambitionParagraphs(text: string | null): string[] {
+  if (!text) return [];
+  const lines = text.split('\n');
+  while (lines.length && (!lines[0].trim() || /^\s*#{1,6}(\s|$)/.test(lines[0]))) lines.shift();
+  return lines.join('\n').split(/\n\s*\n/).map(part => part.replace(/\s*\n\s*/g, ' ').trim()).filter(Boolean);
+}
+
+function ambitionBlock(run: RunStatus, owner: boolean): HTMLElement {
+  const ambition = run.mission?.ambition;
+  const paragraphs = ambitionParagraphs(ambition?.text ?? null);
+  const identity = run.identity === 'maxxing' ? 'Maxxing' : run.identity === 'other' ? 'Not Maxxing' : 'Identity unknown';
+  const label = owner ? `${clip(run.name, 60)} · ${identity}` : `Ambition · ${clip(run.name, 60)}`;
+  const children: Node[] = [el('p', 'ambition-owner', label)];
+  if (run.error) children.push(el('p', 'ambition-text', 'Ambition unknown: this project is unavailable.'));
+  else if (paragraphs.length === 0) children.push(el('p', 'ambition-text', `Ambition unknown: ambition.md is ${ambition && ambition.state !== 'present' ? ambition.state : ambition ? 'empty' : 'not reported'}.`));
+  else {
+    children.push(el('p', 'ambition-text', paragraphs[0]));
+    if (paragraphs.length > 1) children.push(el('details', 'ambition-more', '', [el('summary', '', 'Read the rest'), ...paragraphs.slice(1).map(part => el('p', '', part))]));
+    if (ambition?.truncated) children.push(el('small', '', 'This text is truncated; the full ambition is in ambition.md.'));
+  }
+  children.push(link(`ambition:${run.id}`, projectHref(run), [el('span', '', 'Open project')]));
+  return el('section', 'ambition-block', '', children);
+}
+
+function ambitionNodes(current: Status): Node[] {
+  if (current.runs.length === 0) return [el('section', 'ambition-block', '', [el('p', 'ambition-owner', 'Ambition'), el('p', 'ambition-text', 'No projects are configured, so there is no ambition to show.')])];
+  const owner = current.runs.length > 1;
+  return current.runs.slice(0, 8).map(run => ambitionBlock(run, owner));
+}
+
 function todayPage(current: Status): Page {
   const { state, text } = shellState(current);
   const needs = current.triage.items.slice(0, triageVisible);
   const body: Node[] = [
+    ...ambitionNodes(current),
     el('p', 'state', '', [pill(state), el('span', '', text)]),
     heading(`Needs you (${current.triage.needsYou})`),
     needs.length

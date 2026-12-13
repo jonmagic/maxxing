@@ -1543,3 +1543,67 @@ test('browser: History Learning shows each field, links known project and goal, 
     assert.ok(!shell.all().some(node => node.tag === 'img'));
   });
 });
+
+const withAmbition = (run: Record<string, unknown>, ambition: unknown) => { run.mission = { targetId: String(run.id), observedAt: 1, ambition, hills: [], goals: [], sources: [], unknowns: [] }; };
+
+test('browser: Today leads with the live ambition as plain text before activity and Needs you', async () => {
+  const hostile = '<img src=x onerror=alert(1)>';
+  const status = previewStatus('blocked') as { runs: Record<string, unknown>[] };
+  status.runs = status.runs.slice(0, 1);
+  withAmbition(status.runs[0], { state: 'present', text: `# Ambition\n\nExpand what people can build ${hostile}.\nSecond line of the opening.\n\nA later paragraph.\n`, truncated: true });
+  const shell = bootShell('#/today', { current: status });
+  await shell.settle();
+  const page = shell.text(shell.main).replace(/\s+/g, ' ');
+  const lead = shell.all().find(node => node.className === 'ambition-text')!;
+  assert.equal(lead.textContent, `Expand what people can build ${hostile}. Second line of the opening.`);
+  assert.ok(!page.includes('# Ambition'));
+  assert.ok(page.indexOf('Expand what people') < page.indexOf('Needs you') && page.indexOf('Expand what people') < page.indexOf('Waiting for your judgment'));
+  const children = shell.main.children;
+  assert.equal(children[0].tag, 'header');
+  assert.equal(children[1].className, 'banner fresh');
+  assert.equal(children[2].className, 'ambition-block');
+  const more = shell.all().find(node => node.tag === 'details')!;
+  assert.ok(shell.text(more).includes('A later paragraph.'));
+  assert.ok(page.includes('truncated'));
+  assert.equal(shell.find('ambition:alpha')?.getAttribute('href'), '#/projects/alpha');
+  assert.ok(!shell.all().some(node => node.tag === 'img' || node.tag === 'form' || node.tag === 'button'));
+});
+
+test('browser: the ambition block is styled centered rather than left-anchored', () => {
+  const html = readFileSync(join(here, 'index.html'), 'utf8');
+  const rule = html.split('\n').find(line => line.includes('main.phone .ambition-block {'))!;
+  assert.match(rule, /text-align:\s*center/);
+  assert.doesNotMatch(rule, /border-left/);
+});
+
+test('browser: Today shows a changed ambition after refresh', async () => {
+  const status = previewStatus('active') as { runs: Record<string, unknown>[] };
+  status.runs = status.runs.slice(0, 1);
+  withAmbition(status.runs[0], { state: 'present', text: 'First direction.', truncated: false });
+  const source = { current: status as Record<string, unknown> | null };
+  const shell = bootShell('#/today', source);
+  await shell.settle();
+  assert.ok(shell.text(shell.main).includes('First direction.'));
+  withAmbition(status.runs[0], { state: 'present', text: 'Second direction.', truncated: false });
+  await shell.refresh();
+  const page = shell.text(shell.main);
+  assert.ok(page.includes('Second direction.') && !page.includes('First direction.'));
+});
+
+test('browser: Today names each project and admits missing ambition', async () => {
+  const status = previewStatus('active') as { runs: Record<string, unknown>[] };
+  withAmbition(status.runs[0], { state: 'present', text: 'Alpha direction.', truncated: false });
+  delete status.runs[1].mission;
+  const shell = bootShell('#/today', { current: status });
+  await shell.settle();
+  const blocks = shell.all().filter(node => node.className === 'ambition-block');
+  assert.equal(blocks.length, 2);
+  const [first, second] = blocks.map(node => shell.text(node).replace(/\s+/g, ' '));
+  assert.ok(first.includes('alpha') && first.includes('Alpha direction.'));
+  assert.ok(second.includes('beta') && second.includes('Ambition unknown') && !second.includes('Alpha direction.'));
+  assert.ok(first.includes('Identity unknown'));
+
+  const none = bootShell('#/today', { current: previewStatus('empty') });
+  await none.settle();
+  assert.ok(none.text(none.main).includes('no ambition to show'));
+});
