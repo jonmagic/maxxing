@@ -1337,6 +1337,10 @@ test('browser: DOM assertions for the phone shell are separate from the measured
   assert.match(html, /safe-area-inset-bottom/);
   assert.match(html, /safe-area-inset-left/);
   assert.match(html, /a:focus-visible/);
+  assert.match(rule('main.phone h1'), /color: var\(--orange\)/);
+  assert.match(rule('main.phone h1:focus, main.phone h1:focus-visible'), /outline: none/);
+  assert.doesNotMatch(html, /main\.phone h1:focus-visible\s*,[^{]*\{[^}]*outline: 3px/);
+  assert.match(rule('main.phone a:focus-visible'), /outline: 3px solid var\(--orange\)/);
 
   // Computed layout model from those declarations; a real browser or device must still confirm it.
   for (const viewport of [320, 390, 430]) {
