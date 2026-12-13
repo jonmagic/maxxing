@@ -12,7 +12,7 @@ import { goalHash, targetGoalHash } from '../implementations/typescript/src/Maxx
 import { markdownContractHash } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
 import { createDashboard } from './http.ts';
 import type { Dashboard } from './http.ts';
-import { buildCapabilities, buildEvidence, buildPlanning, collectMission, collectStatus, phaseDurations } from './status.ts';
+import { buildCapabilities, buildEvidence, buildLearning, buildPlanning, collectMission, collectStatus, phaseDurations } from './status.ts';
 import type { EngineEvent, Status, TargetRun } from './status.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -1144,4 +1144,121 @@ test('browser: history searches capability names and aliases and links results t
   await shell.go('#/history/capability/missing');
   assert.ok(shell.text(shell.main).includes('Capability not found'));
   assert.ok(!shell.all().some(node => node.tag === 'img'));
+});
+
+const exp = (id: string, hypothesisId: string, extra: Record<string, unknown> = {}) => ({
+  id, hypothesisId, goalId: 'example', status: 'completed', result: 'supported', evidence: ['rec-1'], hypothesis: `H ${hypothesisId}`,
+  baseline: 'Before', experiment: 'Try it', observations: ['seen'], decision: 'Keep', completedAt: '2026-03-08T12:00:00Z', ...extra,
+});
+const learningRun = (id: string, raw: unknown, state = 'present') => ({
+  ...(previewStatus('active').runs as Record<string, unknown>[])[0], id, name: id,
+  learning: buildLearning(id, raw, new Set(['example']), state as 'present'),
+});
+
+async function learningShell(hash: string, time: string, runs: Record<string, unknown>[]) {
+  const shell = bootShell(hash, { current: { ...previewStatus('active'), time: Date.parse(time), runs } });
+  await shell.settle();
+  return shell;
+}
+
+async function withZone<T>(zone: string, body: () => Promise<T>): Promise<T> {
+  const previous = process.env.TZ;
+  process.env.TZ = zone;
+  try { return await body(); } finally {
+    if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous;
+  }
+}
+
+const summaryPill = (shell: ReturnType<typeof bootShell>) => shell.all().filter(node => node.className.startsWith('pill')).at(-1)!.textContent;
+
+test('unit: learning groups repeat deliveries, classifies conflicts and keeps unfinished studies out of tested outcomes', () => {
+  const learning = buildLearning('alpha', [
+    exp('r1', 'h1', { ingestedAt: 1 }), exp('r1', 'h1', { ingestedAt: 2, result: 'refuted' }),
+    exp('r2', 'h2'), exp('r3', 'h2', { result: 'refuted' }),
+    exp('r4', 'h3', { status: 'running', completedAt: null, result: null }),
+    exp('r5', 'h4', { status: 'proposed', completedAt: null, result: null, evidence: [] }),
+    exp('r6', 'h5', { evidence: [] }),
+    exp('r7', 'h6', { result: 'refuted' }),
+    exp('bad id', 'h7'),
+  ], new Set(['example']));
+  const by = (id: string) => learning.items.find(item => item.hypothesisId === id)!;
+  assert.equal(learning.skipped, 1);
+  assert.equal(by('h1').runs.length, 1);
+  assert.equal(by('h1').result, 'refuted');
+  assert.equal(by('h2').result, 'inconclusive');
+  assert.ok(by('h2').conflict?.includes('disagree'));
+  assert.equal(by('h3').stage, 'unfinished');
+  assert.equal(by('h4').stage, 'proposed');
+  assert.equal(by('h5').stage, 'unconfirmed');
+  assert.equal(by('h5').result, null);
+  assert.equal(by('h6').stage, 'tested');
+  assert.equal(by('h6').result, 'refuted');
+  assert.equal(buildLearning('alpha', undefined, new Set(), 'absent').state, 'absent');
+  assert.equal(buildLearning('alpha', {}).state, 'malformed');
+});
+
+test('browser: Today counts distinct target and hypothesis pairs completed in the local day, including DST and midnight edges', async () => {
+  await withZone('America/New_York', async () => {
+    // 2026-03-08 is a 23-hour day in New York: 05:00Z to 04:00Z the next day.
+    const runs = [learningRun('alpha', [
+      exp('a1', 'h1', { completedAt: '2026-03-08T04:59:59Z' }),
+      exp('a2', 'h2', { completedAt: '2026-03-08T05:00:00Z' }),
+      exp('a3', 'h3', { completedAt: '2026-03-09T03:59:59Z' }),
+      exp('a4', 'h4', { completedAt: '2026-03-09T04:00:00Z' }),
+      exp('a3', 'h3', { completedAt: '2026-03-09T03:59:59Z', ingestedAt: '2026-03-12T00:00:00Z' }),
+      exp('a5', 'h3', { completedAt: '2026-03-08T20:00:00Z', result: 'refuted' }),
+      exp('a6', 'h5', { completedAt: '2026-03-08T20:00:00Z', evidence: [] }),
+      exp('a7', 'h6', { status: 'running', completedAt: null, result: null }),
+    ]), learningRun('beta', [exp('b1', 'h2', { completedAt: '2026-03-08T21:00:00Z', result: 'refuted' })])];
+    const shell = await learningShell('#/today', '2026-03-08T16:00:00Z', runs);
+    const page = shell.text(shell.main);
+    assert.equal(summaryPill(shell), '3');
+    assert.ok(page.includes('2026-03-08'));
+    assert.ok(page.includes('America/New_York'));
+    assert.ok(page.includes('UTC-04:00'));
+    assert.ok(page.includes('1 supported, 1 refuted, 1 inconclusive'));
+    assert.ok(page.includes('runs disagree'));
+    assert.ok(!page.includes('Coverage is incomplete'));
+  });
+});
+
+test('browser: Today shows a lower bound or unknown for missing coverage, never a false zero', async () => {
+  await withZone('UTC', async () => {
+    const done = exp('a1', 'h1', { completedAt: '2026-01-10T01:00:00Z' });
+    const lower = await learningShell('#/today', '2026-01-10T12:00:00Z', [learningRun('alpha', [done]), learningRun('beta', undefined, 'absent')]);
+    assert.equal(summaryPill(lower), 'At least 1');
+    assert.ok(lower.text(lower.main).includes('lower bound'));
+    const none = await learningShell('#/today', '2026-01-10T12:00:00Z', [learningRun('beta', undefined, 'absent')]);
+    assert.equal(summaryPill(none), 'Unknown');
+    assert.ok(none.text(none.main).includes('not zero'));
+    const empty = await learningShell('#/today', '2026-01-10T12:00:00Z', [learningRun('gamma', [], 'empty')]);
+    assert.equal(summaryPill(empty), '0');
+    const missing = await learningShell('#/today', '2026-01-10T12:00:00Z', [{ ...learningRun('delta', []), learning: undefined }]);
+    assert.equal(summaryPill(missing), 'Unknown');
+    const bare = await learningShell('#/today', '2026-01-10T12:00:00Z', []);
+    assert.equal(summaryPill(bare), 'Unknown');
+  });
+});
+
+test('browser: History Learning shows each field, links known project and goal, and separates proposed from tested', async () => {
+  await withZone('UTC', async () => {
+    const hostile = '<img src=x onerror=alert(1)>';
+    const runs = [learningRun('alpha', [
+      exp('a1', 'h1', { hypothesis: hostile, completedAt: '2026-01-10T01:00:00Z' }),
+      exp('a2', 'h2', { status: 'running', completedAt: null, result: null, evidence: [] }),
+      exp('a3', 'h3', { status: 'proposed', completedAt: null, result: null, evidence: [], goalId: 'unknown-goal' }),
+    ])];
+    const shell = await learningShell('#/history', '2026-01-10T12:00:00Z', runs);
+    assert.equal(shell.find('learning')?.getAttribute('href'), '#/history/learning');
+    await shell.go('#/history/learning');
+    const page = shell.text(shell.main);
+    for (const word of ['Hypothesis', 'Baseline', 'Experiment', 'Observations', 'Result', 'Supporting records', 'Decision', 'rec-1', 'Tested outcome', 'Unfinished experiment', 'Proposed study, not run', 'Goal: not known', hostile]) {
+      assert.ok(page.includes(word), word);
+    }
+    assert.equal(shell.find('learning-project:alpha:h1')?.getAttribute('href'), '#/projects/alpha');
+    assert.equal(shell.find('learning-goal:alpha:h1')?.getAttribute('href'), '#/projects/alpha/goals/example');
+    assert.equal(shell.find('learning-goal:alpha:h3'), undefined);
+    assert.equal(shell.find('parent')?.getAttribute('href'), '#/history');
+    assert.ok(!shell.all().some(node => node.tag === 'img'));
+  });
 });

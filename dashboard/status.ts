@@ -80,7 +80,20 @@ export type RunStatus = {
   evidence: Evidence;
   capabilities: Capability[];
   planning: Planning;
+  learning: Learning;
 };
+
+export type LearningStage = 'proposed' | 'unfinished' | 'unconfirmed' | 'tested';
+export type LearningResult = 'supported' | 'refuted' | 'inconclusive';
+// A run counts only when it is completed, has a valid result and completion time, and names supporting records.
+export type LearningRun = { id: string; completedAt: number | null; result: LearningResult | null; counted: boolean };
+export type LearningItem = {
+  key: string; targetId: string; hypothesisId: string; goalId: string | null; hypothesis: string; baseline: string | null;
+  experiment: string | null; observations: string[]; stage: LearningStage; result: LearningResult | null; conflict: string | null;
+  supporting: string[]; decision: string | null; completedAt: number | null; runs: LearningRun[]; gaps: string[];
+};
+// Absent means the instrument never wrote the file, so the count is unknown, not zero.
+export type Learning = { state: SourceState; items: LearningItem[]; skipped: number; truncated: boolean };
 
 // Attempted, verified and landed are separate claims. Each row joins one attempt only; evidence is never combined across attempts.
 export type EvidenceKind = 'attempt' | 'failure' | 'check' | 'review' | 'health' | 'landing' | 'reversal';
@@ -1073,6 +1086,86 @@ export function buildPlanning(input: PlanningInput): Planning {
   return { health, readiness, recommendation, items: items.slice(0, planningItemCap), omitted: Math.max(0, items.length - planningItemCap), lastPlan };
 }
 
+const learningRecordCap = 200;
+export const emptyLearning = (state: SourceState = 'unknown'): Learning => ({ state, items: [], skipped: 0, truncated: false });
+
+function learningStrings(value: unknown, count: number, cap: number): string[] {
+  return (Array.isArray(value) ? value : []).slice(0, count).map(item => scrub(item, cap)).filter(item => item !== '');
+}
+
+// Groups repeated deliveries of one run id, then runs of one (target, hypothesis id), so each hypothesis counts once.
+export function buildLearning(targetId: string, raw: unknown, goalIds: ReadonlySet<string> = new Set(), state: SourceState = 'present'): Learning {
+  if (state !== 'present' && state !== 'empty') return emptyLearning(state);
+  if (!Array.isArray(raw)) return emptyLearning('malformed');
+  const truncated = raw.length > learningRecordCap;
+  let skipped = 0;
+  const runs = new Map<string, { run: LearningRun; source: Json; ingested: number }>();
+  for (const entry of raw.slice(0, learningRecordCap)) {
+    const source = record(entry);
+    const id = text(source.id);
+    const hypothesisId = text(source.hypothesisId);
+    if (!idPattern.test(id) || !idPattern.test(hypothesisId)) { skipped++; continue; }
+    const status = text(source.status);
+    const completedAt = status === 'completed' ? when(source.completedAt) : null;
+    const result = ['supported', 'refuted', 'inconclusive'].includes(text(source.result)) ? text(source.result) as LearningResult : null;
+    const backed = learningStrings(source.evidence, 10, 80).length > 0;
+    const counted = status === 'completed' && completedAt !== null && result !== null && backed;
+    const run: LearningRun = { id, completedAt, result: status === 'completed' ? result : null, counted };
+    const ingested = when(source.ingestedAt) ?? 0;
+    const key = `${hypothesisId}\u0000${id}`;
+    const previous = runs.get(key);
+    if (!previous || ingested >= previous.ingested) runs.set(key, { run, source, ingested });
+  }
+  const groups = new Map<string, { run: LearningRun; source: Json; ingested: number }[]>();
+  for (const entry of runs.values()) {
+    const hypothesisId = text(entry.source.hypothesisId);
+    groups.set(hypothesisId, [...groups.get(hypothesisId) ?? [], entry]);
+  }
+  const items = [...groups.entries()].map(([hypothesisId, entries]): LearningItem => {
+    const time = (entry: typeof entries[number]) => entry.run.completedAt ?? entry.ingested;
+    entries.sort((a, b) => time(b) - time(a));
+    const counted = entries.filter(entry => entry.run.counted);
+    const latest = (counted[0] ?? entries[0]).source;
+    const results = new Set(counted.map(entry => entry.run.result));
+    const tally = ['supported', 'refuted', 'inconclusive'].map(name => [name, counted.filter(entry => entry.run.result === name).length] as const).filter(([, n]) => n > 0);
+    const conflict = results.size > 1 ? `Runs disagree: ${tally.map(([name, n]) => `${n} ${name}`).join(', ')}.` : null;
+    const stage: LearningStage = counted.length > 0 ? 'tested'
+      : entries.some(entry => text(entry.source.status) === 'completed') ? 'unconfirmed'
+      : entries.some(entry => ['running', 'started', 'in-progress'].includes(text(entry.source.status))) ? 'unfinished' : 'proposed';
+    const goalId = text(latest.goalId);
+    const gaps: string[] = [];
+    if (stage === 'unconfirmed') gaps.push('Completed without a valid result, completion time or supporting records, so it is not counted.');
+    const baseline = scrub(latest.baseline, 300) || null;
+    if (stage === 'tested' && baseline === null) gaps.push('Baseline is not recorded.');
+    if (goalId === '' || !goalIds.has(goalId)) gaps.push('Goal is not known.');
+    return {
+      key: `${targetId}:${hypothesisId}`, targetId: tidy(targetId), hypothesisId, goalId: goalIds.has(goalId) ? goalId : null,
+      hypothesis: scrub(latest.hypothesis, 300), baseline, experiment: scrub(latest.experiment, 300) || null,
+      observations: learningStrings(latest.observations, 5, 200), stage,
+      result: stage === 'tested' ? (conflict ? 'inconclusive' : counted[0].run.result) : null, conflict,
+      supporting: [...new Set(counted.flatMap(entry => learningStrings(entry.source.evidence, 10, 80)))].slice(0, 10),
+      decision: scrub(latest.decision, 300) || null, completedAt: counted[0]?.run.completedAt ?? null,
+      runs: entries.map(entry => entry.run), gaps,
+    };
+  }).sort((a, b) => (b.completedAt ?? 0) - (a.completedAt ?? 0));
+  return { state: raw.length === 0 ? 'empty' : 'present', items, skipped, truncated };
+}
+
+async function readLearning(state: string, targetId: string, goalIds: ReadonlySet<string>): Promise<Learning> {
+  const path = join(state, 'experiments.json');
+  const meta = await lstat(path).catch(() => undefined);
+  if (!meta) return emptyLearning('absent');
+  if (meta.isSymbolicLink()) return emptyLearning('symlink');
+  if (!meta.isFile()) return emptyLearning('unreadable');
+  if (meta.size > documentCap) return emptyLearning('oversize');
+  try {
+    const raw = await readJson(path, true);
+    return buildLearning(targetId, raw, goalIds, Array.isArray(raw) && raw.length === 0 ? 'empty' : 'present');
+  } catch {
+    return emptyLearning('malformed');
+  }
+}
+
 async function runStatusInner({ store, state, manifest }: TargetRun, id: string, name: string): Promise<RunStatus> {
   const [{ goals: configured, skipped }, admitted, failureState, allLandings, files] = await Promise.all([
     stage('Goal manifest is unreadable', loadGoals(manifest)),
@@ -1176,6 +1269,7 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
     id, name, error: null, notices: skipped > 0 ? [`${skipped} goal ${skipped === 1 ? 'file was' : 'files were'} skipped`] : [],
     goals, landings: landings.slice(0, 12).map(publicLanding), engine, stats, friction: frictionSummary(stats, files.active, now), needsYou,
     escalations: files.escalations, approvals, mission, evidence, capabilities: buildCapabilities(id, declarations, evidence), planning,
+    learning: await readLearning(state, id, new Set(goals.map(goal => goal.id))).catch(() => emptyLearning('unreadable')),
   };
 }
 
@@ -1213,7 +1307,7 @@ async function runStatus(target: TargetRun, id: string): Promise<RunStatus> {
     return {
       id, name, error: message, notices: [], goals: [], landings: [], engine: emptyEngine('error'),
       stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] }, friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
-      mission: emptyMission(id, Date.now()), evidence: emptyEvidence(), capabilities: [], planning: emptyPlanning(),
+      mission: emptyMission(id, Date.now()), evidence: emptyEvidence(), capabilities: [], planning: emptyPlanning(), learning: emptyLearning(),
     };
   }
 }
@@ -1253,7 +1347,7 @@ export async function collectStatus(repo: string, targets: readonly TargetRun[] 
     id: ids[index], name: ids[index], error: 'Target status is unavailable', notices: [], goals: [], landings: [],
     engine: emptyEngine('error'), stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] },
     friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [], mission: emptyMission(ids[index], Date.now()), evidence: emptyEvidence(), capabilities: [],
-    planning: emptyPlanning(),
+    planning: emptyPlanning(), learning: emptyLearning(),
   });
   const now = Date.now();
   return {

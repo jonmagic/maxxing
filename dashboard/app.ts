@@ -333,6 +333,7 @@ function shellRoute(): string[] | undefined {
     return [tab, clip(parts[1], 200), ...detail];
   }
   if (tab === 'history' && parts[0] === tab && parts[1] === 'capability' && parts[2]) return [tab, 'capability', clip(parts[2], 300)];
+  if (tab === 'history' && parts[0] === tab && parts[1] === 'learning') return [tab, 'learning'];
   return tab !== 'today' && parts[0] === tab && parts[1] ? [tab, clip(parts[1], 200)] : [tab];
 }
 
@@ -376,6 +377,81 @@ function routeLine(landed: number, total: number): HTMLElement {
 const landedCount = (run: RunStatus) => run.goals.filter(goal => goal.state === 'landed').length;
 const heading = (text: string) => el('h2', '', text);
 
+type LearningResultName = 'supported' | 'refuted' | 'inconclusive';
+const learningOf = (current: Status) => current.runs.flatMap(run => (run.learning?.items ?? []).map(item => ({ run, item })));
+
+function zoneLabel(date: Date): string {
+  const offset = -date.getTimezoneOffset();
+  const sign = offset < 0 ? '-' : '+';
+  const abs = Math.abs(offset);
+  const utc = `UTC${sign}${String(Math.floor(abs / 60)).padStart(2, '0')}:${String(abs % 60).padStart(2, '0')}`;
+  let zone = '';
+  try { zone = typeof Intl === 'undefined' ? '' : String(Intl.DateTimeFormat().resolvedOptions().timeZone ?? ''); } catch { zone = ''; }
+  return zone ? `${clip(zone, 60)} (${utc})` : utc;
+}
+
+// The day runs from device-local midnight to the next local midnight, so a DST day may be 23 or 25 hours long.
+function localDay(time: number) {
+  const at = new Date(time);
+  const start = new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime();
+  const end = new Date(at.getFullYear(), at.getMonth(), at.getDate() + 1).getTime();
+  const date = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, '0')}-${String(at.getDate()).padStart(2, '0')}`;
+  return { start, end, label: `${date} ${zoneLabel(at)}` };
+}
+
+// Counts distinct (target, hypothesis id) pairs with a counted run completed in the displayed day, by completion time. Unknown sources make the count a lower bound.
+function learningSummary(current: Status) {
+  const day = localDay(current.time);
+  const hypotheses = new Map<string, { target: string; hypothesisId: string; results: Set<LearningResultName>; runs: number }>();
+  let complete = current.runs.length > 0;
+  let known = 0;
+  const gaps: string[] = [];
+  for (const run of current.runs) {
+    const learning = run.learning;
+    if (!learning || (learning.state !== 'present' && learning.state !== 'empty')) {
+      complete = false;
+      gaps.push(`${clip(run.name, 40)}: experiment records are unavailable.`);
+      continue;
+    }
+    known++;
+    if (learning.truncated || learning.skipped > 0) {
+      complete = false;
+      gaps.push(`${clip(run.name, 40)}: some experiment records were skipped or truncated.`);
+    }
+    for (const item of learning.items) {
+      const today = item.runs.filter(entry => entry.counted && entry.completedAt !== null && entry.completedAt >= day.start && entry.completedAt < day.end);
+      if (today.length === 0) continue;
+      hypotheses.set(`${run.id}\u0000${item.hypothesisId}`, {
+        target: run.name, hypothesisId: item.hypothesisId, runs: today.length,
+        results: new Set(today.map(entry => entry.result as LearningResultName)),
+      });
+    }
+  }
+  const outcomes = { supported: 0, refuted: 0, inconclusive: 0 };
+  const conflicts: string[] = [];
+  for (const entry of hypotheses.values()) {
+    if (entry.results.size > 1) {
+      outcomes.inconclusive++;
+      conflicts.push(`${clip(entry.target, 40)} / ${clip(entry.hypothesisId, 60)}: ${entry.runs} runs disagree (${[...entry.results].sort().join(', ')}), so the result is inconclusive.`);
+    } else outcomes[[...entry.results][0]]++;
+  }
+  return { day, count: hypotheses.size, known, complete, gaps, outcomes, conflicts };
+}
+
+function learningSummaryNodes(current: Status): Node[] {
+  const summary = learningSummary(current);
+  const value = summary.complete ? String(summary.count) : summary.known > 0 ? `At least ${summary.count}` : 'Unknown';
+  return [
+    heading('Hypotheses tested today'),
+    el('p', 'state', '', [pill(summary.complete ? 'completed' : 'stale', value), el('span', '', `${summary.day.label}, local midnight to next midnight, by completion time.`)]),
+    ...(summary.known > 0 ? [el('p', 'muted', `${summary.outcomes.supported} supported, ${summary.outcomes.refuted} refuted, ${summary.outcomes.inconclusive} inconclusive. Retries, checks and calls alone count nothing.`)] : []),
+    ...summary.conflicts.slice(0, 3).map(line => el('p', 'muted', line)),
+    ...(summary.complete ? [] : [el('p', 'muted', `Coverage is incomplete, so this is ${summary.known > 0 ? 'a lower bound' : 'unknown'}, not zero.`)]),
+    ...summary.gaps.slice(0, 3).map(line => el('p', 'muted', line)),
+    link('learning', '#/history/learning', [el('span', '', 'Open Learning in History')]),
+  ];
+}
+
 function todayPage(current: Status): Page {
   const { state, text } = shellState(current);
   const needs = current.triage.items.slice(0, triageVisible);
@@ -394,6 +470,7 @@ function todayPage(current: Status): Page {
       ])])))
       : el('p', 'muted', 'Nothing has landed yet.'),
     el('p', 'muted', `${plural(current.triage.landed, 'goal')} landed across ${plural(current.runs.length, 'project')}.`),
+    ...learningSummaryNodes(current),
   ];
   return { title: 'Today', parent: null, body };
 }
@@ -591,7 +668,46 @@ function historyPage(current: Status): Page {
       el('b', '', clip(landing.goal, 80)), el('span', '', clip(landing.subject)), el('small', '', `${landing.commit} · ${ago(landing.time, current.time)}`),
     ])])))];
   return { title: 'History', parent: null, body: [
-    input, heading(`Capabilities (${matches.length})`), ...results, heading('Recent landings'), ...landings,
+    input, link('learning', '#/history/learning', [el('b', '', 'Learning'), el('span', '', 'Hypotheses, experiments and the decisions they led to')]),
+    heading(`Capabilities (${matches.length})`), ...results, heading('Recent landings'), ...landings,
+  ] };
+}
+
+const stageLabels: Record<string, string> = {
+  tested: 'Tested outcome', proposed: 'Proposed study, not run', unfinished: 'Unfinished experiment', unconfirmed: 'Completed, not confirmed',
+};
+const resultLabels: Record<string, string> = { supported: 'Supported', refuted: 'Refuted (negative result)', inconclusive: 'Inconclusive' };
+
+function learningPage(current: Status): Page {
+  const parent = { label: 'History', href: '#/history' };
+  const items = learningOf(current).sort((a, b) => (b.item.completedAt ?? 0) - (a.item.completedAt ?? 0));
+  const unknown = current.runs.filter(run => !run.learning || (run.learning.state !== 'present' && run.learning.state !== 'empty'));
+  const partial = current.runs.some(run => run.learning && (run.learning.truncated || run.learning.skipped > 0));
+  const card = ({ run, item }: ReturnType<typeof learningOf>[number]): HTMLElement => {
+    const field = (label: string, value: string | null) => el('p', 'muted', `${label}: ${value === null || value === '' ? 'not recorded' : clip(value, 300)}`);
+    const goal = item.goalId === null ? el('p', 'muted', 'Goal: not known')
+      : link(`learning-goal:${run.id}:${item.hypothesisId}`, projectHref(run, 'goals', item.goalId), [el('span', '', `Goal ${clip(item.goalId, 80)}`)]);
+    return el('li', '', '', [
+      el('p', 'row-text', '', [pill(item.stage === 'tested' ? 'completed' : 'stale', stageLabels[item.stage] ?? item.stage), el('b', '', clip(item.hypothesisId, 80))]),
+      field('Hypothesis', item.hypothesis),
+      field('Baseline', item.baseline),
+      field('Experiment', item.experiment),
+      el('p', 'muted', `Observations: ${item.observations.length ? item.observations.map(line => clip(line, 200)).join('; ') : 'not recorded'}`),
+      field('Result', item.result ? (resultLabels[item.result] ?? item.result) : 'no tested result yet'),
+      ...(item.conflict ? [el('p', 'muted', item.conflict)] : []),
+      el('p', 'muted', `Supporting records: ${item.supporting.length ? item.supporting.map(id => clip(id, 80)).join(', ') : 'none recorded'}`),
+      field('Decision', item.decision),
+      el('small', '', `${clip(run.name, 40)} · ${item.completedAt === null ? 'not completed' : `completed ${day(item.completedAt)}`}`),
+      link(`learning-project:${run.id}:${item.hypothesisId}`, projectHref(run), [el('span', '', `Project ${clip(run.name, 60)}`)]),
+      goal,
+      ...item.gaps.slice(0, 3).map(gap => el('small', '', clip(gap))),
+    ]);
+  };
+  return { title: 'Learning', parent, body: [
+    el('p', 'muted', 'Only completed experiments with a result, a completion time and supporting records are tested outcomes. Proposed and unfinished studies are shown separately.'),
+    ...(unknown.length || partial ? [el('p', 'muted', 'Some experiment records are missing or partial, so this list may be incomplete. That is unknown, not none.')] : []),
+    heading(`Hypotheses (${items.length})`),
+    items.length ? el('ul', 'rows', '', items.slice(0, 40).map(card)) : el('p', 'muted', 'No hypotheses are recorded.'),
   ] };
 }
 
@@ -645,7 +761,7 @@ function renderShell(current: Status, route: string[]): void {
   const [tab, id] = route;
   const page = tab === 'projects' ? (id ? (route[2] === 'hills' ? hillPage(current, id, route[3]) : route[2] === 'goals' ? goalPage(current, id, route[3])
     : route[2] === 'evidence' ? evidencePage(current, id, route[3]) : projectPage(current, id)) : projectsPage(current))
-    : tab === 'history' ? (id === 'capability' && route[2] ? capabilityPage(current, route[2]) : id ? historyEntry(current, id) : historyPage(current)) : todayPage(current);
+    : tab === 'history' ? (id === 'learning' ? learningPage(current) : id === 'capability' && route[2] ? capabilityPage(current, route[2]) : id ? historyEntry(current, id) : historyPage(current)) : todayPage(current);
   const title = el('h1', '', page.title);
   title.setAttribute('tabindex', '-1');
   title.setAttribute('data-key', 'title');
