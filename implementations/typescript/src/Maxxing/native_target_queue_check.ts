@@ -452,4 +452,59 @@ export async function validateTargetQueueFixture(): Promise<void> {
   assert.deepEqual(targetEdits(goal, `\`\`\`\n${proposal}\n\`\`\``, targetOriginals), expectedEdits);
   assert.throws(() => targetEdits(goal, `Here:\n\`\`\`json\n${proposal}\n\`\`\``, targetOriginals), /Invalid native contract/);
   assert.throws(() => targetEdits(goal, `\`\`\`json\n${proposal}\n\`\`\`\nExtra`, targetOriginals), /Invalid native contract/);
+
+  // Workspace mode: the first attempt stages no change so the queue retries; the second stops the run.
+  const workspaceSettingsBytes = Buffer.from(JSON.stringify({
+    branch: 'main', editable: ['src/**'], protected: [], checks: [['check-one']], health: [['health-one']],
+    landing: 'local', builderMode: 'workspace',
+  }));
+  for (const [name, reserved, claude, openAiDown, expected] of [
+    ['reserved', true, false, false, ['openai', 'copilot']],
+    ['fallback', false, false, false, ['copilot', 'copilot']],
+    ['reserved-claude-retry', true, true, false, ['openai', 'claude']],
+    ['outage', true, false, true, ['copilot', 'copilot']],
+  ] as const) {
+    const log: string[] = [];
+    const settings = parseTargetSettings(workspaceSettingsBytes);
+    const queue = { goals: [goal], openAiCallsPerDay: 2, retryFailedCandidate: true, openAiBuilder, copilotBuilder, copilotReviewer,
+      ...(claude && { claudeBuilder }) };
+    const routes: string[] = [];
+    let attempt = 0;
+    await assert.rejects(() => runTargetQueue('bare', 'state', 'manifest', 'settings', {
+      read: () => workspaceSettingsBytes,
+      parseSettings: () => settings,
+      parseQueue: () => queue,
+      storage: () => ({ store: '/bare', stateDir: '/state' }),
+      async state(_directory, use) {
+        await use({
+          reserve(limit: number) { log.push('reserve'); assert.equal(limit, 2); return reserved; },
+          newAttempt() { return { id: `attempt-${++attempt}`, write() {} }; },
+          connectivity: {
+            assertAvailable(route: { provider: string }) {
+              log.push(`available:${route.provider}`);
+              if (openAiDown && route.provider === 'openai') throw new Error('Provider unavailable: openai is cooling down');
+            },
+            call(route: { provider: string }, use: () => unknown) { log.push(`call:${route.provider}`); return use(); },
+          },
+        } as never);
+      },
+      async pin() {
+        return { commit: base, tree: base, async completed() { return false; },
+          async regularPaths() { return ['src/file.txt', 'notes.txt']; } } as never;
+      },
+      scratch: async (_store, _state, use) => use('/workspace-scratch'),
+      async workspaceEdits(options) {
+        routes.push(options.route.provider);
+        assert.equal(options.route, [openAiBuilder, claudeBuilder, copilotBuilder].find(route => route.provider === options.route.provider));
+        return [];
+      },
+      async stage(_store, _settings, _edits) {
+        if (attempt === 2) throw new Error('stop after the retry');
+        return { tree: base, diff: Buffer.alloc(0) };
+      },
+    }), /stop after the retry/, name);
+    assert.deepEqual(routes, expected, name);
+    assert.deepEqual(log.filter(entry => entry === 'reserve'), openAiDown ? [] : ['reserve'], name);
+    assert.deepEqual(log.filter(entry => entry.startsWith('call:')), expected.map(provider => `call:${provider}`), name);
+  }
 }
