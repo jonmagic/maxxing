@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { homedir, hostname, loadavg } from 'node:os';
 import { basename, dirname, join } from 'node:path';
@@ -25,6 +26,7 @@ export type ActiveAttempt = {
 export type EngineEvent = {
   ts: number; kind: string; goalId: string | null; attemptId: string | null; strategy: string | null;
   outcome: string | null; category: string | null; firstTry: boolean | null; commit: string | null; summary: string;
+  contractHash?: string | null;
 };
 export type ProviderHealth = {
   name: string; status: 'ok' | 'degraded' | 'down'; consecutiveFailures: number; backoffUntil: number | null;
@@ -75,6 +77,24 @@ export type RunStatus = {
   escalations: Escalation[];
   approvals: PendingApproval[];
   mission: Mission;
+  evidence: Evidence;
+};
+
+// Attempted, verified and landed are separate claims. Each row joins one attempt only; evidence is never combined across attempts.
+export type EvidenceKind = 'attempt' | 'failure' | 'check' | 'review' | 'health' | 'landing' | 'reversal';
+export type EvidenceRecord = {
+  id: string; kind: EvidenceKind; ts: number | null;
+  result: 'started' | 'passed' | 'failed' | 'approved' | 'rejected' | 'landed' | 'applied';
+  category: string | null; commit: string | null;
+};
+export type EvidenceRow = {
+  id: string; goalId: string; attemptId: string | null; contract: string | null; commit: string | null; ts: number | null;
+  attempted: boolean; verification: 'verified' | 'rejected' | 'unknown'; landing: 'landed' | 'rolled-back' | 'none';
+  current: boolean; records: EvidenceRecord[]; gaps: string[];
+};
+export type Evidence = {
+  rows: EvidenceRow[]; counts: { attempted: number; verified: number; landed: number; rolledBack: number };
+  truncated: boolean; unknowns: string[];
 };
 
 // A source is absent when its instrumentation never wrote it, and empty when it exists with zero records.
@@ -120,7 +140,8 @@ export type Detail = {
 };
 
 type Json = Record<string, unknown>;
-type RawLanding = Landing & { full: string; contractHash: string | null };
+type Reversal = { commit: string; time: number };
+type RawLanding = Landing & { full: string; contractHash: string | null; reversal?: Reversal | null };
 
 const run = promisify(execFile);
 const home = homedir();
@@ -235,19 +256,19 @@ async function listJson(directory: string): Promise<string[]> {
     .map(entry => entry.name.slice(0, -5)).sort().slice(0, listCap);
 }
 
-async function readTail(path: string): Promise<string[]> {
+async function readTail(path: string): Promise<{ lines: string[]; truncated: boolean }> {
   const file = await openRegular(path, true).catch(() => undefined);
-  if (!file) return [];
+  if (!file) return { lines: [], truncated: false };
   try {
     const meta = await file.stat();
-    if (!meta.isFile()) return [];
+    if (!meta.isFile()) return { lines: [], truncated: false };
     const start = Math.max(0, meta.size - tailBytes);
     const buffer = Buffer.alloc(meta.size - start);
     const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
     const lines = buffer.toString('utf8', 0, bytesRead).split('\n');
     // A bounded read can begin mid-line.
     if (start > 0) lines.shift();
-    return lines.filter(line => line.trim() !== '');
+    return { lines: lines.filter(line => line.trim() !== ''), truncated: start > 0 };
   } finally {
     await file.close();
   }
@@ -266,12 +287,20 @@ function parseEvent(line: string): EngineEvent | undefined {
     strategy: label(value.strategy) || null, outcome: safeCategory(value.outcome), category: safeCategory(value.category),
     firstTry: typeof value.firstTry === 'boolean' ? value.firstTry : null,
     commit: /^[a-f0-9]{7,64}$/.test(commit) ? commit : null, summary: scrub(value.summary),
+    contractHash: /^[a-f0-9]{64}$/.test(text(value.contractHash)) ? text(value.contractHash) : null,
   };
 }
 
 export async function readEvents(state: string): Promise<EngineEvent[]> {
-  const lines = await readTail(join(state, 'events.jsonl'));
-  return lines.slice(-tailEvents).map(parseEvent).filter((event): event is EngineEvent => event !== undefined);
+  return (await readEventWindow(state)).events;
+}
+
+async function readEventWindow(state: string): Promise<{ events: EngineEvent[]; truncated: boolean }> {
+  const { lines, truncated } = await readTail(join(state, 'events.jsonl'));
+  return {
+    events: lines.slice(-tailEvents).map(parseEvent).filter((event): event is EngineEvent => event !== undefined),
+    truncated: truncated || lines.length > tailEvents,
+  };
 }
 
 const isLanded = (event: EngineEvent) => event.commit !== null && event.kind === 'goal.landed' && event.outcome !== 'failed';
@@ -344,20 +373,26 @@ function pendingApprovals(events: EngineEvent[]): PendingApproval[] {
 
 const landingFormat = '%h%x1f%H%x1f%P%x1f%ct%x1f%(trailers:key=Goal-Id,valueonly,separator=%x2c)%x1f%(trailers:key=Rollback-Of,valueonly,separator=%x2c)%x1f%(trailers:key=Contract-Hash,valueonly,separator=%x2c)%x1f%s%x1e';
 
-function readLandings(log: string): RawLanding[] {
+// Keeps rolled-back landings, marked by the validated Git rollback commit, so History can still show them.
+function parseLandings(log: string): RawLanding[] {
   const rows = log.split('\x1e').map(entry => entry.replace(/^\n/, '').split('\x1f'))
     .filter(fields => fields.length === 8);
-  const rolledBack = new Set(rows.filter(([, , parents, , goal, rollback]) =>
-    goal === '' && /^[a-f0-9]{40}$/.test(rollback) && parents === rollback).map(([, , , , , rollback]) => rollback));
-  return rows.filter(([, full, , , goal, rollback]) =>
-    rollback === '' && !rolledBack.has(full) && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(goal))
+  const reversals = new Map(rows.filter(([, , parents, , goal, rollback]) =>
+    goal === '' && /^[a-f0-9]{40}$/.test(rollback) && parents === rollback)
+    .map(([commit, , , time, , rollback]): [string, Reversal] => [rollback, { commit, time: Number(time) * 1000 }]));
+  return rows.filter(([, , , , goal, rollback]) =>
+    rollback === '' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(goal))
     .map(([commit, full, , time, goal, , contract, subject]) => ({
       commit, full, goal: tidy(goal), time: Number(time) * 1000, subject: tidy(subject),
-      contractHash: /^[a-f0-9]{64}$/.test(contract) ? contract : null, firstTry: null,
+      contractHash: /^[a-f0-9]{64}$/.test(contract) ? contract : null, firstTry: null, reversal: reversals.get(full) ?? null,
     }));
 }
 
-function publicLanding({ full: _full, contractHash: _hash, ...landing }: RawLanding): Landing {
+function readLandings(log: string): RawLanding[] {
+  return parseLandings(log).filter(landing => !landing.reversal);
+}
+
+function publicLanding({ full: _full, contractHash: _hash, reversal: _reversal, ...landing }: RawLanding): Landing {
   return landing;
 }
 
@@ -405,6 +440,7 @@ async function stage<T>(message: string, work: Promise<T>): Promise<T> {
   });
 }
 
+// Includes rolled-back landings.
 async function readLog(store: string): Promise<RawLanding[]> {
   const { stdout } = await run('/usr/bin/git', [`--git-dir=${store}`, 'log', '--no-notes', '--no-show-signature',
     '--grep=^Goal-Id:', '--grep=^Rollback-Of:', `--format=${landingFormat}`, 'refs/heads/main', '--'], {
@@ -412,7 +448,7 @@ async function readLog(store: string): Promise<RawLanding[]> {
       GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
     maxBuffer: documentCap, timeout: 5000,
   });
-  return readLandings(stdout);
+  return parseLandings(stdout);
 }
 
 function emptyEngine(state: EngineState): Engine {
@@ -490,6 +526,108 @@ function summarize(events: EngineEvent[], goals: GoalStatus[], landed: number): 
     failures: [...counts].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([category, total]) => ({ category, count: total })),
     phaseDurations: phaseDurations(events),
   };
+}
+
+export const emptyEvidence = (): Evidence => ({
+  rows: [], counts: { attempted: 0, verified: 0, landed: 0, rolledBack: 0 }, truncated: false,
+  unknowns: ['Evidence is unavailable for this target'],
+});
+
+const recordId = (kind: string, ...parts: (string | number | null)[]) =>
+  `${kind}-${createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 12)}`;
+
+const evidenceKinds: Readonly<Record<string, { kind: EvidenceKind; results: readonly EvidenceRecord['result'][] }>> = {
+  'attempt.started': { kind: 'attempt', results: ['started'] },
+  'attempt.failed': { kind: 'failure', results: ['failed'] },
+  'check.finished': { kind: 'check', results: ['passed', 'failed'] },
+  'review.finished': { kind: 'review', results: ['approved', 'rejected'] },
+  'health.finished': { kind: 'health', results: ['passed', 'failed'] },
+};
+
+// Joins bounded events to one goal, contract hash and attempt id, then to Git landings by commit. Nothing is combined across attempts.
+export function buildEvidence(events: readonly EngineEvent[], truncated: boolean, history: readonly RawLanding[],
+  current: ReadonlyMap<string, RawLanding>): Evidence {
+  const attempts = new Map<string, EngineEvent[]>();
+  for (const event of events) {
+    if (event.goalId === null || event.attemptId === null) continue;
+    const key = `${event.goalId}\0${event.attemptId}`;
+    attempts.set(key, [...attempts.get(key) ?? [], event]);
+  }
+  const joined = new Set<string>();
+  const rows: EvidenceRow[] = [];
+  for (const group of attempts.values()) {
+    const { goalId, attemptId } = group[0];
+    const started = group.find(event => event.kind === 'attempt.started');
+    const contract = started?.contractHash ?? null;
+    const valid = group.filter(event => contract !== null && event.contractHash === contract);
+    const gaps: string[] = [];
+    if (!started) gaps.push(truncated ? 'Attempt start is outside the truncated history' : 'Attempt start is unknown');
+    if (contract === null) gaps.push('Contract is unknown');
+    if (contract !== null && valid.length < group.length) gaps.push('Evidence for a different or unknown contract was ignored');
+    const latest = (kind: string) => valid.filter(event => event.kind === kind).at(-1);
+    const check = latest('check.finished');
+    const review = latest('review.finished');
+    const health = latest('health.finished');
+    const failed = latest('attempt.failed');
+    if (!check) gaps.push('Matching checks are unknown');
+    if (!review) gaps.push('Matching independent review is unknown');
+    if (!health) gaps.push('Fresh health is unknown');
+    const ordered = check !== undefined && review !== undefined && health !== undefined && check.ts <= review.ts && review.ts <= health.ts;
+    if (check && review && health && !ordered) gaps.push('Health is not newer than review and checks');
+    const rejected = failed !== undefined || check?.outcome === 'failed' || review?.outcome === 'rejected' || health?.outcome === 'failed';
+    const verification: EvidenceRow['verification'] = rejected ? 'rejected'
+      : ordered && check.outcome === 'passed' && review.outcome === 'approved' && health.outcome === 'passed' ? 'verified' : 'unknown';
+    const done = valid.filter(event => (event.kind === 'attempt.succeeded' || event.kind === 'goal.landed') && event.commit !== null).at(-1);
+    const commit = done?.commit ?? null;
+    const landing = commit === null ? undefined : history.find(item => item.goal === goalId
+      && (item.full.startsWith(commit) || commit.startsWith(item.commit)) && (item.contractHash === null || item.contractHash === contract));
+    if (landing) joined.add(landing.full);
+    const records: EvidenceRecord[] = valid.flatMap(event => {
+      const spec = evidenceKinds[event.kind];
+      const result = spec?.results.find(name => name === event.outcome || (event.kind === 'attempt.started' && name === 'started')
+        || (event.kind === 'attempt.failed' && name === 'failed'));
+      return spec && result ? [{ id: recordId(spec.kind, goalId, attemptId, event.ts, event.kind), kind: spec.kind, ts: event.ts, result,
+        category: event.kind === 'attempt.failed' ? event.category : null, commit: null }] : [];
+    });
+    if (landing) records.push(...landingRecords(landing));
+    rows.push({
+      id: recordId('evidence', goalId, attemptId, commit), goalId, attemptId, contract, commit: landing?.commit ?? commit?.slice(0, 12) ?? null,
+      ts: records.reduce<number | null>((max, record) => record.ts !== null && (max === null || record.ts > max) ? record.ts : max, null),
+      attempted: started !== undefined, verification, landing: landing ? landing.reversal ? 'rolled-back' : 'landed' : 'none',
+      current: landing !== undefined && !landing.reversal && current.get(goalId)?.full === landing.full,
+      records: records.slice(0, 12), gaps: gaps.slice(0, 6),
+    });
+  }
+  for (const landing of history) {
+    if (joined.has(landing.full)) continue;
+    rows.push({
+      id: recordId('evidence', landing.goal, null, landing.full), goalId: landing.goal, attemptId: null, contract: landing.contractHash,
+      commit: landing.commit, ts: landing.time, attempted: false, verification: 'unknown', landing: landing.reversal ? 'rolled-back' : 'landed',
+      current: !landing.reversal && current.get(landing.goal)?.full === landing.full, records: landingRecords(landing),
+      gaps: ['Historical delivery only: no attempt evidence is joined to this landing'],
+    });
+  }
+  rows.sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
+  const unknowns: string[] = [];
+  if (truncated) unknowns.push('Event history is truncated; older attempts are unknown');
+  if (events.length === 0) unknowns.push('No attempt events are available');
+  return {
+    rows: rows.slice(0, listCap), truncated, unknowns,
+    counts: {
+      attempted: rows.filter(row => row.attempted).length,
+      verified: rows.filter(row => row.verification === 'verified' && row.landing !== 'rolled-back').length,
+      landed: rows.filter(row => row.landing === 'landed' && row.current).length,
+      rolledBack: rows.filter(row => row.landing === 'rolled-back').length,
+    },
+  };
+}
+
+function landingRecords(landing: RawLanding): EvidenceRecord[] {
+  const records: EvidenceRecord[] = [{ id: recordId('landing', landing.goal, landing.full), kind: 'landing', ts: landing.time,
+    result: 'landed', category: null, commit: landing.commit }];
+  if (landing.reversal) records.push({ id: recordId('reversal', landing.goal, landing.full, landing.reversal.commit), kind: 'reversal',
+    ts: landing.reversal.time, result: 'applied', category: null, commit: landing.reversal.commit.slice(0, 12) });
+  return records;
 }
 
 function frictionSummary(stats: RunStats, active: ActiveAttempt | null, now: number): Friction {
@@ -689,7 +827,7 @@ export async function collectMission(target: TargetRun, id: string, landed: Read
 }
 
 async function runStatusInner({ store, state, manifest }: TargetRun, id: string, name: string): Promise<RunStatus> {
-  const [{ goals: configured, skipped }, admitted, failureState, landings, files] = await Promise.all([
+  const [{ goals: configured, skipped }, admitted, failureState, allLandings, files] = await Promise.all([
     stage('Goal manifest is unreadable', loadGoals(manifest)),
     stage('Goal state is unreadable', readJson(join(state, 'admitted.json'), true)),
     stage('Goal state is unreadable', readJson(join(state, 'failures.json'), true)),
@@ -697,6 +835,7 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
     readFiles(state),
   ]);
   if (admitted !== undefined && !Array.isArray(admitted)) throw new Error('Goal manifest is invalid');
+  const landings = allLandings.filter(landing => !landing.reversal);
   const failures = record(failureState);
   const seen = new Set<string>();
   const loaded = [...configured, ...(admitted ?? []).map((goal): LoadedGoal => ({ goal: record(goal), origin: 'admitted' }))]
@@ -780,14 +919,14 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
   return {
     id, name, error: null, notices: skipped > 0 ? [`${skipped} goal ${skipped === 1 ? 'file was' : 'files were'} skipped`] : [],
     goals, landings: landings.slice(0, 12).map(publicLanding), engine, stats, friction: frictionSummary(stats, files.active, now), needsYou,
-    escalations: files.escalations, approvals, mission,
+    escalations: files.escalations, approvals, mission, evidence: buildEvidence(events, files.eventsTruncated, allLandings, landingOf),
   };
 }
 
 async function readFiles(state: string) {
   const [active, pausedFile, drainFile, health, events, escalationIds, dismissed, retry, approvals] = await Promise.all([
     soft(join(state, 'active-attempt.json')), soft(join(state, 'paused.json')), soft(join(state, 'drain.json')),
-    soft(join(state, 'provider-health.json')), readEvents(state), listJson(join(state, 'escalations')),
+    soft(join(state, 'provider-health.json')), readEventWindow(state), listJson(join(state, 'escalations')),
     listJson(join(state, 'dismissed')), listJson(join(state, 'retry-requests')), listJson(join(state, 'approvals')),
   ]);
   const escalations = (await Promise.all(escalationIds.slice(0, 20).map(async goalId =>
@@ -796,7 +935,8 @@ async function readFiles(state: string) {
   const paused = pausedFile === undefined ? null : { at: when(record(pausedFile).pausedAt), reason: scrub(record(pausedFile).reason) || null };
   const draining = drainFile === undefined ? null : { at: when(record(drainFile).requestedAt) };
   return {
-    active: active === undefined ? null : readActive(active), paused, draining, providers: readProviders(health), events, escalations,
+    active: active === undefined ? null : readActive(active), paused, draining, providers: readProviders(health), events: events.events,
+    eventsTruncated: events.truncated, escalations,
     dismissed: new Set(dismissed), retry: new Set(retry), approvals: new Set(approvals),
   };
 }
@@ -817,7 +957,7 @@ async function runStatus(target: TargetRun, id: string): Promise<RunStatus> {
     return {
       id, name, error: message, notices: [], goals: [], landings: [], engine: emptyEngine('error'),
       stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] }, friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
-      mission: emptyMission(id, Date.now()),
+      mission: emptyMission(id, Date.now()), evidence: emptyEvidence(),
     };
   }
 }
@@ -856,7 +996,7 @@ export async function collectStatus(repo: string, targets: readonly TargetRun[] 
   const runs = settled.map((result, index) => result.status === 'fulfilled' ? result.value : {
     id: ids[index], name: ids[index], error: 'Target status is unavailable', notices: [], goals: [], landings: [],
     engine: emptyEngine('error'), stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] },
-    friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [], mission: emptyMission(ids[index], Date.now()),
+    friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [], mission: emptyMission(ids[index], Date.now()), evidence: emptyEvidence(),
   });
   const now = Date.now();
   return {

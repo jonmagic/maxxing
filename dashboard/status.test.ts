@@ -12,7 +12,7 @@ import { goalHash, targetGoalHash } from '../implementations/typescript/src/Maxx
 import { markdownContractHash } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
 import { createDashboard } from './http.ts';
 import type { Dashboard } from './http.ts';
-import { collectMission, collectStatus, phaseDurations } from './status.ts';
+import { buildEvidence, collectMission, collectStatus, phaseDurations } from './status.ts';
 import type { EngineEvent, Status, TargetRun } from './status.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -607,4 +607,84 @@ test('unit: mission works for old manifests without steering and bounds long tex
   } finally {
     clean(item);
   }
+});
+
+const contractA = 'a'.repeat(64);
+const contractB = 'b'.repeat(64);
+const full1 = '1'.repeat(40);
+const full2 = '2'.repeat(40);
+const evt = (ts: number, kind: string, attemptId: string, extra: Partial<EngineEvent> = {}): EngineEvent => ({
+  ts, kind, goalId: 'g', attemptId, strategy: null, outcome: null, category: null, firstTry: null, commit: null, summary: '',
+  contractHash: contractA, ...extra,
+});
+const verifiedRun = (attempt: string, base: number, extra: Partial<EngineEvent> = {}): EngineEvent[] => [
+  evt(base, 'attempt.started', attempt),
+  evt(base + 1, 'check.finished', attempt, { outcome: 'passed' }),
+  evt(base + 2, 'review.finished', attempt, { outcome: 'approved' }),
+  evt(base + 3, 'health.finished', attempt, { outcome: 'passed' }),
+  evt(base + 4, 'goal.landed', attempt, { commit: full2, ...extra }),
+];
+const rawLanding = (full: string, time: number, reversal: { commit: string; time: number } | null = null) =>
+  ({ commit: full.slice(0, 7), full, goal: 'g', time, subject: 'Land g', contractHash: contractA, firstTry: null, reversal }) as never;
+
+test('unit: evidence keeps a failed retry apart from the verified, landed attempt', () => {
+  const events = [
+    evt(1, 'attempt.started', 'a1'), evt(2, 'check.finished', 'a1', { outcome: 'failed' }),
+    evt(3, 'attempt.failed', 'a1', { category: 'check-failed' }), ...verifiedRun('a2', 10),
+  ];
+  const landing = rawLanding(full2, 20);
+  const evidence = buildEvidence(events, false, [landing], new Map([['g', landing]]));
+  const byAttempt = new Map(evidence.rows.map(row => [row.attemptId, row]));
+  assert.equal(byAttempt.get('a1')?.verification, 'rejected');
+  assert.equal(byAttempt.get('a1')?.landing, 'none');
+  assert.equal(byAttempt.get('a1')?.records.find(item => item.kind === 'failure')?.category, 'check-failed');
+  const second = byAttempt.get('a2')!;
+  assert.deepEqual([second.verification, second.landing, second.current], ['verified', 'landed', true]);
+  assert.deepEqual(second.records.map(item => item.kind).sort(), ['attempt', 'check', 'health', 'landing', 'review']);
+  assert.ok(second.records.every(item => /^[a-z]+-[a-f0-9]{12}$/.test(item.id)));
+  assert.deepEqual(evidence.counts, { attempted: 2, verified: 1, landed: 1, rolledBack: 0 });
+});
+
+test('unit: evidence ignores a wrong-contract review and marks missing health unknown', () => {
+  const events = [
+    evt(1, 'attempt.started', 'w'), evt(2, 'check.finished', 'w', { outcome: 'passed' }),
+    evt(3, 'review.finished', 'w', { outcome: 'approved', contractHash: contractB }), evt(4, 'health.finished', 'w', { outcome: 'passed' }),
+    evt(10, 'attempt.started', 'h'), evt(11, 'check.finished', 'h', { outcome: 'passed' }), evt(12, 'review.finished', 'h', { outcome: 'approved' }),
+  ];
+  const evidence = buildEvidence(events, false, [], new Map());
+  const wrong = evidence.rows.find(row => row.attemptId === 'w')!;
+  const noHealth = evidence.rows.find(row => row.attemptId === 'h')!;
+  assert.equal(wrong.verification, 'unknown');
+  assert.ok(wrong.gaps.includes('Matching independent review is unknown'));
+  assert.equal(noHealth.verification, 'unknown');
+  assert.ok(noHealth.gaps.includes('Fresh health is unknown'));
+  assert.equal(evidence.counts.verified, 0);
+});
+
+test('unit: evidence marks truncated history unknown and keeps a bare Git landing as history only', () => {
+  const orphan = [evt(5, 'check.finished', 'old', { outcome: 'passed' })];
+  const landing = rawLanding(full1, 3);
+  const evidence = buildEvidence(orphan, true, [landing], new Map([['g', landing]]));
+  assert.equal(evidence.truncated, true);
+  assert.ok(evidence.unknowns.some(item => /truncated/.test(item)));
+  const old = evidence.rows.find(row => row.attemptId === 'old')!;
+  assert.equal(old.attempted, false);
+  assert.equal(old.verification, 'unknown');
+  assert.ok(old.gaps.some(item => /truncated/.test(item)));
+  const bare = evidence.rows.find(row => row.attemptId === null)!;
+  assert.deepEqual([bare.verification, bare.attempted, bare.landing], ['unknown', false, 'landed']);
+  assert.deepEqual(evidence.counts, { attempted: 0, verified: 0, landed: 1, rolledBack: 0 });
+});
+
+test('unit: evidence retains a rolled-back landing for History and counts only the re-landing as current', () => {
+  const events = [...verifiedRun('a1', 1, { commit: full1 }), ...verifiedRun('a2', 20, { commit: full2 })];
+  const first = rawLanding(full1, 6, { commit: 'c'.repeat(40), time: 8 });
+  const second = rawLanding(full2, 25);
+  const evidence = buildEvidence(events, false, [second, first], new Map([['g', second]]));
+  const rolled = evidence.rows.find(row => row.attemptId === 'a1')!;
+  const again = evidence.rows.find(row => row.attemptId === 'a2')!;
+  assert.deepEqual([rolled.landing, rolled.current], ['rolled-back', false]);
+  assert.ok(rolled.records.some(item => item.kind === 'reversal' && item.commit === 'c'.repeat(12)));
+  assert.deepEqual([again.landing, again.current, again.verification], ['landed', true, 'verified']);
+  assert.deepEqual(evidence.counts, { attempted: 2, verified: 1, landed: 1, rolledBack: 1 });
 });
