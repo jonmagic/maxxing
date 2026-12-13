@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
+import { Readable } from 'node:stream';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -916,19 +917,20 @@ class ShellNode {
 class FakeStream {
   static all: FakeStream[] = [];
   listeners = new Map<string, ((event: { data: string }) => void)[]>();
-  constructor() { FakeStream.all.push(this); }
+  url = '';
+  constructor(url?: unknown) { this.url = String(url ?? ''); FakeStream.all.push(this); }
   addEventListener(name: string, listener: (event: { data: string }) => void) { this.listeners.set(name, [...this.listeners.get(name) ?? [], listener]); }
   emit(name: string, data?: unknown) { for (const listener of this.listeners.get(name) ?? []) listener({ data: JSON.stringify(data) }); }
 }
 
-function bootShell(hash: string, source: { current: Record<string, unknown> | null }, options: { clock?: { t: number }; stream?: boolean } = {}) {
+function bootShell(hash: string, source: { current: Record<string, unknown> | null }, options: { clock?: { t: number }; stream?: boolean; script?: string } = {}) {
   const clock = options.clock;
   const FakeDate = clock ? class extends Date {
     constructor(...args: unknown[]) { if (args.length) super(...args as [number]); else super(clock.t); }
     static now() { return clock.t; }
   } : Date;
   const visibility: (() => void)[] = [];
-  const fetches = { count: 0 };
+  const fetches = { count: 0, requests: [] as { url: string; method: string }[] };
   FakeStream.all = [];
   const main = new ShellNode();
   const drawer = new ShellNode();
@@ -951,13 +953,14 @@ function bootShell(hash: string, source: { current: Record<string, unknown> | nu
   const find = (key: string, node: ShellNode = main): ShellNode | undefined =>
     node.getAttribute('data-key') === key ? node : node.children.map(child => find(key, child)).find(Boolean);
   const all = (node: ShellNode = main): ShellNode[] => [node, ...node.children.flatMap(child => all(child))];
-  const code = stripTypeScriptTypes(readFileSync(join(here, 'app.ts'), 'utf8'), { mode: 'strip' }).replaceAll('import.meta.url', "'http://localhost/app.js'");
+  const code = stripTypeScriptTypes(readFileSync(join(here, 'app.ts'), 'utf8'), { mode: 'strip' }).replaceAll('import.meta.url', JSON.stringify(options.script ?? 'http://localhost/app.js'));
   const settle = () => new Promise(resolve => setImmediate(resolve));
   runInNewContext(code, {
     document, window: win, location, URL, JSON, Date: FakeDate, setInterval: (fn: () => void) => { intervals.push(fn); return intervals.length; }, clearInterval() {},
     ...(options.stream ? { EventSource: FakeStream } : {}),
-    fetch: async () => {
+    fetch: async (url: unknown, init?: { method?: string }) => {
       fetches.count++;
+      fetches.requests.push({ url: String(url), method: init?.method ?? 'GET' });
       if (!source.current) throw new Error('offline');
       return { ok: true, json: async () => source.current };
     },
@@ -1201,6 +1204,125 @@ test('browser: project route reaches hills and goals, labels hills honestly and 
   status.runs.splice(0, 1);
   await shell.refresh();
   assert.equal(shell.find('parent')?.getAttribute('href'), '#/projects');
+});
+
+type Reply = { code: number; headers: Record<string, string>; body: string };
+
+// Drives the real request handler with synthetic objects: no socket, Git or live state.
+function handle(dashboard: Dashboard, method: string, url: string, host = '127.0.0.1:6299', headers: Record<string, string> = {}): Promise<Reply> {
+  return new Promise(resolve => {
+    const request = Object.assign(Readable.from([]), { url, method, headers: { host, ...headers } });
+    const reply: Reply = { code: 0, headers: {}, body: '' };
+    const response = {
+      headersSent: false,
+      writeHead(code: number, head: Record<string, string>) { reply.code = code; reply.headers = head; this.headersSent = true; return this; },
+      write(chunk: string) { reply.body += chunk; return true; },
+      end(chunk?: string) { reply.body += chunk ?? ''; resolve(reply); },
+    };
+    dashboard.server.emit('request', request, response);
+  });
+}
+
+const prefixedPage = '<html><head><meta name="viewport" content="width=device-width"></head><body><script type="module" src="/maxxing/app.js"></script></body></html>';
+const memoryDashboard = (controls: { pause: boolean; task: boolean }) => createDashboard({
+  repo: '/nonexistent/checkout', targets: [{ store: '/nonexistent/t.git', state: '/nonexistent/state', manifest: '/nonexistent/queue.json' }],
+  base: '/maxxing', page: prefixedPage, script: 'void 0', controls, host: '127.0.0.1',
+});
+
+test('unit: prefixed read-only server serves page, script and detail under the base, with no token and POST refused', async () => {
+  const dashboard = memoryDashboard({ pause: false, task: false });
+  try {
+    for (const path of ['/maxxing', '/maxxing/']) {
+      const page = await handle(dashboard, 'GET', path);
+      assert.equal(page.code, 200);
+      assert.doesNotMatch(page.body, /maxxing-token|maxxing-controls|<button|<input|<form/);
+    }
+    assert.equal((await handle(dashboard, 'GET', '/maxxing/app.js')).body, 'void 0');
+    assert.equal((await handle(dashboard, 'GET', '/maxxing/api/detail?target=missing&goal=x')).code, 400);
+    // Deep links stay in the hash, so a reload of a nested view still reaches the page.
+    assert.equal((await handle(dashboard, 'GET', '/maxxing/?x=1#/projects/beta')).code, 200);
+    // A path outside the mount is not served.
+    assert.equal((await handle(dashboard, 'GET', '/other/app.js')).code, 404);
+    for (const action of ['pause', 'resume', 'drain', 'retry', 'dismiss', 'approve', 'reject']) {
+      const refused = await handle(dashboard, 'POST', `/maxxing/api/actions/${action}`, '127.0.0.1:6299', { 'content-type': 'application/json', 'x-maxxing-token': 'guess' });
+      assert.equal(refused.code, 403, action);
+      assert.match(refused.body, /Read only/);
+    }
+    assert.equal((await handle(dashboard, 'PUT', '/maxxing/status.json')).code, 405);
+  } finally {
+    dashboard.close();
+  }
+});
+
+test('unit: opt-in operator page keeps its token for a local viewer only and still checks every write', async () => {
+  const dashboard = memoryDashboard({ pause: true, task: false });
+  try {
+    const local = await handle(dashboard, 'GET', '/maxxing/');
+    assert.match(local.body, /name="maxxing-token" content="[a-f0-9]{48}"/);
+    assert.match(local.body, /name="maxxing-controls" content="pause"/);
+    const proxied = await handle(dashboard, 'GET', '/maxxing/', 'machine.example.invalid');
+    assert.doesNotMatch(proxied.body, /maxxing-token/);
+    const post = (host: string, token?: string) => handle(dashboard, 'POST', '/maxxing/api/actions/pause', host, { 'content-type': 'application/json', ...(token ? { 'x-maxxing-token': token } : {}) });
+    assert.equal((await post('127.0.0.1:6299')).code, 403);
+    assert.equal((await post('127.0.0.1:6299', 'wrong')).code, 403);
+    const token = /name="maxxing-token" content="([a-f0-9]{48})"/.exec(local.body)![1];
+    assert.equal((await post('machine.example.invalid', token)).code, 403);
+    // A task action that is not enabled is refused even with a valid token.
+    const task = await handle(dashboard, 'POST', '/maxxing/api/actions/retry', '127.0.0.1:6299', { 'content-type': 'application/json', 'x-maxxing-token': token });
+    assert.equal(task.code, 403);
+  } finally {
+    dashboard.close();
+  }
+});
+
+test('browser: under a path prefix, requests stay in the mount, nested Back keeps position and a dropped connection recovers without controls or writes', async () => {
+  const source = { current: previewStatus('active') as Record<string, unknown> | null };
+  const shell = bootShell('#/projects', source, { script: 'https://phone.example.invalid/maxxing/app.js', stream: true });
+  await shell.settle();
+  assert.equal(FakeStream.all[0].url, 'https://phone.example.invalid/maxxing/events');
+  FakeStream.all[0].emit('hello', { serverId: 'one' });
+  FakeStream.all[0].emit('snapshot', previewStatus('active'));
+  await shell.settle();
+  const row = shell.find('project:beta')!;
+  shell.win.scrollY = 240;
+  shell.document.activeElement = row;
+  row.click();
+  await shell.go('#/projects/beta');
+  assert.equal(shell.find('parent')?.getAttribute('href'), '#/projects');
+  await shell.go('#/projects');
+  assert.equal(shell.win.scrollY, 240);
+  assert.equal(shell.find('project:beta')?.getAttribute('aria-current'), 'true');
+
+  // Reconnect: the stream drops, polling falls back under the same prefix, and the nested view survives.
+  source.current = null;
+  FakeStream.all[0].emit('error');
+  await shell.settle();
+  assert.equal(shell.win.scrollY, 240);
+  source.current = previewStatus('blocked');
+  await shell.refresh();
+  await shell.go('#/projects/beta');
+  assert.ok(shell.text(shell.main).length > 0);
+
+  assert.ok(shell.fetches.requests.length > 0);
+  for (const request of shell.fetches.requests) {
+    assert.match(request.url, /^https:\/\/phone\.example\.invalid\/maxxing\/(status\.json|api\/detail)/);
+    assert.equal(request.method, 'GET');
+  }
+  const actionLabel = /^(pause|resume|drain|retry|dismiss|approve|reject)$/i;
+  assert.equal(shell.all().filter(node => ['form', 'textarea'].includes(node.tag) || (node.tag === 'button' && actionLabel.test(node.textContent))).length, 0);
+});
+
+test('browser: page declares Add to Home Screen metadata and keeps assets and API calls relative to the script', () => {
+  const html = readFileSync(join(here, 'index.html'), 'utf8');
+  assert.match(html, /name="viewport" content="[^"]*viewport-fit=cover/);
+  assert.match(html, /name="apple-mobile-web-app-capable" content="yes"/);
+  assert.match(html, /name="mobile-web-app-capable" content="yes"/);
+  assert.match(html, /name="apple-mobile-web-app-title"/);
+  assert.match(html, /name="theme-color"/);
+  assert.doesNotMatch(html, /rel="manifest"|serviceWorker|maxxing-token/);
+  const app = readFileSync(join(here, 'app.ts'), 'utf8');
+  assert.doesNotMatch(app, /(fetch|EventSource)\(\s*['"`]\//);
+  assert.doesNotMatch(app, /serviceWorker|localStorage|caches\./);
 });
 
 test('browser: DOM assertions for the phone shell are separate from the measured layout model', () => {

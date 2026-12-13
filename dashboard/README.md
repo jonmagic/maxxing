@@ -122,6 +122,39 @@ The server listens on loopback unless you say otherwise. Two ways to share it:
 
 `--port NUMBER` changes the port from 6299. With steering enabled, the token is only given to pages requested through `127.0.0.1`, `localhost`, `[::1]`, or the exact `--host` address, so a proxied page is read-only.
 
+## Phone acceptance
+
+The phone view is read only behind Tailscale Serve at `/maxxing`. The server stays on loopback, assets, status, detail, events and deep links resolve under the `--base` path, and the page declares Add to Home Screen metadata (`viewport-fit=cover`, `apple-mobile-web-app-capable`, title, theme colour) with safe-area padding. There is no manifest, service worker or private offline cache, no public sharing, and no live configuration edits. Hostnames never belong in source or this document.
+
+Automated checks (offline, in-memory, no sockets, Git or network) run with `node --test --test-name-pattern='^(browser|unit:)' dashboard/status.test.ts`. They prove that the default page has no token, controls or write requests, that every `POST` under the prefix is refused with 403, that the opt-in operator page still gets its token only for a local viewer, and that nested navigation, Back and reconnect stay under the prefix. The checks do not measure layout, contrast, text scaling or touch behaviour.
+
+Reproduce each check on the environment named in its row and record the date, device, OS version and a link to evidence kept outside the repository. A check not yet performed stays `pending`. The hill is not complete until the iPhone rows have device evidence collected by the agent.
+
+| Check | Automated DOM | Emulation | iPhone Safari | iPhone Home Screen |
+| --- | --- | --- | --- | --- |
+| Read-only: no token, controls or writes; POST gives 403 | passed | not applicable | pending | pending |
+| Prefix: assets, deep links, status, detail, events | passed | pending | pending | pending |
+| Widths 320, 390 and 430 CSS px without clipping or sideways scroll | declarations only | pending | pending | pending |
+| 200% text without clipped or overlapping content | declarations only | pending | pending | pending |
+| Text and status contrast of at least 4.5:1 | pending | pending | pending | pending |
+| Touch targets of at least 44 px | declarations only | pending | pending | pending |
+| Visible keyboard or switch focus | declarations only | pending | pending | pending |
+| Portrait and landscape with safe areas | declarations only | pending | pending | pending |
+| Back keeps context and position | passed | pending | pending | pending |
+| Foreground recovery after sleep or lost connection | passed | pending | pending | pending |
+| Private access over HTTPS from the tailnet only | not applicable | not applicable | pending | pending |
+
+Walk the six mission questions on the device and link bounded evidence for each. Every row is `pending` until the agent records it.
+
+| Question | Where to answer it | Result | Evidence |
+| --- | --- | --- | --- |
+| What moved today and is my judgment needed? | Today | pending | pending |
+| Where is the ambition along current and next hills to goals? | Projects | pending | pending |
+| How many projects are managed? | Today and Projects | pending | pending |
+| Which proposed work differs from verified results? | Projects and History | pending | pending |
+| Does a capability still survive? | History | pending | pending |
+| What hypotheses were tested today and what was decided? | History, Learning | pending | pending |
+
 ## Privacy
 
 The server shortens your home directory to `~`, bounds and redacts displayed strings, and returns only the fields above. It does not read evidence, diffs, review files, provider output, or credentials. The dashboard can still show goal titles, escalation reasons, and the checkout tip's subject, so share it only with people allowed to see them. Each snapshot is reused for one second.
