@@ -3,11 +3,12 @@ import { closeSync, constants, fsyncSync, lstatSync, openSync, renameSync, rmSyn
 import { basename, dirname, join } from 'node:path';
 import { landedGoalIds, readLandings } from './native_landings.ts';
 import type { GitRunner, Landing, LandingHistory } from './native_landings.ts';
-import { readEvents } from './native_operator_state.ts';
+import { readEvents, readEvidenceJournal } from './native_operator_state.ts';
 import type { EventRecord } from './native_operator_state.ts';
 import { loadRunGoals } from './native_status.ts';
 import type { StatusGoals } from './native_status.ts';
 import { loadScorecard, scorecardEvents, type Scorecard } from './native_scorecard.ts';
+import { goalTiming, timingMarkdown, type GoalTiming } from './native_goal_timing.ts';
 
 // Velocity is measured from the latest Git landing. The optional scorecard uses
 // a separate, operator-specified interval and only prices closed windows.
@@ -28,6 +29,8 @@ export type Stagnation = Readonly<{ stagnant: boolean; signals: readonly string[
 export type Story = Readonly<{
   version: 1;
   scorecard?: Scorecard;
+  goalTiming?: GoalTiming;
+  timingUnavailable?: string;
   branch?: string;
   tip?: string;
   through?: string;
@@ -155,12 +158,25 @@ export type LoadStoryInput = Readonly<{ target: string; stateDir: string; goalsS
 export function loadStory(input: LoadStoryInput): Story {
   const history = readLandings(input.target, { ...(input.git ? { git: input.git } : {}), limit: input.limit ?? 5000 });
   if (history.error) throw new Error(history.error);
-  const events = input.scorecard === undefined ? readEvents(input.stateDir) : scorecardEvents(input.stateDir);
   const goals = loadRunGoals(input.stateDir, input.goalsSource);
   if (goals.error) throw new Error(goals.error);
+  // Ordinary stories tolerate a partial journal, but a missing failure or retry would bias timing.
+  let events: EventRecord[];
+  let timingUnavailable: string | undefined;
+  if (input.scorecard !== undefined) events = scorecardEvents(input.stateDir);
+  else {
+    try {
+      events = readEvidenceJournal(input.stateDir) ?? [];
+    } catch (error) {
+      if (!(error instanceof Error) || !/^(Incomplete event journal|Invalid event record|Invalid native contract:|Unsafe resilience state file)/.test(error.message)) throw error;
+      timingUnavailable = 'The event journal is incomplete, invalid or outside the private evidence limits.';
+      events = readEvents(input.stateDir);
+    }
+  }
   const story = buildStory({ history, events, goals,
     ...(input.timelineLimit === undefined ? {} : { timelineLimit: input.timelineLimit }) });
-  return input.scorecard === undefined ? story : Object.freeze({ ...story, scorecard: loadScorecard(input.scorecard, input.stateDir, history, events) });
+  return Object.freeze({ ...story, ...(timingUnavailable ? { timingUnavailable } : { goalTiming: goalTiming(input.stateDir, history, events, goals) }),
+    ...(input.scorecard === undefined ? {} : { scorecard: loadScorecard(input.scorecard, input.stateDir, history, events) }) });
 }
 
 function inline(text: string): string {
@@ -178,6 +194,8 @@ export function formatStoryMarkdown(story: Story): string {
     lines.push('## Verified progress', '', `${s.from} to ${s.until} (exclusive): ${s.attempts} attempts, ${s.failedAttempts} failed.`,
       '', `${s.verifiedOutcomes} verified outcome${s.verifiedOutcomes === 1 ? '' : 's'}, ${s.unverifiedOutcomes} unverified. Billed USD: ${s.billedUsd ?? 'unknown'}. Verified outcomes per billed USD: ${s.verifiedPerUsd ?? 'unknown'}.`, '');
   }
+  if (story.goalTiming) lines.push(...timingMarkdown(story.goalTiming));
+  if (story.timingUnavailable) lines.push('## Goal timing', '', `Unavailable: ${story.timingUnavailable}`, '');
   lines.push('## Velocity', '', `- Last 7 days: ${story.velocity.last7Days} landings`, `- Last 30 days: ${story.velocity.last30Days} landings`);
   if (story.velocity.perWeek !== null) lines.push(`- Average: ${story.velocity.perWeek} landings per week`);
   lines.push('');

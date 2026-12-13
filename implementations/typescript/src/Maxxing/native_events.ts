@@ -13,7 +13,7 @@ export type ActiveAttempt = Readonly<{
 export type EventKind = 'engine.started' | 'engine.paused' | 'engine.resumed' | 'engine.draining' |
   'approval.requested' | 'approval.decided' | 'approval.cancelled' | 'approval.stale' |
   'attempt.started' | 'attempt.phase' | 'attempt.failed' | 'attempt.succeeded' |
-  'check.finished' | 'review.finished' | 'health.finished' | 'goal.landed' | 'goal.parked' |
+  'check.finished' | 'review.finished' | 'health.finished' | 'goal.queued' | 'goal.landed' | 'goal.parked' |
   'goal.escalated' | 'goal.improved' | 'rollback.applied' | 'plan.finished' | 'plan.skipped' | 'plan.failed' |
   'provider.outage' | 'action.applied' | 'proposal.held' | 'proposal.admitted' |
   'triage.retry' | 'triage.escalate' | 'triage.failed';

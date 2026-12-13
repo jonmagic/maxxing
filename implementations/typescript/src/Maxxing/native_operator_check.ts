@@ -6,12 +6,12 @@ import { join } from 'node:path';
 import { gitEnvironment, gitExecutable, landedGoalIds, parseLandingLog, readLandings } from './native_landings.ts';
 import type { Landing, LandingHistory } from './native_landings.ts';
 import { formatEventLine } from './native_operator_cli.ts';
-import { appendEvent, stateFiles } from './native_operator_state.ts';
-import type { EventRecord } from './native_operator_state.ts';
+import { appendEvent, stateFiles, writeJsonAtomic } from './native_operator_state.ts';
+import type { EventInput, EventRecord } from './native_operator_state.ts';
 import {
   buildOperatorStatus, followEvents, formatOperatorStatus, formatOperatorStatusJson, legacyContractHash, loadStatusGoals, readEvents,
 } from './native_status.ts';
-import { buildStory, detectStagnation, failureSignature, formatStory, formatStoryMarkdown, writeStory } from './native_story.ts';
+import { buildStory, detectStagnation, failureSignature, formatStory, formatStoryMarkdown, loadStory, writeStory } from './native_story.ts';
 import { targetTrailers } from './native_target_queue.ts';
 import { formatDoctor, formatDoctorJson, runDoctor } from './native_doctor.ts';
 import { formatGuardrails, formatGuardrailsJson, runGuardrails } from './native_guardrails.ts';
@@ -267,6 +267,91 @@ function checkStory(root: string): void {
   writeStory(out, markdown);
   assert.throws(() => writeStory(join(root, 'missing', 'story.md'), markdown), /does not exist/);
   assert.throws(() => writeStory(root, markdown), /non-regular/);
+}
+
+function checkGoalTiming(root: string): void {
+  const stateDir = join(root, 'timing');
+  mkdirSync(stateDir);
+  const legacy = { id: 'legacy', ambitionId: 'hill', title: 'Legacy', body: 'Original', editableFiles: ['a.ts'], contextFiles: [], checks: [] };
+  const hash = legacyContractHash(legacy);
+  writeJsonAtomic(join(stateDir, 'admitted.json'), [legacy, { ...legacy, id: 'waiting' }]);
+  const stamp = (ms: number) => new Date(Date.UTC(2026, 0, 1) + ms).toISOString();
+  const journal = (ms: number, event: Omit<EventInput, 'summary'>) =>
+    appendEvent(stateDir, { contractHash: hash, ...event, summary: event.kind === 'attempt.phase' ? 'Attempt phase: building' : 'fixture', ts: stamp(ms) });
+  let log = '';
+  const report = () => loadStory({ stateDir, target: '/unused', git: args =>
+    args[0] === 'log' ? log : args[0] === 'symbolic-ref' ? 'main' : sha('a') });
+  function build(goalId: string, digit: string, start: number, end: number, success: boolean, firstTry: boolean) {
+    const attemptId = digit.repeat(32);
+    const attempt = { goalId, attemptId, firstTry };
+    journal(start, { ...attempt, kind: 'attempt.started' });
+    journal(start, { ...attempt, kind: 'attempt.phase' });
+    if (!success) {
+      journal(end, { ...attempt, kind: 'attempt.failed', outcome: 'failed' });
+      return;
+    }
+    const commit = sha(digit);
+    journal(end - 3, { ...attempt, kind: 'check.finished', outcome: 'passed' });
+    journal(end - 2, { ...attempt, kind: 'review.finished', outcome: 'approved' });
+    journal(end - 1, { ...attempt, kind: 'health.finished', outcome: 'passed' });
+    journal(end, { ...attempt, kind: 'attempt.succeeded', outcome: 'succeeded', commit });
+    journal(end, { ...attempt, kind: 'goal.landed', outcome: 'landed', commit });
+    const dir = join(stateDir, 'evidence', attemptId);
+    const results = [{ passed: true, termination: 'exit', exitCode: 0, signal: null }];
+    for (const file of ['gate.json', 'health.json']) writeJsonAtomic(join(dir, file), { results });
+    writeJsonAtomic(join(dir, 'review.json'), { accept: true, reason: 'Fixture approved' });
+    log = `\x1e${commit}\x1f1\x1fLand\x1fGoal-Id: ${goalId}\nContract-Hash: ${hash}\nAttempt-Id: ${attemptId}\n\x1f\n1\t0\ta.ts\n` + log;
+  }
+
+  const goalId = 'repair';
+  journal(0, { goalId, kind: 'proposal.held', outcome: 'held' });
+  journal(10, { goalId, kind: 'proposal.admitted', outcome: 'admitted' });
+  journal(12, { goalId, kind: 'attempt.started', attemptId: 'baseline' });
+  journal(15, { goalId, kind: 'health.finished', outcome: 'passed' });
+  build(goalId, '1', 20, 30, false, true);
+  journal(40, { goalId, kind: 'engine.started' });
+  build(goalId, '2', 50, 70, false, false);
+  journal(80, { goalId: 'other', kind: 'action.applied', category: 'retry' });
+  build(goalId, '3', 90, 120, true, false);
+  journal(130, { goalId, kind: 'attempt.started', attemptId: 'replay' });
+  journal(140, { goalId: 'guided', kind: 'goal.queued', category: 'markdown' });
+  build('guided', '4', 160, 170, false, true);
+  journal(180, { goalId: 'guided', kind: 'action.applied', category: 'retry' });
+  build('guided', '5', 200, 210, true, false);
+  const story = report();
+  const timing = story.goalTiming;
+  assert.ok(timing);
+  assert.deepEqual(timing.intervals.queueToLanding, { count: 2, meanMs: 90, medianMs: 90, p90Ms: 110 });
+  assert.deepEqual(timing.intervals.automaticRecovery, { count: 1, meanMs: 90, medianMs: 90, p90Ms: 90 });
+  assert.equal(timing.intervals.assistedRecovery.meanMs, 40);
+  assert.equal(timing.samples[0].entrySource, 'markdown-observation');
+  assert.deepEqual(timing.samples[1], {
+    goalId, contractHash: hash, commit: sha('3'), entrySource: 'planner-admission', queueToLandingMs: 110,
+    firstAttemptToLandingMs: 100, firstFailedAttemptToLandingMs: 100, firstFailureToLandingMs: 90,
+    activeMs: 60, betweenAttemptsMs: 40, queueWaitMs: 10, recovery: 'automatic',
+  });
+  assert.match(formatStoryMarkdown(story), /Queue entry to landing \| 2 \| 90 ms \| 90 ms \| 110 ms/);
+  assert.deepEqual(JSON.parse(formatStory(story, 'json')).goalTiming, timing);
+
+  // A journal verdict is not a substitute for the private receipt.
+  rmSync(join(stateDir, 'evidence', '5'.repeat(32), 'review.json'));
+  journal(212, { goalId: 'legacy', kind: 'goal.queued', category: 'markdown' });
+  journal(215, { goalId: 'legacy', kind: 'proposal.admitted', outcome: 'admitted', contractHash: 'c'.repeat(64) });
+  build('legacy', '6', 220, 250, true, true);
+  build('backwards', '7', 300, 280, true, true);
+  build('mismatch', '8', 310, 320, true, true);
+  log = log.replace(`Contract-Hash: ${hash}`, `Contract-Hash: ${'b'.repeat(64)}`);
+  log = `\x1e${sha('9')}\x1f2\x1fUndo\x1fRollback-Of: ${sha('3')}\n\x1f\n` + log;
+  const partial = report().goalTiming;
+  assert.ok(partial);
+  assert.deepEqual(partial.samples.map(s => s.goalId), ['legacy']);
+  assert.deepEqual(partial.unfinished, ['waiting']);
+  assert.equal(partial.samples[0].queueToLandingMs, null);
+  assert.equal(partial.intervals.firstAttemptToLanding.meanMs, 30);
+  assert.equal(partial.intervals.queueWait.meanMs, null);
+  assert.deepEqual(partial.missingEvidence.map(item => item.goalId), ['mismatch', 'backwards', 'legacy', 'guided']);
+  appendFileSync(join(stateDir, stateFiles.events), '{"version":');
+  assert.ok(report().timingUnavailable);
 }
 
 function checkPrettyEvents(): void {
@@ -617,6 +702,7 @@ export async function validateOperatorFixture(): Promise<void> {
     checkScenario(root);
     await checkFollow(root);
     checkStory(root);
+    checkGoalTiming(root);
     checkDoctor();
     checkGuardrails();
     checkTelemetry();

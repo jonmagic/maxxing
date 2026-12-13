@@ -4,7 +4,7 @@ import { EngineFailure } from './native_failures.ts';
 import { pinTargetGit } from './native_git.ts';
 import { readGoalSource } from './native_goal_source.ts';
 import { runInference } from './native_inference.ts';
-import { parseFailures, readPlannerTree, recordFailure, repositoryLoopState, runLoop, singleGoalManifest, splitLoopManifest, type PlannerIO } from './native_loop.ts';
+import { observeMarkdownQueue, parseFailures, readPlannerTree, recordFailure, repositoryLoopState, runLoop, singleGoalManifest, splitLoopManifest, type PlannerIO } from './native_loop.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
 import { targetHillIds } from './native_planner.ts';
 import { recoverBrokenLanding, RollbackApplied } from './native_rollback.ts';
@@ -45,6 +45,7 @@ export async function runTargetLoop(repository: string, state: string, manifest:
     Buffer.from(singleGoalManifest(admitted === undefined ? queue : { ...queue, goals: [admitted] }, id));
   const result = await withQueueState(stateDir, async lease => {
     lease.events.emit({ kind: 'engine.started', summary: 'Native target loop started' });
+    observeMarkdownQueue(stateDir, source, lease.events);
     const operator = openOperatorGate(stateDir, lease.events, signal);
     const planner: PlannerIO | undefined = objective === undefined ? undefined : {
       ...files,

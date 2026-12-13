@@ -88,7 +88,7 @@ The examples below omit the `node --no-addons implementations/typescript/src/Max
 | --- | --- |
 | `status BARE_REPO [STATE] [QUEUE_OR_GOALS] [--json]` | Prints `main SHA` with just a repository. Include `STATE` for the operator view or `--json` for machine-readable status. Without `STATE`, JSON status reads `.maxxing/state` in the current directory. |
 | `events STATE [--follow] [--kind KIND] [--goal ID] [--limit N] [--pretty]` | Reads recent events as JSON Lines by default. Use `--pretty` for one human-readable line per event and `--follow` to stream new events. |
-| `story BARE_REPO STATE [QUEUE_OR_GOALS] [--scorecard FILE] [--format md\|json] [--write PATH]` | Reports the Git landing timeline, failures, and hill progress. An optional scorecard measures verified outcomes per billed USD. Prints Markdown unless you select JSON or write it to a file. |
+| `story BARE_REPO STATE [QUEUE_OR_GOALS] [--scorecard FILE] [--format md\|json] [--write PATH]` | Reports the Git landing timeline, goal and recovery times, failures, and hill progress. An optional scorecard measures verified outcomes per billed USD. Prints Markdown unless you select JSON or write it to a file. |
 | `pause STATE [--reason TEXT]` / `resume STATE` / `drain STATE [--reason TEXT]` | Pauses before the next attempt, clears pause and drain, or finishes active work and stops. A drain cancels an approval wait that has not been decided. |
 | `retry STATE ID [--guidance TEXT]` / `dismiss STATE ID [--reason TEXT]` | Retries a parked or dismissed goal with optional builder guidance, or skips the goal without treating it as landed. |
 | `approve STATE ID --attempt ATTEMPT --commit SHA [--note TEXT]` / `reject STATE ID --attempt ATTEMPT --commit SHA [--reason TEXT]` | Decides the exact verified candidate shown in status. Rejecting discards it and keeps feedback private for the next explicit retry. |
@@ -104,6 +104,16 @@ The loop checks operator requests again after Git history inspection. An explici
 `plan.finished` carries the planning attempt ID, including on failure. Its successful categories distinguish `empty` from `proposed`; a proposal is not yet an admission. `plan.skipped` records a cooldown, empty-pass limit, pending escalations or pending retry without creating an attempt. `plan.failed` reports a preparation failure before inference. Neither needs a billing entry. Older journals can contain unlinked completions; the scorecard leaves billing unknown when it cannot match them to a single planner attempt.
 
 After three planning passes without runnable admissions, the planner stops proposing work for that Git tip and direction. A new tip or a change to the objective, ambition, hills or constraints lets it reconsider after the normal cooldown. Saved proposals from an earlier direction require human review. Changing direction does not reset provider allowances or change previously admitted contracts.
+
+### Goal timing
+
+Run `story BARE_REPO STATE QUEUE_OR_GOALS` for wall-clock intervals through verified local landing, not GitHub sync. `--format json` includes `goalTiming.samples` per goal and contract, `intervals` in milliseconds (count, mean, median and nearest-rank p90), `unfinished` goal IDs and `missingEvidence` by commit. Supply the goals path to include unfinished operator goals alongside planner admissions. Dismissed work is excluded.
+
+`run` and `run-target` record the first observation of each Markdown contract as `goal.queued`, including dependency waits. This is not the file creation time. Planner timing starts at `proposal.admitted` after the admission is saved, never at a held proposal. Missing entry times stay unknown, including for builds that predate recording. They do not prevent measuring the first build to landing.
+
+Queue wait ends at the first build attempt. Active time includes each attempt through failure or landing, including checks, review and any approval wait. Time between attempts includes scheduling delays, other goals, triage and cooldowns. Recovery starts when the first failure is recorded; a separate interval includes the failed attempt itself. Same-goal operator actions or approval decisions mark assisted recovery. Ambiguous interruptions are unknown. Automatic means no recorded intervention during the build sequence, not independent goal selection.
+
+Only retained changes with matching Git trailers, journal events and private check, review and health receipts contribute. Baseline health checks, replay and reversed landings do not count. The journal must be intact, private and at most 4 MiB. A partial journal can still supply ordinary story fields, but not timing. The report flags truncated Git history.
 
 ### Verified progress per dollar
 

@@ -9,9 +9,10 @@ import { goalHash, parseJson, parseQueue, targetGoalHash, type Goal as GoalContr
 import { sanitizeSummary, type EngineEvents, type ProposalProvenance } from './native_events.ts';
 import { boundDiagnostic, classifyFailure, EngineFailure, failureMessage, isCounted, type openFailureHistory, type PlanningEvidence } from './native_failures.ts';
 import { executable, pinGit } from './native_git.ts';
-import { readGoalSource } from './native_goal_source.ts';
+import { readGoalSource, type GoalSource } from './native_goal_source.ts';
 import { runInference } from './native_inference.ts';
 import { openOperatorGate, type OperatorGate } from './native_operator_gate.ts';
+import { readEvents } from './native_operator_state.ts';
 import { readMainLanded } from './native_loop_git.ts';
 import { boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, planTargetProposals, proposalsForHumanReview, targetProposal, type ProposedGoal, type TargetPlannerScope } from './native_planner.ts';
 import { passAllowed, recordPass, settlePass, type PassRecord, type PassView } from './native_planner_pass.ts';
@@ -364,6 +365,17 @@ async function runPlan(
   throw new Error(outcome.kind === 'stale' ? 'Planner pass became stale' : 'Invalid planner reply');
 }
 
+// Called under the queue lease. A pre-existing attempt is not a new queue entry on upgrade.
+export function observeMarkdownQueue(stateDir: string, source: GoalSource, events: EngineEvents): void {
+  if (!source.markdown.size) return;
+  const seen = new Set(readEvents(stateDir, { kind: ['goal.queued', 'attempt.started', 'goal.landed'] })
+    .map(event => `${event.goalId}\0${event.contractHash}`));
+  for (const { id, contractHash } of source.markdown.values()) {
+    if (seen.has(`${id}\0${contractHash}`)) continue;
+    events.emit({ kind: 'goal.queued', goalId: id, contractHash, category: 'markdown', summary: 'Markdown goal first observed' });
+  }
+}
+
 export async function runLoop(
   goals: readonly Goal[], io: LoopIO, planner?: PlannerIO, state: StateIO | undefined = planner,
   resilience?: { events: EngineEvents; history: ReturnType<typeof openFailureHistory> },
@@ -668,6 +680,7 @@ export async function runRepositoryLoop(bareRepo: string, state: string, manifes
     const path = join(directory, 'manifest.json');
     const result = await withQueueState(stateDir, async lease => {
       lease.events.emit({ kind: 'engine.started', summary: 'Native loop started' });
+      observeMarkdownQueue(stateDir, source, lease.events);
       const operator = openOperatorGate(stateDir, lease.events, signal);
       const planner: PlannerIO | undefined = objective === undefined ? undefined : {
         ...files,

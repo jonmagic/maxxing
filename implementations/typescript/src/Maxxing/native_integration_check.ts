@@ -87,6 +87,9 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.equal(await run(), 1);
     assert.equal(await run(), 1);
     assert.equal(builds, 0);
+    const entries = readEvents(state, { goalId: goal.id, kind: 'goal.queued' });
+    assert.deepEqual(entries.map(row => [row.contractHash, row.category]), [[hash, 'markdown']],
+      'run-target observes the Markdown contract once, even before dispatch and across restarts');
     assert.equal(status().engine.paused, true);
     assert.equal((await dashboard()).engine.state, 'paused');
     assert.equal(readEvents(state, { kind: 'engine.paused' }).length, 1);
@@ -140,12 +143,16 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.equal(story.tip, final);
     assert.deepEqual(story.hills, [{ hill: 'Readability', landed: 1, total: 2 }]);
     assert.equal(story.timeline[0].commit, final);
+    const sample = story.goalTiming?.samples.find(item => item.commit === final);
+    assert.ok(sample && sample.entrySource === 'markdown-observation');
+    assert.deepEqual(story.goalTiming?.unfinished, []);
     const view = await dashboard();
     assert.equal(view.goals.find(item => item.id === goal.id)?.state, 'landed');
     assert.equal(view.stats.firstTry, 1);
     assert.equal(view.approvals.length, 0);
     const event = JSON.parse(cli('events', state, '--goal', goal.id, '--kind', 'goal.landed', '--limit', '1'));
     assert.deepEqual([event.attemptId, event.commit, event.contractHash], [approval.attemptId, final, hash]);
+    assert.equal(sample.queueToLandingMs, Date.parse(event.ts) - Date.parse(entries[0].ts));
     const reviewArgs = ['prepare-review', bare, state, goals, settings, base, final];
     const review = JSON.parse(cli(...reviewArgs));
     assert.deepEqual([review.kind, review.status, review.base, review.head], ['review-draft', 'needs-human', base, final]);
@@ -315,6 +322,8 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.deepEqual(packet.commits.map((c: { goalId: string }) => c.goalId), ['conversion', 'unit-label']);
     assert.deepEqual(packet.commits.map((c: { ambitionId: string }) => c.ambitionId), ['unit-conversion', 'unassigned']);
     const unitsStory: Story = JSON.parse(cli('story', target, privateState, manifest, '--format', 'json'));
+    assert.deepEqual(unitsStory.goalTiming?.samples.map(s => s.entrySource), ['planner-admission', 'planner-admission']);
+    assert.equal(unitsStory.goalTiming?.intervals.queueToLanding.count, 2);
     assert.deepEqual(unitsStory.hills, [
       { hill: 'unassigned', landed: 1, total: 1 },
       { hill: 'unit-conversion', landed: 1, total: 1 },
