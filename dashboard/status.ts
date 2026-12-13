@@ -104,7 +104,10 @@ export type MissionSource = {
   name: string; state: SourceState; records: number | null; joinKey: string; time: string; bound: string;
   observedAt: number; occurredAt: number | null;
 };
-export type MissionHill = { key: string; id: string; ordinal: number; title: string; section: string };
+export type MissionHill = {
+  key: string; id: string; ordinal: number; title: string; section: string;
+  purpose: string | null; acceptance: string | null; completed: boolean;
+};
 export type MissionHillLink = { state: 'linked' | 'unresolved' | 'none'; key: string | null; id: string | null; label: string | null };
 export type MissionGoal = {
   key: string; targetId: string; id: string; title: string; expectedOutcome: string | null; hill: MissionHillLink;
@@ -709,8 +712,20 @@ function parseHills(targetId: string, source: string): { hills: MissionHill[]; e
     const id = kebabCase(current.title).slice(0, 128);
     if (id === '' || seen.has(id) || hills.length >= hillsCap) { extra++; return; }
     seen.add(id);
+    const field = (pattern: RegExp): string | null => {
+      for (const line of current!.lines) {
+        const value = pattern.exec(line)?.[1];
+        if (value !== undefined && value.trim() !== '') return scrub(value.replace(/\*\*/g, ''), 300);
+      }
+      return null;
+    };
+    // Completion is only what the document explicitly declares, never inferred from goals.
+    const declared = field(/^\s*(?:[-*]\s+)?(?:\*\*)?status(?:\*\*)?\s*:\s*(.*)$/i);
     hills.push({ key: `${targetId}:${id}`, id, ordinal: hills.length + 1, title: scrub(current.title, 120),
-      section: boundedProse(current.lines.join('\n'), sectionChars).text });
+      section: boundedProse(current.lines.join('\n'), sectionChars).text,
+      purpose: field(/^\s*(?:[-*]\s+)?(?:\*\*)?purpose(?:\*\*)?\s*:\s*(.*)$/i),
+      acceptance: field(/^\s*(?:[-*]\s+)?(?:\*\*)?(?:acceptance|done when)(?:\*\*)?\s*:\s*(.*)$/i),
+      completed: declared !== null && /^(complete|completed|done)\b/i.test(declared) });
   };
   for (const line of source.replace(/\r\n?/g, '\n').split('\n')) {
     if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;

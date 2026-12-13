@@ -1,4 +1,4 @@
-import type { Detail, EngineEvent, GoalStatus, Landing, NeedsYou, RunStatus, Status } from './status.ts';
+import type { Detail, EngineEvent, GoalStatus, Landing, Mission, MissionGoal, NeedsYou, RunStatus, Status } from './status.ts';
 
 const pollMs = 3000;
 const triageVisible = 5;
@@ -328,6 +328,10 @@ function shellRoute(): string[] | undefined {
     try { return decodeURIComponent(part); } catch { return ''; }
   });
   const tab = tabs.find(([name]) => name === parts[0])?.[0] ?? 'today';
+  if (tab === 'projects' && parts[0] === tab && parts[1]) {
+    const detail = ['hills', 'goals', 'evidence'].includes(parts[2]) && parts[3] ? [parts[2], clip(parts[3], 200)] : [];
+    return [tab, clip(parts[1], 200), ...detail];
+  }
   return tab !== 'today' && parts[0] === tab && parts[1] ? [tab, clip(parts[1], 200)] : [tab];
 }
 
@@ -396,7 +400,7 @@ function todayPage(current: Status): Page {
 function projectsPage(current: Status): Page {
   const body: Node[] = current.runs.length === 0
     ? [el('p', 'muted', 'No projects are configured yet.')]
-    : [el('ul', 'rows', '', current.runs.slice(0, 50).map(run => el('li', '', '', [link(`project:${run.id}`, `#/projects/${encodeURIComponent(run.id)}`, [
+    : [el('p', 'muted', `${plural(current.runs.length, 'project')} configured, ${current.runs.filter(run => run.error).length} unavailable.`), el('ul', 'rows', '', current.runs.slice(0, 50).map(run => el('li', '', '', [link(`project:${run.id}`, `#/projects/${encodeURIComponent(run.id)}`, [
       el('b', '', clip(run.name, 80)),
       el('span', '', run.error ? 'Unavailable' : `Engine ${run.engine.state}`),
       ...(run.error ? [] : [routeLine(landedCount(run), run.goals.length)]),
@@ -409,19 +413,136 @@ function projectPage(current: Status, id: string): Page {
   const run = current.runs.find(candidate => candidate.id === id);
   if (!run) return { title: 'Project not found', parent, body: [el('p', 'muted', 'This project is not in the latest update.')] };
   if (run.error) return { title: clip(run.name, 80), parent, body: [el('p', 'state', '', [pill('error', 'unavailable'), el('span', '', clip(run.error))])] };
+  const mission = missionOf(run);
   const active = run.engine.active && run.engine.state !== 'stale' ? run.engine.active : null;
+  const hillTitle = (goal: MissionGoal | undefined) => goal?.hill.state === 'linked' ? mission.hills.find(hill => hill.id === goal.hill.id)?.title ?? null : null;
+  const byId = new Map(mission.goals.map(goal => [goal.id, goal]));
+  const candidates = run.goals
+    .filter(item => item.state === 'ready' && item.id !== active?.goalId)
+    .map(item => byId.get(item.id))
+    .filter((goal): goal is MissionGoal => goal !== undefined && goal.state === 'ready');
+  const nextNames = [...new Set(candidates.map(goal => hillTitle(goal) ?? 'unknown'))];
+  const activeHill = active ? hillTitle(byId.get(active.goalId)) : null;
+  const reasonOf = (goal: MissionGoal) => run.goals.find(item => item.id === goal.id)?.reason ?? 'Eligible: ready with no known blocker.';
+  const next = candidates.length === 0 ? 'Next hill: none, no goal is eligible.'
+    : nextNames.length === 1 && nextNames[0] !== 'unknown' ? `Next hill: ${clip(nextNames[0], 100)}, from ${plural(candidates.length, 'eligible goal')} in queue order.`
+    : `Next hill: unknown or tied. ${plural(candidates.length, 'eligible goal')} point to ${clip(nextNames.join(', '), 200)}.`;
+  const unassigned = mission.goals.filter(goal => goal.hill.state !== 'linked');
+  const goalRow = (goal: MissionGoal, extra = '') => el('li', '', '', [link(`goal:${goal.id}`, projectHref(run, 'goals', goal.id), [
+    el('p', 'row-text', '', [pill(goal.state), el('b', '', clip(goal.id, 80))]),
+    el('span', '', clip(goal.title)),
+    el('small', '', clip(extra || goal.expectedOutcome || 'No expected outcome is stated.')),
+  ])]);
   const body: Node[] = [
     el('p', 'state', '', [pill(run.engine.state), el('span', '', active ? `Working on ${clip(active.goalId, 80)}, ${active.phase}.` : 'No attempt is running.')]),
+    heading('Ambition'),
+    el('p', 'ambition', mission.ambition.text ? clip(mission.ambition.text, 1200) : `The ambition is unknown: ambition.md is ${mission.ambition.state}.`),
     routeLine(landedCount(run), run.goals.length),
-    heading('Goals'),
-    el('ul', 'rows', '', run.goals.slice(0, 40).map(goal => el('li', '', '', [
-      el('p', 'row-text', '', [pill(goal.state), el('b', '', clip(goal.id, 80))]),
-      el('span', '', clip(goal.title)),
-      ...(goal.reason ? [el('small', '', clip(goal.reason))] : []),
-    ]))),
-    ...(run.goals.length > 40 ? [el('p', 'muted', `${run.goals.length - 40} more goals are not shown.`)] : []),
+    heading('Route'),
+    el('p', '', active ? (activeHill ? `Current hill: ${clip(activeHill, 100)}, from active work on ${clip(active.goalId, 80)}.` : `Current hill: unknown. Active work on ${clip(active.goalId, 80)} is not linked to a hill.`) : 'Current hill: none, no work is underway.'),
+    el('p', '', next),
+    ...(candidates.length > 1 ? [el('p', 'muted', 'Queue order is not a commitment.')] : []),
+    ...(candidates.length ? [el('ul', 'rows', '', candidates.slice(0, 5).map(goal => goalRow(goal, reasonOf(goal))))] : []),
+    heading(`Hills (${mission.hills.length})`),
+    mission.hills.length
+      ? el('ul', 'rows', '', mission.hills.map(hill => {
+        const linked = mission.goals.filter(goal => goal.hill.id === hill.id);
+        return el('li', '', '', [link(`hill:${hill.id}`, projectHref(run, 'hills', hill.id), [
+          el('b', '', clip(hill.title, 100)),
+          el('span', '', hill.completed ? 'Marked complete in hills.md' : 'Not marked complete'),
+          el('small', '', `${linked.filter(goal => goal.state === 'landed').length} of ${plural(linked.length, 'goal')} landed`),
+        ])]);
+      }))
+      : el('p', 'muted', 'No hills are defined for this project.'),
+    heading(`Unassigned work (${unassigned.length})`),
+    unassigned.length ? el('ul', 'rows', '', unassigned.slice(0, 40).map(goal => goalRow(goal))) : el('p', 'muted', 'Every goal is assigned to a hill.'),
+    ...(mission.goals.length === 0 ? [
+      heading('Goals'),
+      el('ul', 'rows', '', run.goals.slice(0, 40).map(goal => el('li', '', '', [
+        el('p', 'row-text', '', [pill(goal.state), el('b', '', clip(goal.id, 80))]),
+        el('span', '', clip(goal.title)),
+        ...(goal.reason ? [el('small', '', clip(goal.reason))] : []),
+      ]))),
+    ] : []),
+    ...mission.unknowns.slice(0, 5).map(line => el('p', 'muted', clip(line))),
   ];
   return { title: clip(run.name, 80), parent, body };
+}
+
+const emptyMissionView = { targetId: '', observedAt: 0, ambition: { state: 'unknown', text: null, truncated: false }, hills: [], goals: [], sources: [], unknowns: ['Mission evidence is unavailable for this project.'] } as Mission;
+const missionOf = (run: RunStatus): Mission => run.mission ?? emptyMissionView;
+const projectHref = (run: RunStatus, ...rest: string[]) => `#/projects/${[run.id, ...rest].map(encodeURIComponent).join('/')}`;
+const day = (time: number | null) => time === null ? 'date unknown' : new Date(time).toISOString().slice(0, 10);
+
+function missingDetail(current: Status, id: string, what: string): Page {
+  const exists = current.runs.some(run => run.id === id);
+  return { title: `${what} not found`, parent: exists ? { label: 'Project', href: `#/projects/${encodeURIComponent(id)}` } : { label: 'Projects', href: '#/projects' },
+    body: [el('p', 'muted', `This ${what.toLowerCase()} is not in the latest update.`)] };
+}
+
+function hillPage(current: Status, id: string, hillId: string): Page {
+  const run = current.runs.find(candidate => candidate.id === id);
+  const mission = run ? missionOf(run) : undefined;
+  const hill = mission?.hills.find(candidate => candidate.id === hillId);
+  if (!run || !mission || !hill) return missingDetail(current, id, 'Hill');
+  const linked = mission.goals.filter(goal => goal.hill.id === hill.id);
+  const landed = linked.filter(goal => goal.state === 'landed').length;
+  const verdict = hill.completed ? 'Marked complete in hills.md.'
+    : linked.length > 0 && landed === linked.length ? `All ${plural(linked.length, 'linked goal')} landed, but that does not complete the hill${hill.acceptance ? '; check the acceptance.' : ' and no acceptance is stated.'}`
+    : 'Not marked complete.';
+  return { title: clip(hill.title, 80), parent: { label: clip(run.name, 40), href: `#/projects/${encodeURIComponent(run.id)}` }, body: [
+    el('p', 'state', '', [pill(hill.completed ? 'completed' : 'idle', hill.completed ? 'complete' : 'open'), el('span', '', verdict)]),
+    heading('Purpose'),
+    el('p', '', hill.purpose ? clip(hill.purpose, 400) : 'No purpose is stated.'),
+    heading('Acceptance'),
+    el('p', '', hill.acceptance ? clip(hill.acceptance, 400) : 'No acceptance is stated.'),
+    heading('Progress'),
+    routeLine(landed, linked.length),
+    heading(`Linked goals (${linked.length})`),
+    linked.length
+      ? el('ul', 'rows', '', linked.slice(0, 40).map(goal => el('li', '', '', [link(`goal:${goal.id}`, projectHref(run, 'goals', goal.id), [
+        el('p', 'row-text', '', [pill(goal.state), el('b', '', clip(goal.id, 80))]),
+        el('span', '', clip(goal.title)),
+        el('small', '', clip(goal.expectedOutcome ?? 'No expected outcome is stated.')),
+      ])])))
+      : el('p', 'muted', 'No goals are linked to this hill.'),
+  ] };
+}
+
+function goalPage(current: Status, id: string, goalId: string): Page {
+  const run = current.runs.find(candidate => candidate.id === id);
+  const goal = run ? missionOf(run).goals.find(candidate => candidate.id === goalId) : undefined;
+  if (!run || !goal) return missingDetail(current, id, 'Goal');
+  const rows = (run.evidence?.rows ?? []).filter(row => row.goalId === goal.id);
+  return { title: clip(goal.id, 80), parent: { label: clip(run.name, 40), href: `#/projects/${encodeURIComponent(run.id)}` }, body: [
+    el('p', 'state', '', [pill(goal.state), el('span', '', clip(goal.title))]),
+    heading('Outcome'),
+    el('p', '', clip(goal.expectedOutcome ?? 'No expected outcome is stated.', 300)),
+    el('p', 'muted', goal.hill.state === 'linked' ? `Hill: ${clip(goal.hill.label ?? '', 100)}` : 'Not assigned to a known hill.'),
+    heading(`Evidence (${rows.length})`),
+    rows.length
+      ? el('ul', 'rows', '', rows.slice(0, 20).map(row => el('li', '', '', [link(`evidence:${row.id}`, projectHref(run, 'evidence', row.id), [
+        el('b', '', clip(row.attemptId ?? row.id, 80)),
+        el('span', '', `${row.verification}, ${row.landing}`),
+        el('small', '', day(row.ts)),
+      ])])))
+      : el('p', 'muted', 'No evidence is recorded for this goal. That is unknown, not zero.'),
+  ] };
+}
+
+function evidencePage(current: Status, id: string, rowId: string): Page {
+  const run = current.runs.find(candidate => candidate.id === id);
+  const row = run?.evidence?.rows.find(candidate => candidate.id === rowId);
+  if (!run || !row) return missingDetail(current, id, 'Evidence');
+  const goal = missionOf(run).goals.find(candidate => candidate.id === row.goalId);
+  return { title: clip(row.attemptId ?? row.id, 80), parent: goal ? { label: clip(goal.id, 40), href: projectHref(run, 'goals', goal.id) } : { label: clip(run.name, 40), href: projectHref(run) }, body: [
+    el('p', '', `Goal ${clip(row.goalId, 80)} · ${day(row.ts)}`),
+    el('p', 'muted', `Verification ${row.verification}; landing ${row.landing}${row.commit ? `; commit ${clip(row.commit, 12)}` : ''}.`),
+    el('ul', 'rows', '', row.records.slice(0, 20).map(record => el('li', '', '', [
+      el('b', '', `${record.kind} ${record.result}`), el('small', '', `${clip(record.id, 80)} · ${day(record.ts)}`),
+    ]))),
+    ...row.gaps.slice(0, 5).map(gap => el('p', 'muted', clip(gap))),
+  ] };
 }
 
 function historyPage(current: Status): Page {
@@ -450,7 +571,8 @@ function renderShell(current: Status, route: string[]): void {
   building = route.join('/');
   keyed.clear();
   const [tab, id] = route;
-  const page = tab === 'projects' ? (id ? projectPage(current, id) : projectsPage(current))
+  const page = tab === 'projects' ? (id ? (route[2] === 'hills' ? hillPage(current, id, route[3]) : route[2] === 'goals' ? goalPage(current, id, route[3])
+    : route[2] === 'evidence' ? evidencePage(current, id, route[3]) : projectPage(current, id)) : projectsPage(current))
     : tab === 'history' ? (id ? historyEntry(current, id) : historyPage(current)) : todayPage(current);
   const title = el('h1', '', page.title);
   title.setAttribute('tabindex', '-1');

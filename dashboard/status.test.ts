@@ -972,6 +972,82 @@ test('browser: phone shell keeps unknown routes, missing records and hostile tex
   assert.equal(shell.find('tab:today')?.getAttribute('aria-current'), 'page');
 });
 
+test('unit: hills expose purpose and acceptance and are complete only when declared', async () => {
+  const item = plain({ goals: [{ id: 'a', title: 'A' }] });
+  try {
+    steer(item, { 'hills.md': '## One\n\nPurpose: Do one.\nDone when: One works.\n\n## Two\n\nStatus: Completed\n\n## Three\n\nPurpose: Third.\n' },
+      { 'a.md': goalFile('a', 'Three') });
+    const run = await collectMission(item.target, 'p', new Map([['a', Date.now()]]));
+    assert.deepEqual(run.hills.map(hill => [hill.id, hill.purpose, hill.acceptance, hill.completed]),
+      [['one', 'Do one.', 'One works.', false], ['two', null, null, true], ['three', 'Third.', null, false]]);
+    assert.equal(run.goals[0].state, 'landed');
+  } finally {
+    clean(item);
+  }
+});
+
+test('browser: project route reaches hills and goals, labels hills honestly and survives a removed selection', async () => {
+  const mission = (id: string, hills: unknown[], goals: unknown[]) => ({
+    targetId: id, observedAt: 1, ambition: { state: 'present', text: `Ambition of ${id}`, truncated: false }, hills, goals, sources: [], unknowns: [],
+  });
+  const hill = (id: string, extra: Record<string, unknown> = {}) => ({ key: `x:${id}`, id, ordinal: 1, title: `Hill ${id}`, section: '', purpose: `Purpose ${id}`, acceptance: null, completed: false, ...extra });
+  const goal = (id: string, state: string, hillId: string | null) => ({
+    key: `x:${id}`, targetId: 'x', id, title: `Goal ${id}`, expectedOutcome: `Outcome ${id}`, state, origin: 'markdown', observedAt: 1, occurredAt: null,
+    hill: hillId ? { state: 'linked', key: `x:${hillId}`, id: hillId, label: `Hill ${hillId}` } : { state: 'none', key: null, id: null, label: null },
+  });
+  const status = previewStatus('active') as { runs: Record<string, unknown>[] };
+  // Two projects share goal and hill ids; alpha has a landed hill without acceptance, an explicit completion and unassigned work.
+  status.runs[0].mission = mission('alpha', [hill('h1'), hill('h2', { completed: true, acceptance: 'Shown' })], [goal('g1', 'landed', 'h1'), goal('g2', 'ready', 'h2'), goal('g3', 'ready', null)]);
+  status.runs[1].mission = mission('beta', [], [goal('g1', 'ready', null)]);
+  (status.runs[0].engine as { active: unknown }).active = { goalId: 'g1', phase: 'checking' };
+  // The eligible queue lists g3 before g2, opposite to the mission document order.
+  const queued = (id: string, state: string) => ({ id, title: id, state, failures: 0, commit: null, reason: `Queue reason ${id}`, revised: false, dismissed: false, retryRequested: false });
+  status.runs[0].goals = [queued('g1', 'running'), queued('g3', 'ready'), queued('g2', 'ready')];
+  status.runs[0].evidence = { rows: [{ id: 'row-1', goalId: 'g1', attemptId: 'att-1', contract: null, commit: null, ts: Date.UTC(2026, 0, 2), attempted: true, verification: 'verified', landing: 'landed', current: true, records: [{ id: 'rec-1', kind: 'check', ts: Date.UTC(2026, 0, 2), result: 'passed', category: null, commit: null }], gaps: [] }], counts: {}, truncated: false, unknowns: [] };
+  const source = { current: status as Record<string, unknown> | null };
+  const shell = bootShell('#/projects', source);
+  await shell.settle();
+  assert.match(shell.text(shell.main), /2 projects configured/);
+
+  await shell.go('#/projects/alpha');
+  let page = shell.text(shell.main);
+  assert.match(page, /Ambition of alpha/);
+  assert.match(page, /Current hill: Hill h1, from active work on g1/);
+  assert.match(page, /Next hill: unknown or tied/);
+  assert.match(page, /Unassigned work \(1\)/);
+  assert.ok(shell.find('goal:g3'));
+  const order = shell.all().map(node => node.getAttribute('data-key')).filter(key => key === 'goal:g3' || key === 'goal:g2');
+  assert.deepEqual(order.slice(0, 2), ['goal:g3', 'goal:g2']);
+  assert.match(page, /Queue reason g3/);
+
+  await shell.go('#/projects/alpha/hills/h1');
+  page = shell.text(shell.main);
+  assert.match(page, /does not complete the hill and no acceptance is stated/);
+  assert.doesNotMatch(page, /Marked complete/);
+  await shell.go('#/projects/alpha/hills/h2');
+  assert.match(shell.text(shell.main), /Marked complete in hills\.md/);
+
+  await shell.go('#/projects/beta');
+  assert.match(shell.text(shell.main), /No hills are defined/);
+  await shell.go('#/projects/beta/goals/g1');
+  assert.match(shell.text(shell.main), /No evidence is recorded/);
+  await shell.go('#/projects/alpha/goals/g1');
+  assert.ok(shell.text(shell.main).includes('2026-01-02'));
+  await shell.go('#/projects/alpha/evidence/row-1');
+  assert.ok(shell.text(shell.main).includes('rec-1'));
+  assert.equal(shell.find('parent')?.getAttribute('href'), '#/projects/alpha/goals/g1');
+
+  // Snapshot drops the selected hill and then the whole project: Back targets still resolve.
+  await shell.go('#/projects/alpha/hills/h2');
+  (status.runs[0].mission as { hills: unknown[] }).hills = [hill('h1')];
+  await shell.refresh();
+  assert.match(shell.text(shell.main), /not in the latest update/);
+  assert.equal(shell.find('parent')?.getAttribute('href'), '#/projects/alpha');
+  status.runs.splice(0, 1);
+  await shell.refresh();
+  assert.equal(shell.find('parent')?.getAttribute('href'), '#/projects');
+});
+
 test('browser: DOM assertions for the phone shell are separate from the measured layout model', () => {
   const html = readFileSync(join(here, 'index.html'), 'utf8');
   const rule = (selector: string) => new RegExp(`${selector.replace(/[.[\]"=]/g, '\\$&')}\\s*\\{([^}]*)\\}`).exec(html)?.[1] ?? '';
