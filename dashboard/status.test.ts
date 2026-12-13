@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -12,7 +12,7 @@ import { goalHash, targetGoalHash } from '../implementations/typescript/src/Maxx
 import { markdownContractHash } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
 import { createDashboard } from './http.ts';
 import type { Dashboard } from './http.ts';
-import { collectStatus, phaseDurations } from './status.ts';
+import { collectMission, collectStatus, phaseDurations } from './status.ts';
 import type { EngineEvent, Status, TargetRun } from './status.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -55,8 +55,8 @@ function fixture(manifest: unknown = { goals: [{ id: 'example', title: 'Example'
   return { root, repo, target: { store, state, manifest: path }, git, land };
 }
 
-const clean = (...fixtures: Fixture[]) => { for (const item of fixtures) rmSync(item.root, { recursive: true, force: true }); };
-const write = (item: Fixture, file: string, document: unknown) => {
+const clean = (...fixtures: Pick<Fixture, 'root'>[]) => { for (const item of fixtures) rmSync(item.root, { recursive: true, force: true }); };
+const write = (item: Plain, file: string, document: unknown) => {
   mkdirSync(dirname(join(item.target.state, file)), { recursive: true });
   writeFileSync(join(item.target.state, file), typeof document === 'string' ? document : JSON.stringify(document));
 };
@@ -490,4 +490,121 @@ test('unit: dashboard cards show first-try rework and top friction as text only'
     'building: n=2, avg 700ms, max 1.0s, total 1.4s',
     'No phase timing data yet.',
   ]);
+});
+
+// Steering and Markdown goals live in a disposable .maxxing directory next to the fixture state.
+type Plain = Pick<Fixture, 'root' | 'target'>;
+
+// Mission fixtures need no Git: a disposable root, state directory and queue manifest.
+function plain(manifest: unknown = { goals: [{ id: 'example', title: 'Example' }] }): Plain {
+  const root = mkdtempSync(join(tmpdir(), 'maxxing-dashboard-'));
+  const state = join(root, 'state');
+  const path = join(root, 'queue.json');
+  mkdirSync(state);
+  writeFileSync(path, JSON.stringify(manifest));
+  return { root, target: { store: join(root, 'target.git'), state, manifest: path } };
+}
+
+function steer(item: Plain, files: Record<string, string>, goals: Record<string, string> = {}): string {
+  const steering = join(item.root, '.maxxing');
+  mkdirSync(join(steering, 'goals'), { recursive: true });
+  for (const [name, body] of Object.entries(files)) writeFileSync(join(steering, name), body);
+  for (const [name, body] of Object.entries(goals)) writeFileSync(join(steering, 'goals', name), body);
+  item.target.manifest = join(steering, 'goals');
+  return steering;
+}
+
+const goalFile = (id: string, hill: string, extra = '') => `---\nid: ${id}\ntitle: Goal ${id}\nhill: ${hill}\nmetric: Outcome of ${id}\n${extra}---\nSECRET-BODY-${id} /Users/someone/private\n`;
+
+test('unit: mission keeps two targets with identical goal ids separate and projects ambition and hills', async () => {
+  const first = plain();
+  const second = plain();
+  try {
+    steer(first, { 'ambition.md': '# Ambition\n\nShip alpha.\n', 'hills.md': '# Hills\n\n## Fast Feedback\n\nChecks under 2s.\n\n## Docs\n\nExplain.\n' },
+      { 'same.md': goalFile('same', 'Docs'), 'other.md': goalFile('other', 'Missing Hill') });
+    steer(second, { 'ambition.md': 'Ship beta.', 'hills.md': '## Docs\n' }, { 'same.md': goalFile('same', 'Fast Feedback') });
+    const a = await collectMission(first.target, 'alpha', new Map([['same', Date.now() - 1000]]));
+    const b = await collectMission(second.target, 'beta');
+    const status = { a, b };
+    assert.equal(a.targetId, 'alpha');
+    assert.equal(b.targetId, 'beta');
+    assert.match(a.ambition.text ?? '', /Ship alpha\./);
+    assert.deepEqual(a.hills.map(hill => [hill.id, hill.ordinal, hill.section]), [['fast-feedback', 1, 'Checks under 2s.'], ['docs', 2, 'Explain.']]);
+    const sameA = a.goals.find(goal => goal.id === 'same')!;
+    const sameB = b.goals.find(goal => goal.id === 'same')!;
+    assert.notEqual(sameA.key, sameB.key);
+    assert.deepEqual([sameA.key, sameA.state, sameA.hill.state, sameA.hill.key, sameA.expectedOutcome], ['alpha:same', 'landed', 'linked', 'alpha:docs', 'Outcome of same']);
+    assert.deepEqual([sameB.key, sameB.state, sameB.hill.state], ['beta:same', 'ready', 'unresolved']);
+    const unresolved = a.goals.find(goal => goal.id === 'other')!;
+    assert.deepEqual([unresolved.hill.state, unresolved.hill.key, unresolved.hill.id], ['unresolved', null, null]);
+    assert.ok(a.unknowns.some(line => /hill label/.test(line)));
+    assert.ok(sameA.occurredAt !== null && sameA.observedAt >= sameA.occurredAt);
+    assert.equal(a.sources.find(source => source.name === 'proposals.json')?.state, 'absent');
+    assert.equal(a.sources.find(source => source.name === 'verification')?.state, 'unknown');
+    assert.doesNotMatch(JSON.stringify(status), /SECRET-BODY|\/Users\/|maxxing-dashboard-/);
+  } finally {
+    clean(first, second);
+  }
+});
+
+test('unit: mission reports missing, oversize, symlinked and malformed steering as unknowns without writing', async () => {
+  const item = plain();
+  try {
+    const mission = () => collectMission(item.target, 'target');
+    let run = await mission();
+    assert.equal(run.ambition.state, 'absent');
+    assert.equal(run.ambition.text, null);
+    assert.equal(run.goals[0].id, 'example');
+    assert.equal(run.goals[0].hill.state, 'none');
+    assert.ok(run.unknowns.some(line => /ambition\.md is absent/.test(line)));
+
+    const steering = steer(item, { 'ambition.md': '', 'hills.md': 'no headings here\n' }, { 'g.md': goalFile('g', 'x') });
+    item.target.manifest = join(steering, 'goals');
+    run = await mission();
+    assert.equal(run.sources.find(source => source.name === 'ambition.md')?.state, 'empty');
+    assert.equal(run.sources.find(source => source.name === 'hills.md')?.state, 'malformed');
+    assert.deepEqual(run.hills, []);
+    assert.equal(run.goals[0].hill.state, 'unresolved');
+
+    writeFileSync(join(steering, 'ambition.md'), 'x'.repeat(70 * 1024));
+    writeFileSync(join(steering, 'hills.md'), '## Real\n');
+    run = await mission();
+    assert.equal(run.ambition.state, 'oversize');
+    assert.equal(run.ambition.text, null);
+
+    const outside = join(item.root, 'outside.md');
+    writeFileSync(outside, 'Leaked ambition');
+    rmSync(join(steering, 'ambition.md'));
+    symlinkSync(outside, join(steering, 'ambition.md'));
+    const before = readFileSync(join(steering, 'hills.md'), 'utf8');
+    run = await mission();
+    assert.equal(run.ambition.state, 'symlink');
+    assert.doesNotMatch(JSON.stringify(run), /Leaked/);
+    assert.equal(readFileSync(join(steering, 'hills.md'), 'utf8'), before);
+    assert.deepEqual(readdirSync(item.target.state), []);
+
+    write(item, 'proposals.json', '{ broken');
+    write(item, 'admitted.json', []);
+    run = await mission();
+    assert.equal(run.sources.find(source => source.name === 'proposals.json')?.state, 'malformed');
+    assert.equal(run.sources.find(source => source.name === 'admitted.json')?.state, 'empty');
+    assert.equal(run.sources.find(source => source.name === 'admitted.json')?.records, 0);
+  } finally {
+    clean(item);
+  }
+});
+
+test('unit: mission works for old manifests without steering and bounds long text', async () => {
+  const item = plain({ goals: [{ id: 'old', title: 'Old goal' }] });
+  try {
+    const run = await collectMission(item.target, 'target');
+    assert.deepEqual(run.goals.map(goal => [goal.key, goal.expectedOutcome, goal.hill.state]), [['target:old', null, 'none']]);
+    assert.deepEqual(run.hills, []);
+    steer(item, { 'ambition.md': `${Array.from({ length: 200 }, (_, index) => `Line ${index} of the ambition.`).join('\n')}\n` });
+    const again = await collectMission(item.target, 'target');
+    assert.equal(again.ambition.truncated, true);
+    assert.ok((again.ambition.text ?? '').length <= 4000);
+  } finally {
+    clean(item);
+  }
 });

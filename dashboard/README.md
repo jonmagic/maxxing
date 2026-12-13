@@ -68,6 +68,21 @@ Failure reasons are one of a fixed list of categories, never raw provider output
 | `GET /api/detail?target=ID&goal=GOAL` | A bounded detail view. `ID` must be a configured target (its name, from `--target`) and `GOAL` a known goal. Anything else is refused. |
 | `POST /api/actions/<name>` | Steering, only when enabled. |
 
+## Mission evidence
+
+Each run carries a read-only `mission` projection. Goal keys are `target:goal`, so two targets with the same goal id stay separate. Every source reports a state of `present`, `empty`, `absent`, `malformed`, `oversize`, `symlink`, `unreadable` or `unknown`. `absent` means the instrument or file does not exist, while `empty` means it exists with zero records. `verification` and `experiments` are not read and report `unknown`, never zero.
+
+| Source | Join key | Time | Bound |
+| --- | --- | --- | --- |
+| Sibling `ambition.md` | target | observed at read | 64 KiB read, 4000 characters shown |
+| Sibling `hills.md` | target and kebab-case level-two heading, in file order | observed at read | 64 KiB, 32 hills, 400 characters per section |
+| Configured and Markdown goals | target and goal id | observed at read | 256 files of 256 KiB |
+| `admitted.json`, `proposals.json`, `planner.json`, `failures.json` | target and goal id | file modified time | 1 MiB |
+| `events.jsonl` | target, goal id and attempt id | event time occurred, read time observed | last 64 KiB, 100 events |
+| Git trailers (`Goal-Id`, `Contract-Hash`, `Rollback-Of`) | target, goal id and contract hash | commit time occurred | main branch, 1 MiB |
+
+A goal's `hill` link is `linked`, `unresolved` (the label matches no hill, so no parent is invented) or `none`. Missing, oversize, symlinked or malformed steering becomes an entry in `unknowns` and never blocks the rest of the snapshot. Steering and state are never written. Only allowlisted public summaries are exposed, never contracts, prompts, constraints, paths, tokens or provider output.
+
 ## Steering (off by default)
 
 Without a flag, every `POST` is refused with 403 and the page shows no buttons.

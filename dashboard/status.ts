@@ -2,9 +2,9 @@ import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { homedir, hostname, loadavg } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
-import { parseMarkdownGoal } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
+import { kebabCase, parseMarkdownGoal } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
 import { jsonContractHashes } from '../implementations/typescript/src/Maxxing/native_status.ts';
 
 export type GoalState = 'landed' | 'ready' | 'waiting' | 'failed' | 'parked' | 'dismissed' | 'awaiting-approval' | 'running' | 'escalated';
@@ -74,6 +74,28 @@ export type RunStatus = {
   needsYou: NeedsYou[];
   escalations: Escalation[];
   approvals: PendingApproval[];
+  mission: Mission;
+};
+
+// A source is absent when its instrumentation never wrote it, and empty when it exists with zero records.
+export type SourceState = 'present' | 'empty' | 'absent' | 'oversize' | 'symlink' | 'malformed' | 'unreadable' | 'unknown';
+export type MissionSource = {
+  name: string; state: SourceState; records: number | null; joinKey: string; time: string; bound: string;
+  observedAt: number; occurredAt: number | null;
+};
+export type MissionHill = { key: string; id: string; ordinal: number; title: string; section: string };
+export type MissionHillLink = { state: 'linked' | 'unresolved' | 'none'; key: string | null; id: string | null; label: string | null };
+export type MissionGoal = {
+  key: string; targetId: string; id: string; title: string; expectedOutcome: string | null; hill: MissionHillLink;
+  state: GoalState; origin: 'markdown' | 'queue' | 'admitted'; observedAt: number; occurredAt: number | null;
+};
+export type Mission = {
+  targetId: string; observedAt: number;
+  ambition: { state: SourceState; text: string | null; truncated: boolean };
+  hills: MissionHill[];
+  goals: MissionGoal[];
+  sources: MissionSource[];
+  unknowns: string[];
 };
 
 export type Landing = { commit: string; goal: string; time: number; subject: string; firstTry: boolean | null };
@@ -339,7 +361,7 @@ function publicLanding({ full: _full, contractHash: _hash, ...landing }: RawLand
   return landing;
 }
 
-type LoadedGoal = { goal: Json; markdownHash?: string };
+type LoadedGoal = { goal: Json; markdownHash?: string; origin: MissionGoal['origin'] };
 
 async function isDirectory(path: string): Promise<boolean> {
   return (await lstat(path).catch(() => undefined))?.isDirectory() ?? false;
@@ -362,8 +384,8 @@ async function markdownGoals(root: string): Promise<{ goals: LoadedGoal[]; skipp
     try {
       const source = await readBounded(join(directory, name), goalFileCap, false);
       if (source === undefined) { skipped++; continue; }
-      const { id, title, dependsOn, contractHash, maxAttempts } = parseMarkdownGoal(source, name);
-      goals.push({ goal: { id, title, dependsOn, maxAttempts }, markdownHash: contractHash });
+      const { id, title, dependsOn, contractHash, maxAttempts, hill, metric } = parseMarkdownGoal(source, name);
+      goals.push({ goal: { id, title, dependsOn, maxAttempts, hill, metric }, markdownHash: contractHash, origin: 'markdown' });
     } catch { skipped++; }
   }
   return { goals, skipped };
@@ -374,7 +396,7 @@ async function loadGoals(manifest: string): Promise<{ goals: LoadedGoal[]; skipp
   const queue = await readJson(manifest);
   const configured = record(queue).goals;
   if (!Array.isArray(configured)) throw new Error('Goal manifest is invalid');
-  return { goals: configured.map(goal => ({ goal: record(goal) })), skipped: 0 };
+  return { goals: configured.map((goal): LoadedGoal => ({ goal: record(goal), origin: 'queue' })), skipped: 0 };
 }
 
 async function stage<T>(message: string, work: Promise<T>): Promise<T> {
@@ -492,6 +514,180 @@ function engineState(active: ActiveAttempt | null, paused: boolean, draining: bo
   return needsYou > 0 && ready === 0 ? 'blocked' : 'idle';
 }
 
+const steeringCap = 64 * 1024;
+const ambitionChars = 4000;
+const hillsCap = 32;
+const sectionChars = 400;
+
+export function emptyMission(targetId: string, observedAt: number): Mission {
+  return {
+    targetId, observedAt, ambition: { state: 'unknown', text: null, truncated: false }, hills: [], goals: [], sources: [],
+    unknowns: ['Mission evidence is unavailable for this target'],
+  };
+}
+
+async function steeringDirectory(manifest: string): Promise<string | undefined> {
+  if (!await isDirectory(manifest)) return dirname(manifest);
+  if (basename(manifest) === 'goals') return dirname(manifest);
+  for (const folder of ['.maxxing', 'maxxing']) if (await isDirectory(join(manifest, folder))) return join(manifest, folder);
+  return undefined;
+}
+
+// Never follows a symlink and never reads past the cap, so a hostile steering file stays a named unknown.
+async function steeringFile(directory: string | undefined, name: string): Promise<{ state: SourceState; text: string }> {
+  if (directory === undefined) return { state: 'absent', text: '' };
+  const path = join(directory, name);
+  const meta = await lstat(path).catch(error => (error as { code?: string })?.code === 'ENOENT' ? null : undefined);
+  if (meta === null) return { state: 'absent', text: '' };
+  if (meta === undefined) return { state: 'unreadable', text: '' };
+  if (meta.isSymbolicLink()) return { state: 'symlink', text: '' };
+  if (!meta.isFile()) return { state: 'unreadable', text: '' };
+  if (meta.size > steeringCap) return { state: 'oversize', text: '' };
+  const raw = await readBounded(path, steeringCap, true).catch(() => undefined);
+  if (raw === undefined) return { state: 'unreadable', text: '' };
+  if (raw.includes('\0')) return { state: 'malformed', text: '' };
+  return { state: raw.trim() === '' ? 'empty' : 'present', text: raw };
+}
+
+function boundedProse(value: string, cap: number): { text: string; truncated: boolean } {
+  let clipped = false;
+  const lines = value.replace(/\r\n?/g, '\n').split('\n').map(line => {
+    if (line.length > 320) clipped = true;
+    return scrub(line, 600);
+  });
+  const joined = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return { text: joined.slice(0, cap), truncated: clipped || joined.length > cap };
+}
+
+function parseHills(targetId: string, source: string): { hills: MissionHill[]; extra: number } {
+  const hills: MissionHill[] = [];
+  const seen = new Set<string>();
+  let extra = 0;
+  let current: { title: string; lines: string[] } | undefined;
+  let fenced = false;
+  const finish = () => {
+    if (!current) return;
+    const id = kebabCase(current.title).slice(0, 128);
+    if (id === '' || seen.has(id) || hills.length >= hillsCap) { extra++; return; }
+    seen.add(id);
+    hills.push({ key: `${targetId}:${id}`, id, ordinal: hills.length + 1, title: scrub(current.title, 120),
+      section: boundedProse(current.lines.join('\n'), sectionChars).text });
+  };
+  for (const line of source.replace(/\r\n?/g, '\n').split('\n')) {
+    if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
+    const heading = fenced ? null : /^##[ \t]+(\S.*?)[ \t#]*$/.exec(line);
+    if (heading) { finish(); current = { title: heading[1], lines: [] }; } else current?.lines.push(line);
+  }
+  finish();
+  return { hills, extra };
+}
+
+type MissionInput = {
+  id: string; manifest: string; state: string; loaded: LoadedGoal[]; goals: GoalStatus[]; landingOf: Map<string, RawLanding>;
+  now: number; skipped: number; events: number; admitted: number | undefined; failures: number | undefined; landings: number;
+};
+
+async function recordSource(state: string, name: string, now: number, spec: Pick<MissionSource, 'joinKey' | 'time' | 'bound'>,
+  records: (value: unknown) => number | null): Promise<MissionSource> {
+  const base = { name, ...spec, observedAt: now, occurredAt: null };
+  const meta = await lstat(join(state, name)).catch(() => undefined);
+  if (!meta) return { ...base, state: 'absent', records: null };
+  if (meta.isSymbolicLink()) return { ...base, state: 'symlink', records: null };
+  if (!meta.isFile()) return { ...base, state: 'unreadable', records: null };
+  if (meta.size > documentCap) return { ...base, state: 'oversize', records: null };
+  try {
+    const count = records(await readJson(join(state, name), true));
+    return { ...base, state: count === 0 ? 'empty' : 'present', records: count, occurredAt: meta.mtimeMs };
+  } catch {
+    return { ...base, state: 'malformed', records: null };
+  }
+}
+
+const listLength = (value: unknown): number | null => Array.isArray(value) ? value.length : null;
+
+async function readMission(input: MissionInput): Promise<Mission> {
+  const { id, manifest, state, loaded, goals, landingOf, now } = input;
+  const directory = await steeringDirectory(manifest);
+  const [ambitionFile, hillsFile] = await Promise.all([steeringFile(directory, 'ambition.md'), steeringFile(directory, 'hills.md')]);
+  const unknowns: string[] = [];
+  const ambitionText = ambitionFile.state === 'present' ? boundedProse(ambitionFile.text, ambitionChars) : undefined;
+  const parsed = hillsFile.state === 'present' ? parseHills(id, hillsFile.text) : { hills: [], extra: 0 };
+  let hillsState: SourceState = hillsFile.state;
+  if (hillsFile.state === 'present' && parsed.hills.length === 0) hillsState = 'malformed';
+  if (ambitionFile.state !== 'present') unknowns.push(`Approved ambition is unknown: ambition.md is ${ambitionFile.state}`);
+  if (hillsState !== 'present') unknowns.push(`Hill order is unknown: hills.md is ${hillsState}`);
+  if (parsed.extra > 0) unknowns.push(`${parsed.extra} hill ${parsed.extra === 1 ? 'section was' : 'sections were'} duplicate, unnamed or beyond the limit`);
+  if (input.skipped > 0) unknowns.push(`${input.skipped} goal ${input.skipped === 1 ? 'file was' : 'files were'} skipped`);
+
+  const hillIds = new Set(parsed.hills.map(hill => hill.id));
+  const missionGoals = loaded.slice(0, goalFilesCap).map(({ goal, origin }, index): MissionGoal => {
+    const goalId = text(goal.id);
+    const requested = text(goal.hill).trim();
+    const hillId = kebabCase(requested).slice(0, 128);
+    const hill: MissionHillLink = requested === '' ? { state: 'none', key: null, id: null, label: null }
+      : hillIds.has(hillId) ? { state: 'linked', key: `${id}:${hillId}`, id: hillId, label: scrub(requested, 128) }
+      : { state: 'unresolved', key: null, id: null, label: scrub(requested, 128) };
+    const outcome = scrub(goal.metric, 300);
+    return {
+      key: `${id}:${tidy(goalId)}`, targetId: id, id: tidy(goalId), title: goals[index]?.title ?? tidy(text(goal.title)),
+      expectedOutcome: outcome === '' ? null : outcome, hill, state: goals[index]?.state ?? 'ready', origin,
+      observedAt: now, occurredAt: landingOf.get(goalId)?.time ?? null,
+    };
+  });
+  const unresolved = missionGoals.filter(goal => goal.hill.state === 'unresolved').length;
+  if (unresolved > 0) unknowns.push(`${unresolved} goal ${unresolved === 1 ? 'hill label does' : 'hill labels do'} not match a hill`);
+  if (missionGoals.some(goal => goal.expectedOutcome === null)) unknowns.push('Some goals do not state an expected outcome');
+
+  const file = (name: string, source: { state: SourceState; text: string }, spec: Pick<MissionSource, 'joinKey' | 'time' | 'bound'>,
+    records: number | null): MissionSource => ({
+    name, state: source.state, records, ...spec, observedAt: now, occurredAt: null,
+  });
+  const sources: MissionSource[] = [
+    file('ambition.md', ambitionFile, { joinKey: 'target', time: 'observed at read; no occurrence time', bound: '64 KiB read, 4000 characters shown' }, null),
+    file('hills.md', { state: hillsState, text: '' }, { joinKey: 'target and kebab-case level-two heading', time: 'observed at read; no occurrence time',
+      bound: '64 KiB read, 32 hills, 400 characters per section' }, hillsState === 'present' ? parsed.hills.length : null),
+    { name: 'goals', state: loaded.length === 0 ? 'empty' : 'present', records: loaded.length, joinKey: 'target and goal id',
+      time: 'observed at read; no occurrence time', bound: '256 files of 256 KiB', observedAt: now, occurredAt: null },
+    await recordSource(state, 'admitted.json', now, { joinKey: 'target and goal id', time: 'file modified time', bound: '1 MiB' }, listLength),
+    await recordSource(state, 'proposals.json', now, { joinKey: 'target and goal id', time: 'file modified time', bound: '1 MiB' }, listLength),
+    await recordSource(state, 'planner.json', now, { joinKey: 'target', time: 'file modified time', bound: '1 MiB' }, () => 1),
+    await recordSource(state, 'failures.json', now, { joinKey: 'target and goal id', time: 'file modified time', bound: '1 MiB' },
+      value => Object.keys(record(value)).length),
+    { name: 'events.jsonl', state: input.events === 0 ? 'empty' : 'present', records: input.events, joinKey: 'target, goal id and attempt id',
+      time: 'event time is when it occurred; read time is when it was observed', bound: 'last 64 KiB, 100 events', observedAt: now, occurredAt: null },
+    { name: 'git trailers', state: input.landings === 0 ? 'empty' : 'present', records: input.landings, joinKey: 'target, Goal-Id and Contract-Hash',
+      time: 'commit time is when it occurred', bound: 'main branch, 1 MiB of log', observedAt: now, occurredAt: null },
+    { name: 'verification', state: 'unknown', records: null, joinKey: 'target and goal id', time: 'unknown', bound: 'not read', observedAt: now, occurredAt: null },
+    { name: 'experiments', state: 'unknown', records: null, joinKey: 'target and goal id', time: 'unknown', bound: 'not read', observedAt: now, occurredAt: null },
+  ];
+  for (const source of sources) {
+    if (source.state === 'absent' || source.state === 'oversize' || source.state === 'symlink' || source.state === 'malformed' || source.state === 'unreadable') {
+      if (source.name !== 'ambition.md' && source.name !== 'hills.md') unknowns.push(`${source.name} is ${source.state}`);
+    }
+  }
+  return {
+    targetId: id, observedAt: now,
+    ambition: { state: ambitionFile.state, text: ambitionText?.text ?? null, truncated: ambitionText?.truncated ?? false },
+    hills: parsed.hills, goals: missionGoals, sources, unknowns: unknowns.slice(0, 20),
+  };
+}
+
+// Reads only steering, the manifest and state files; landed maps goal ids to commit times so callers need no Git.
+export async function collectMission(target: TargetRun, id: string, landed: ReadonlyMap<string, number> = new Map(), now = Date.now()): Promise<Mission> {
+  try {
+    const { goals: loaded, skipped } = await loadGoals(target.manifest);
+    const landingOf = new Map(loaded.flatMap(({ goal }) => {
+      const time = landed.get(text(goal.id));
+      return time === undefined ? [] : [[text(goal.id), { time } as RawLanding] as const];
+    }));
+    const goals = loaded.map(({ goal }) => ({ title: tidy(text(goal.title)), state: landingOf.has(text(goal.id)) ? 'landed' : 'ready' }) as GoalStatus);
+    return await readMission({ id, manifest: target.manifest, state: target.state, loaded, goals, landingOf, now, skipped, events: 0,
+      admitted: undefined, failures: undefined, landings: landingOf.size });
+  } catch {
+    return emptyMission(id, now);
+  }
+}
+
 async function runStatusInner({ store, state, manifest }: TargetRun, id: string, name: string): Promise<RunStatus> {
   const [{ goals: configured, skipped }, admitted, failureState, landings, files] = await Promise.all([
     stage('Goal manifest is unreadable', loadGoals(manifest)),
@@ -503,7 +699,7 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
   if (admitted !== undefined && !Array.isArray(admitted)) throw new Error('Goal manifest is invalid');
   const failures = record(failureState);
   const seen = new Set<string>();
-  const loaded = [...configured, ...(admitted ?? []).map((goal): LoadedGoal => ({ goal: record(goal) }))]
+  const loaded = [...configured, ...(admitted ?? []).map((goal): LoadedGoal => ({ goal: record(goal), origin: 'admitted' }))]
     .filter(({ goal }) => !seen.has(text(goal.id)) && seen.add(text(goal.id)));
 
   const events = files.events;
@@ -576,10 +772,15 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
   };
   const landed = goals.filter(goal => goal.state === 'landed').length;
   const stats = summarize(events, goals, landed);
+  const mission = await readMission({
+    id, manifest, state, loaded, goals, landingOf, now, skipped, events: events.length,
+    admitted: admitted === undefined ? undefined : admitted.length, failures: failureState === undefined ? undefined : Object.keys(failures).length,
+    landings: landings.length,
+  }).catch(() => emptyMission(id, now));
   return {
     id, name, error: null, notices: skipped > 0 ? [`${skipped} goal ${skipped === 1 ? 'file was' : 'files were'} skipped`] : [],
     goals, landings: landings.slice(0, 12).map(publicLanding), engine, stats, friction: frictionSummary(stats, files.active, now), needsYou,
-    escalations: files.escalations, approvals,
+    escalations: files.escalations, approvals, mission,
   };
 }
 
@@ -616,6 +817,7 @@ async function runStatus(target: TargetRun, id: string): Promise<RunStatus> {
     return {
       id, name, error: message, notices: [], goals: [], landings: [], engine: emptyEngine('error'),
       stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] }, friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
+      mission: emptyMission(id, Date.now()),
     };
   }
 }
@@ -654,7 +856,7 @@ export async function collectStatus(repo: string, targets: readonly TargetRun[] 
   const runs = settled.map((result, index) => result.status === 'fulfilled' ? result.value : {
     id: ids[index], name: ids[index], error: 'Target status is unavailable', notices: [], goals: [], landings: [],
     engine: emptyEngine('error'), stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] },
-    friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
+    friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [], mission: emptyMission(ids[index], Date.now()),
   });
   const now = Date.now();
   return {
