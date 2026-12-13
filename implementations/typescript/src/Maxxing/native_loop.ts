@@ -5,8 +5,8 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, wr
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { goalHash, parseJson, parseQueue, type Goal as GoalContract } from './native_contracts.ts';
-import { sanitizeSummary, type EngineEvents } from './native_events.ts';
+import { goalHash, parseJson, parseQueue, targetGoalHash, type Goal as GoalContract } from './native_contracts.ts';
+import { sanitizeSummary, type EngineEvents, type ProposalProvenance } from './native_events.ts';
 import { boundDiagnostic, classifyFailure, EngineFailure, failureMessage, isCounted, type openFailureHistory, type PlanningEvidence } from './native_failures.ts';
 import { executable, pinGit } from './native_git.ts';
 import { readGoalSource } from './native_goal_source.ts';
@@ -395,16 +395,38 @@ export async function runLoop(
   for (let i = goals.length; i < scheduled.length; i++) {
     admitted.set(scheduled[i].id, restored.queue.goals[i]);
   }
+  const recorded = new Set<string>();
+  // Persistence failures propagate so provenance is never silently dropped.
+  function recordDecisions(decisions: readonly ProposalProvenance[], kind: 'proposal.held' | 'proposal.admitted') {
+    for (const item of decisions) {
+      const key = `${item.disposition}:${item.proposalId}:${item.identity}`;
+      if (recorded.has(key)) continue;
+      resilience?.events.emit({
+        kind, goalId: item.proposalId, ...(item.disposition === 'admitted' && { contractHash: item.identity }),
+        outcome: item.disposition, summary: `Proposal ${item.disposition}`, provenance: item,
+      });
+      recorded.add(key);
+    }
+  }
   async function admitProposals(
     planner: PlannerIO, proposals: readonly unknown[], record: PassRecord | null, readTree: () => Promise<PlannerTree>,
-    landed: ReadonlySet<string>, parked: ReadonlySet<string>,
+    landed: ReadonlySet<string>, parked: ReadonlySet<string>, passId?: string,
   ) {
     const pending: Fields[] = [];
+    const held: ProposalProvenance[] = [];
+    const taken: ProposalProvenance[] = [];
     const reserved = new Set(proposals.flatMap(entry =>
       isRecord(entry) && entry.reason === 'needs-human' && typeof entry.id === 'string' ? [entry.id] : []));
     const available = new Set(landed);
     const start = scheduled.length;
     let changed = false;
+    const decidedAt = Number.isFinite(planner.now()) ? new Date(planner.now()).toISOString() : '';
+    const provenance = (entry: Fields, disposition: ProposalProvenance['disposition'], identity: string, hill?: string): ProposalProvenance[] =>
+      typeof entry.id !== 'string' ? [] : [{
+        proposalId: entry.id, identity, disposition, decidedAt, ...(passId && { plannerPass: passId }),
+        ...(hill && { hill }), ...(typeof entry.whyNow === 'string' && { whyNow: entry.whyNow }),
+      }];
+    const proposalIdentity = (entry: Fields) => createHash('sha256').update(JSON.stringify(entry)).digest('hex');
     for (const entry of proposals) {
       if (!isRecord(entry)) throw new Error('Invalid proposals.json');
       if (entry.reason === 'needs-human') {
@@ -415,6 +437,7 @@ export async function runLoop(
       const entryId = entry.id;
       // The admitted state can already include this proposal even if cleanup was interrupted.
       if (typeof entryId === 'string' && admitted.has(entryId)) continue;
+      const declaredHill = typeof entry.hill === 'string' ? entry.hill : undefined;
       let bounded: ProposedGoal | undefined;
       if (record && !(typeof entryId === 'string' && reserved.has(entryId))) {
         bounded = planner.target
@@ -425,6 +448,7 @@ export async function runLoop(
       const missing = planner.target && proposal?.dependsOn.find(id => !available.has(id));
       if (missing !== undefined && proposal) {
         pending.push({ ...entry, reason: 'needs-human', detail: `Dependency not landed or admitted in this batch: ${missing}` });
+        held.push(...provenance(entry, 'held', proposalIdentity(entry), declaredHill));
         reserved.add(proposal.id);
         continue;
       }
@@ -436,6 +460,7 @@ export async function runLoop(
         const budgetReason = decision?.budgetReason ?? null;
         pending.push(budgetReason === null ? { ...entry, reason: 'needs-human' }
           : { ...entry, reason: 'needs-human', detail: budgetReason });
+        held.push(...provenance(entry, 'held', proposalIdentity(entry), declaredHill));
         if (typeof entryId === 'string') reserved.add(entryId);
         continue;
       }
@@ -444,17 +469,22 @@ export async function runLoop(
       admitted.set(id, contract);
       scheduled.push({ id, dependsOn });
       known.add(id);
+      const contractHash = planner.target ? targetGoalHash(contract as GoalContract) : goalHash(contract as GoalContract);
+      taken.push(...provenance(entry, 'admitted', contractHash, declaredHill).map(item => ({ ...item, proposalId: id })));
       if (!parked.has(id)) available.add(id);
     }
     const added = scheduled.length > start;
     if (added) {
       planner.writeState('admitted.json', stored);
+      // Admission is claimed only after admitted.json is durable.
+      recordDecisions(taken, 'proposal.admitted');
       if (record?.emptyPasses && scheduled.slice(start).some(goal =>
         !parked.has(goal.id) && goal.dependsOn.every(id => landed.has(id)))) {
         planner.writeState('planner.json', { ...record, emptyPasses: 0 });
       }
     }
     if (changed) planner.writeState('proposals.json', pending);
+    recordDecisions(held, 'proposal.held');
     return { pending, added, reserved };
   }
 
@@ -524,7 +554,8 @@ export async function runLoop(
         activity?.close();
       }
       const { line, batch } = plan;
-      if (batch && (await admitProposals(planner, batch.proposals, batch.record, readTree, landed, parked)).added) continue;
+      const passId = batch && 'pass-' + createHash('sha256').update(JSON.stringify([batch.record.ambitionHash, batch.record.landingTip, batch.record.finishedAt])).digest('hex').slice(0, 16);
+      if (batch && (await admitProposals(planner, batch.proposals, batch.record, readTree, landed, parked, passId)).added) continue;
       return { ...finishLoop(action, snapshot), line };
     }
     if (action.kind !== 'dispatch') return finishLoop(action, snapshot);

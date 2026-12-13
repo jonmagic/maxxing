@@ -15,11 +15,16 @@ export type EventKind = 'engine.started' | 'engine.paused' | 'engine.resumed' | 
   'attempt.started' | 'attempt.phase' | 'attempt.failed' | 'attempt.succeeded' |
   'check.finished' | 'review.finished' | 'health.finished' | 'goal.landed' | 'goal.parked' |
   'goal.escalated' | 'goal.improved' | 'rollback.applied' | 'plan.finished' | 'plan.skipped' | 'plan.failed' |
-  'provider.outage' | 'action.applied' |
+  'provider.outage' | 'action.applied' | 'proposal.held' | 'proposal.admitted' |
   'triage.retry' | 'triage.escalate' | 'triage.failed';
+export type ProposalProvenance = Readonly<{
+  proposalId: string; identity: string; disposition: 'held' | 'admitted'; decidedAt: string;
+  plannerPass?: string; hill?: string; whyNow?: string;
+}>;
 export type EngineEvent = Readonly<{
   kind: EventKind; goalId?: string; contractHash?: string; attemptId?: string; strategy?: Strategy;
   outcome?: string; category?: string; firstTry?: boolean; commit?: string; summary: string;
+  provenance?: ProposalProvenance;
 }>;
 
 export function sanitizeSummary(value: string, end: 'head' | 'tail' = 'head'): string {
@@ -36,6 +41,25 @@ const identifier = (value: string) => /^[a-z0-9][a-z0-9_.:/-]{0,127}$/i.test(val
   sanitizeSummary(value) === value ? value : 'redacted';
 const digest = (value: string | undefined) => value && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value) ? value : undefined;
 const timestamp = () => new Date().toISOString();
+
+// Only these bounded fields are copied; unknown fields and unsafe text are dropped.
+function boundProvenance(value: ProposalProvenance | undefined) {
+  if (!value) return undefined;
+  const text = (item: string | undefined, limit: number) => {
+    const clean = item === undefined ? '' : sanitizeSummary(item).slice(0, limit);
+    return clean === '' ? undefined : clean;
+  };
+  const decidedAt = /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(value.decidedAt) ? value.decidedAt : undefined;
+  return {
+    proposalId: identifier(value.proposalId),
+    identity: /^[a-f0-9]{64}$/.test(value.identity) ? value.identity : undefined,
+    disposition: value.disposition === 'admitted' ? 'admitted' : 'held',
+    decidedAt,
+    plannerPass: value.plannerPass === undefined ? undefined : identifier(value.plannerPass),
+    hill: value.hill === undefined ? undefined : identifier(value.hill),
+    whyNow: text(value.whyNow, 160),
+  };
+}
 
 export function readLocalState(path: string): string | undefined {
   return readLocalBytes(path)?.toString('utf8');
@@ -72,8 +96,9 @@ export function openEngineEvents(stateDir: string) {
   const journal = join(stateDir, 'events.jsonl');
 
   function emit(event: EngineEvent) {
-    const { kind, strategy, firstTry, summary, goalId, contractHash, attemptId, category, outcome, commit } = event;
+    const { kind, strategy, firstTry, summary, goalId, contractHash, attemptId, category, outcome, commit, provenance } = event;
     const row = { version: 1, ts: timestamp(), kind, strategy, firstTry, summary: sanitizeSummary(summary),
+      provenance: boundProvenance(provenance),
       goalId: goalId && identifier(goalId), contractHash: digest(contractHash), attemptId: attemptId && identifier(attemptId),
       category: category && identifier(category), outcome: outcome && identifier(outcome), commit: digest(commit) };
     const fd = openSync(journal, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY |

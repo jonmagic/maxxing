@@ -117,7 +117,79 @@ function validateReviewerEval(): void {
   assert.match(formatEvalReport(flawed), /MISMATCH reject-fenced/);
 }
 
+async function validateProposalProvenance(): Promise<void> {
+  const root = mkdtempSync(join(tmpdir(), 'maxxing-provenance-'));
+  try {
+    const events = openEngineEvents(root);
+    const tip = 'a'.repeat(40);
+    const state = new Map<string, unknown>([['proposals.json', [{ id: 'legacy', title: 'Legacy', rawPrompt: 'SECRET-PROMPT', unrelated: 'UNRELATED-FIELD' }]]]);
+    const ok = { id: 'prov-ok', hill: 'fixture-hill', title: 'Ok', acceptance: 'Pass', nonGoals: [], dependsOn: [],
+      whyNow: 'Needed now token=hunter2 ' + 'w'.repeat(400), editableFiles: ['file'], contextFiles: [], checks: [] };
+    const bad = { ...ok, id: 'prov-held', dependsOn: ['prereq'], whyNow: 'Waiting' };
+    const landed = new Set<string>();
+    let reply: unknown = { goals: [ok, bad] };
+    const planner = (sink: typeof events) => ({
+      objective: 'Fixture', reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'low' } as const,
+      manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: true, hillIds: ['fixture-hill'] },
+      readTip: () => tip, readObjective: () => 'Fixture', readTree: () => ({ paths: ['file'], sizes: new Map([['file', 1]]) }),
+      async infer(): Promise<string> { return assert.fail('Used patch inference'); },
+      async planInWorkspace() {
+        const out = JSON.stringify(reply);
+        reply = { goals: [], reason: 'Nothing further' };
+        return out;
+      },
+      now: () => Date.UTC(2026, 0, 1), readFailures: () => '{"prereq":{"count":2,"reason":"blocked"}}',
+      readState: (file: string) => state.get(file), writeState: (file: string, value: unknown) => { state.set(file, structuredClone(value)); },
+      sink,
+    });
+    const run = (sink: typeof events, events2 = sink) => {
+      const { sink: _, ...io } = planner(sink);
+      return runLoop([{ id: 'prereq', dependsOn: [] }], {
+        readLanded: () => landed, runGoal(id) { landed.add(id); }, reportFailure(_id, error) { throw error; },
+      }, io as never, undefined, { events: events2, history: undefined as never });
+    };
+    await run(events);
+    const rows = () => readFileSync(join(root, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+      .filter(row => row.kind === 'proposal.held' || row.kind === 'proposal.admitted');
+    const first = rows();
+    const byId = (id: string) => first.filter(row => row.provenance.proposalId === id);
+    assert.equal(byId('prov-ok').length, 1);
+    assert.equal(byId('prov-ok')[0].kind, 'proposal.admitted');
+    assert.equal(byId('prov-ok')[0].provenance.hill, 'fixture-hill');
+    assert.match(byId('prov-ok')[0].provenance.plannerPass, /^pass-[a-f0-9]{16}$/);
+    assert.ok(byId('prov-ok')[0].provenance.whyNow.length <= 160);
+    assert.equal(byId('prov-ok')[0].contractHash, byId('prov-ok')[0].provenance.identity);
+    assert.deepEqual((state.get('admitted.json') as { id: string }[]).map(goal => goal.id), ['prov-ok']);
+    assert.equal(byId('prov-held')[0].kind, 'proposal.held');
+    assert.equal(byId('prov-held')[0].provenance.whyNow, 'Waiting');
+    // A saved legacy proposal is never attributed to the later pass and has no rationale.
+    assert.equal(byId('legacy')[0].provenance.plannerPass, undefined);
+    assert.equal(byId('legacy')[0].provenance.whyNow, undefined);
+    assert.equal(Date.parse(byId('legacy')[0].provenance.decidedAt), Date.UTC(2026, 0, 1));
+    const raw = readFileSync(join(root, 'events.jsonl'), 'utf8');
+    assert.doesNotMatch(raw, /SECRET-PROMPT|UNRELATED-FIELD|hunter2/);
+
+    reply = { goals: [], reason: 'Nothing further' };
+    await run(events);
+    state.set('proposals.json', [ok]);
+    await run(events);
+    assert.equal(rows().length, first.length);
+
+    const failing = { ...events, emit() { throw new Error('journal unavailable'); } } as typeof events;
+    state.clear();
+    reply = { goals: [{ ...ok, id: 'prov-fail' }] };
+    landed.clear();
+    await assert.rejects(run(events, failing), /journal unavailable/);
+    // The admission is durable even though its provenance could not be recorded.
+    assert.ok((state.get('admitted.json') as { id: string }[]).some(goal => goal.id === 'prov-fail'));
+    assert.equal(rows().some(row => row.provenance.proposalId === 'prov-fail'), false);
+  } finally {
+    rmSync(root, { recursive: true });
+  }
+}
+
 export async function validateResilienceFixture(): Promise<void> {
+  await validateProposalProvenance();
   validateReversalGuard();
   validateTriage();
   validateReviewerEval();
