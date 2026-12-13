@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gitEnvironment, gitExecutable, landedGoalIds, parseLandingLog, readLandings } from './native_landings.ts';
@@ -516,6 +516,97 @@ function checkImprovements(): void {
   }
 }
 
+function checkExperiments(): void {
+  const state = mkdtempSync(join(tmpdir(), 'maxxing-experiments-'));
+  try {
+    const cli = (...args: string[]) => spawnSync(process.execPath, ['--no-addons', '--disable-warning=MODULE_TYPELESS_PACKAGE_JSON', join(import.meta.dirname, 'main.ts'), ...args], { encoding: 'utf8' });
+    const hyp = (id: string, ...extra: string[]) => cli('hypothesis', state, id, '--claim', 'Shorter prompts reduce rework', '--baseline', 'Current prompt rework rate',
+      '--comparison', 'Compare rework across ten goals', '--rule', 'Supported only if rework falls by a fifth', ...extra);
+    const fin = (id: string, ...extra: string[]) => cli('finalize-experiment', state, id, '--experiment', 'exp-1', '--observation', 'Rework fell from 30% to 20%',
+      '--result', 'supported', '--decision', 'Keep the shorter prompt', ...extra);
+    const failure = (run: { status: number | null; stderr: string }, pattern: RegExp) => {
+      assert.equal(run.status, 1);
+      assert.match(run.stderr, pattern);
+    };
+    mkdirSync(join(state, 'comparisons'));
+    writeFileSync(join(state, 'comparisons', 'done.json'), '{"completed":true}');
+    writeFileSync(join(state, 'comparisons', 'open.json'), '{"completed":false}');
+    writeFileSync(join(state, 'attempt-history.json'), '{}');
+    writeFileSync(join(state, 'evidence.json'), '{}');
+    mkdirSync(join(state, 'retry-requests'));
+    writeFileSync(join(state, 'retry-requests', 'g1.json'), '{}');
+    symlinkSync(join(state, 'evidence.json'), join(state, 'link.json'));
+    appendEvent(state, { kind: 'attempt.phase' as never, goalId: 'g1', attemptId: 'g1-a1', summary: 'x' });
+
+    failure(fin('h1', '--comparison', 'record:comparisons/done.json', '--evidence', 'record:evidence.json'), /not registered/);
+    const registered = hyp('h1');
+    assert.equal(registered.status, 0);
+    const first = JSON.parse(registered.stdout);
+    assert.equal(first.study, 'prospective');
+    assert.match(first.registeredAt, /Z$/);
+    const replay = hyp('h1');
+    assert.equal(replay.status, 0);
+    assert.equal(JSON.parse(replay.stdout).registeredAt, first.registeredAt);
+    failure(cli('hypothesis', state, 'h1', '--claim', 'Different claim entirely', '--baseline', 'b', '--comparison', 'c', '--rule', 'Some other rule'), /Conflicting hypothesis/);
+    failure(cli('hypothesis', state, '../x', '--claim', 'Shorter prompts reduce rework', '--baseline', 'b', '--comparison', 'c', '--rule', 'rule text here'), /Invalid hypothesis id/);
+    failure(cli('hypothesis', state, 'h2', '--claim', 'bad\u0007claim text here', '--baseline', 'b', '--comparison', 'c', '--rule', 'rule text here'), /control characters/);
+    failure(cli('hypothesis', state, 'h2', '--claim', 'x'.repeat(501), '--baseline', 'b', '--comparison', 'c', '--rule', 'rule text here'), /exceeds/);
+    failure(hyp('h2', '--replay-study', 'other'), /--replay-study/);
+
+    const comparison = ['--comparison', 'record:comparisons/done.json'];
+    failure(fin('h1', '--comparison', 'record:retry-requests/g1.json', '--evidence', 'record:evidence.json'), /completed comparison/);
+    failure(fin('h1', '--comparison', 'record:comparisons/open.json', '--evidence', 'record:evidence.json'), /completed: true/);
+    failure(fin('h1', '--comparison', 'record:attempt-history.json', '--evidence', 'record:evidence.json'), /completed comparison/);
+    failure(fin('h1', ...comparison), /--evidence/);
+    failure(fin('h1', ...comparison, '--evidence', 'record:missing.json'), /does not resolve/);
+    failure(fin('h1', ...comparison, '--evidence', 'record:link.json'), /symlink/);
+    failure(fin('h1', ...comparison, '--evidence', 'record:../outside.json'), /Invalid --evidence/);
+    failure(fin('h1', ...comparison, '--evidence', 'record:retry-requests/g1.json'), /must not reference/);
+    failure(fin('h1', ...comparison, '--evidence', 'attempt:nope'), /does not resolve/);
+    failure(fin('h1', ...comparison, '--evidence', 'unit-tests:42'), /record:PATH/);
+    failure(cli('finalize-experiment', state, 'h1', '--experiment', 'exp-1', '--observation', 'o', '--result', 'great', '--decision', 'd', ...comparison, '--evidence', 'record:evidence.json'), /--result/);
+    failure(fin('h1', ...comparison, '--evidence', 'record:evidence.json', '--verification', 'independent'), /--verifier/);
+
+    const done = fin('h1', ...comparison, '--evidence', 'record:evidence.json', '--evidence', 'attempt:g1-a1');
+    assert.equal(done.status, 0, done.stderr);
+    const record = JSON.parse(done.stdout);
+    assert.deepEqual(record.verification, { kind: 'agent-recorded' });
+    assert.equal(record.registeredAt, first.registeredAt);
+    assert.match(record.completedAt, /Z$/);
+    const again = fin('h1', ...comparison, '--evidence', 'record:evidence.json', '--evidence', 'attempt:g1-a1');
+    assert.equal(again.status, 0);
+    assert.equal(JSON.parse(again.stdout).completedAt, record.completedAt);
+    failure(fin('h1', ...comparison, '--evidence', 'record:evidence.json'), /Conflicting experiment/);
+    failure(cli('finalize-experiment', state, 'h1', '--experiment', 'exp-2', '--observation', 'o', '--result', 'rejected', '--decision', 'd', ...comparison, '--evidence', 'record:evidence.json'), /already has/);
+
+    assert.equal(hyp('h3').status, 0);
+    const independent = cli('finalize-experiment', state, 'h3', '--experiment', 'exp-3', '--observation', 'o', '--result', 'inconclusive', '--decision', 'd',
+      ...comparison, '--evidence', 'record:evidence.json', '--verification', 'independent', '--verifier', 'record:evidence.json');
+    assert.equal(independent.status, 0, independent.stderr);
+    assert.deepEqual(JSON.parse(independent.stdout).verification, { kind: 'independent', ref: 'record:evidence.json' });
+
+    assert.equal(hyp('h4', '--replay-study', 'retry-analysis').status, 0);
+    const replayed = cli('finalize-experiment', state, 'h4', '--experiment', 'exp-4', '--observation', 'o', '--result', 'rejected', '--decision', 'd',
+      '--comparison', 'record:attempt-history.json', '--evidence', 'record:attempt-history.json');
+    assert.equal(replayed.status, 0, replayed.stderr);
+    assert.equal(JSON.parse(replayed.stdout).study, 'retry-analysis-replay');
+
+    const linked = mkdtempSync(join(tmpdir(), 'maxxing-experiments-link-'));
+    try {
+      symlinkSync(linked, join(state, 'redirect'));
+      renameSync(join(state, 'experiments'), join(state, 'experiments-real'));
+      symlinkSync(linked, join(state, 'experiments'));
+      assert.equal(hyp('h5').status, 1);
+      assert.deepEqual(readdirSync(linked), []);
+    } finally {
+      rmSync(linked, { recursive: true, force: true });
+    }
+    failure(cli('hypothesis', join(state, 'missing'), 'h6', '--claim', 'Shorter prompts reduce rework', '--baseline', 'b', '--comparison', 'c', '--rule', 'rule text here'), /does not exist/);
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+}
+
 export async function validateOperatorFixture(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'maxxing-operator-'));
   try {
@@ -530,6 +621,7 @@ export async function validateOperatorFixture(): Promise<void> {
     checkGuardrails();
     checkTelemetry();
     checkImprovements();
+    checkExperiments();
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

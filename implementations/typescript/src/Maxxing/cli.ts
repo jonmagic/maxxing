@@ -13,6 +13,8 @@ const usage = `Usage: maxxing-typescript --help | --version | selfcheck
   retry STATE ID [--guidance TEXT] | dismiss STATE ID [--reason TEXT]
   approve STATE ID --attempt ATTEMPT --commit SHA [--note TEXT]
   reject STATE ID --attempt ATTEMPT --commit SHA [--reason TEXT]
+  hypothesis STATE ID --claim TEXT --baseline TEXT --comparison TEXT --rule TEXT [--replay-study retry-analysis]
+  finalize-experiment STATE ID --experiment ID --comparison record:comparisons/NAME.json --observation TEXT --result supported|rejected|inconclusive --decision TEXT --evidence REF... [--verification agent-recorded|independent --verifier REF]
   pull BARE_REPO STATE SETTINGS REMOTE | push BARE_REPO STATE SETTINGS REMOTE
   intake OWNER/REPO ISSUE SETTINGS EDITABLE_PATH...
   doctor [BARE_REPO] [--json]
