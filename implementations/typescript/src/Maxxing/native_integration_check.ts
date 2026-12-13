@@ -259,6 +259,8 @@ export async function validateIntegrationFixture(): Promise<void> {
     git('init', '-q', '--bare', '--template=', '--initial-branch=main', target);
     local('fetch', '-q', '--no-tags', '--no-write-fetch-head', repo, 'main:main');
     const initial = local('rev-parse', 'main');
+    writeJsonAtomic(join(root, 'maxxing.json'), { hills: 'units-hills.md' });
+    writeFileSync(join(root, 'units-hills.md'), '# Hills\n\n## unit-conversion\n\nConvert temperatures.\n\n## Other notes\n');
     writeJsonAtomic(manifest, {
       objective: 'Convert Celsius to Fahrenheit and document the output unit.', goals: [], openAiCallsPerDay: 0,
       openAiBuilder: { provider: 'openai', model: 'unused', effort: 'low' },
@@ -280,8 +282,10 @@ export async function validateIntegrationFixture(): Promise<void> {
       if (prompt.startsWith('{')) {
         assert.match(prompt, /units\.js/);
         assert.match(prompt, /usage\.txt/);
+        assert.deepEqual(JSON.parse(prompt).hillIds, ['unit-conversion']);
         return JSON.stringify({ goals: steps.map(({ id, title, path }, i) => ({
           id, title, acceptance: title, nonGoals: ['No other features'], whyNow: 'Meet the requested outcome',
+          ...(i === 0 && { hill: 'unit-conversion' }),
           dependsOn: i ? ['conversion'] : [], editableFiles: [path], contextFiles: [], checks: [],
         })) });
       }
@@ -309,6 +313,12 @@ export async function validateIntegrationFixture(): Promise<void> {
     const journalBefore = readFileSync(join(privateState, stateFiles.events));
     const packet = JSON.parse(cli('prepare-review', target, privateState, manifest, rules, initial, head));
     assert.deepEqual(packet.commits.map((c: { goalId: string }) => c.goalId), ['conversion', 'unit-label']);
+    assert.deepEqual(packet.commits.map((c: { ambitionId: string }) => c.ambitionId), ['unit-conversion', 'unassigned']);
+    const unitsStory: Story = JSON.parse(cli('story', target, privateState, manifest, '--format', 'json'));
+    assert.deepEqual(unitsStory.hills, [
+      { hill: 'unassigned', landed: 1, total: 1 },
+      { hill: 'unit-conversion', landed: 1, total: 1 },
+    ]);
     const starts = unitsEvents.filter(e => e.kind === 'attempt.started');
     writeJsonAtomic(scorecard, {
       version: 1, from: starts[0].ts, until: new Date().toISOString(),
@@ -327,6 +337,7 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.deepEqual(readFileSync(join(privateState, stateFiles.events)), journalBefore);
 
     const replayManifest = join(root, 'units-replay.json');
+    writeFileSync(join(root, 'units-hills.md'), '# Hills\n\n## another-direction\n');
     writeJsonAtomic(replayManifest, { ...JSON.parse(readFileSync(manifest, 'utf8')),
       goals: JSON.parse(readFileSync(join(privateState, 'admitted.json'), 'utf8')) });
     const prompts: Array<readonly string[]> = [];

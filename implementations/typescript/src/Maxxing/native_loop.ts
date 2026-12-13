@@ -45,7 +45,7 @@ export type PlannerIO = StateIO & {
   reviewer: Parameters<typeof runInference>[0];
   manifestGoals: readonly GoalContract[];
   regressionChecks?: GoalContract['checks'];
-  target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[]; workspace?: boolean };
+  target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[]; workspace?: boolean; hillIds?: readonly string[] };
   evidence?(id: string, admitted?: Fields): PlanningEvidence | undefined;
   planInWorkspace?(tip: string, prompt: string): Promise<string>;
   steering?: Steering;
@@ -335,7 +335,7 @@ async function runPlan(
     objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction,
     steering: planner.steering && buildPlannerSteeringBlock(planner.steering, { recentLandings: [...landed], friction }).text,
     ...data,
-    ...(target ? { targetChecks: target.checks, workspace: target.workspace,
+    ...(target ? { targetChecks: target.checks, workspace: target.workspace, hillIds: target.hillIds,
       held: pending.slice(-6).flatMap(item => isRecord(item) && typeof item.id === 'string'
         ? [{ id: sanitizeSummary(item.id), reason: typeof item.detail === 'string' ? sanitizeSummary(item.detail) : 'needs-human' }] : []),
     } : regressionChecks.length
@@ -346,7 +346,7 @@ async function runPlan(
     ambitionHash: hashObjective(planner.readObjective() ?? '', planner.steering),
   };
   let outcome = settlePass(before, after, raw, known, target
-    ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope) : undefined);
+    ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope, target.hillIds) : undefined);
   if (!target && outcome.kind === 'invalid') {
     const reviewable = proposalsForHumanReview(raw, known) ?? proposalsForHumanReview(raw, known, paths);
     if (reviewable && reviewable.goals.length !== 0) outcome = { kind: 'proposed', goals: reviewable.goals };
@@ -418,7 +418,7 @@ export async function runLoop(
       let bounded: ProposedGoal | undefined;
       if (record && !(typeof entryId === 'string' && reserved.has(entryId))) {
         bounded = planner.target
-          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope)
+          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope, planner.target.hillIds)
           : Object.hasOwn(entry, 'contextFiles') ? boundedProposal(entry, known, (await readTree()).paths) : boundedProposal(entry, known);
       }
       const proposal = bounded && !hasInvalidExpectedOutput(bounded.checks) ? bounded : undefined;
@@ -429,7 +429,7 @@ export async function runLoop(
         continue;
       }
       const decision = proposal && decideProposalAdmission(
-        proposal, await readTree(), planner.ambitionId ?? 'guide-refresh', planner.regressionChecks ?? [], planner.target,
+        proposal, await readTree(), proposal.hill ?? planner.ambitionId ?? 'guide-refresh', planner.regressionChecks ?? [], planner.target,
       );
       const contract = decision?.contract;
       if (!proposal || !contract) {

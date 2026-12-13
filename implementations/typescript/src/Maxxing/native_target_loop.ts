@@ -6,6 +6,7 @@ import { readGoalSource } from './native_goal_source.ts';
 import { runInference } from './native_inference.ts';
 import { parseFailures, readPlannerTree, recordFailure, repositoryLoopState, runLoop, singleGoalManifest, splitLoopManifest, type PlannerIO } from './native_loop.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
+import { targetHillIds } from './native_planner.ts';
 import { recoverBrokenLanding, RollbackApplied } from './native_rollback.ts';
 import { withQueueState } from './native_state.ts';
 import { parseTargetSettings, pathAllowed } from './native_target.ts';
@@ -29,6 +30,8 @@ export async function runTargetLoop(repository: string, state: string, manifest:
   const { goals, queue, objective, regressionChecks } = decoded;
   if (regressionChecks !== undefined) throw new Error('Target regression checks belong in the settings file');
   const parsed = parseTargetQueue(Buffer.from(JSON.stringify(queue)), settings, objective !== undefined);
+  const ambitions = new Set(parsed.goals.map(goal => goal.ambitionId));
+  const hillIds = targetHillIds(source.steering?.hills?.text ?? '');
   const scope = (path: string) => pathAllowed(settings, path);
   const pin = () => pinTargetGit(store, scope);
   const files = repositoryLoopState(stateDir, path => decoder.decode(readTargetDocument(path)));
@@ -48,8 +51,8 @@ export async function runTargetLoop(repository: string, state: string, manifest:
       objective,
       reviewer: parsed.copilotReviewer,
       manifestGoals: [],
-      ambitionId: parsed.goals[0]?.ambitionId ?? 'target-objective',
-      target: { scope, checks: settings.checks, workspace: settings.builderMode === 'workspace' },
+      ambitionId: source.steering?.hills || ambitions.size > 1 ? 'unassigned' : parsed.goals[0]?.ambitionId ?? 'target-objective',
+      target: { scope, checks: settings.checks, workspace: settings.builderMode === 'workspace', hillIds },
       evidence(id, admitted) {
         const [goal] = parseTargetQueue(manifestFor(id, admitted), settings).goals;
         return lease.history.evidence(targetTrailers(goal, source.markdown.get(id)?.contractHash)['Contract-Hash']);
