@@ -78,6 +78,7 @@ export type RunStatus = {
   approvals: PendingApproval[];
   mission: Mission;
   evidence: Evidence;
+  planning: Planning;
 };
 
 // Attempted, verified and landed are separate claims. Each row joins one attempt only; evidence is never combined across attempts.
@@ -826,6 +827,173 @@ export async function collectMission(target: TargetRun, id: string, landed: Read
   }
 }
 
+export type Origin = 'human' | 'engine' | 'unknown';
+export type PlanningFlag = 'conflict' | 'obsolete' | 'no-rationale' | 'blocked-dependency' | 'missing-steering';
+export type PlanningItem = {
+  id: string; title: string | null; disposition: 'operator' | 'admitted' | 'held' | 'pending'; origin: Origin;
+  hill: string | null; hillState: 'linked' | 'unresolved' | 'none'; rationale: string | null; decidedAt: number | null;
+  reason: string | null; direction: { state: 'advances' | 'unknown'; text: string }; flags: PlanningFlag[];
+  evidence: { source: string; kind: string; at: number | null; ref: string | null }[];
+};
+export type ReadinessKind = 'runnable' | 'dependency-blocked' | 'planning-active' | 'cooldown' | 'needs-human' | 'paused' | 'exhausted' | 'unknown';
+export type Planning = {
+  health: 'fresh' | 'stale' | 'outage' | 'unknown';
+  readiness: { kind: ReadinessKind; count: number | null; detail: string }[];
+  recommendation: { kind: 'none' | 'supply-goals' | 'supply-hills' | 'supply-ambition'; reason: string };
+  items: PlanningItem[]; omitted: number;
+  lastPlan: { kind: string; category: string | null; at: number | null } | null;
+};
+export type PlanningEvent = {
+  kind: string; ts: number; goalId: string | null; category: string | null;
+  provenance: { proposalId: string; plannerPass: string | null; hill: string | null; whyNow: string | null; decidedAt: number | null; identity: string | null } | null;
+};
+export type PlanningInput = {
+  now: number; loaded: readonly LoadedGoal[]; goals: readonly GoalStatus[]; proposals: unknown; events: readonly PlanningEvent[] | undefined;
+  planner: { finishedAt: number | null; emptyPasses: number } | null; engine: Pick<Engine, 'state' | 'paused' | 'active'>;
+  mission: Pick<Mission, 'ambition' | 'hills' | 'sources'>;
+};
+
+const planningKinds = new Set(['proposal.held', 'proposal.admitted', 'plan.finished', 'plan.skipped', 'plan.failed']);
+const planningStaleMs = 3 * 24 * 60 * 60 * 1000;
+const planningItemCap = 50;
+
+export const emptyPlanning = (): Planning => ({
+  health: 'unknown', readiness: [{ kind: 'unknown', count: null, detail: 'Planning evidence is unavailable' }],
+  recommendation: { kind: 'none', reason: 'Unknown evidence is not a request for work' }, items: [], omitted: 0, lastPlan: null,
+});
+
+function parsePlanningEvent(line: string): PlanningEvent | undefined {
+  let value: Json;
+  try { value = record(JSON.parse(line)); } catch { return undefined; }
+  const ts = when(value.ts);
+  const kind = text(value.kind);
+  if (ts === null || !planningKinds.has(kind)) return undefined;
+  const goal = text(value.goalId);
+  const raw = record(value.provenance);
+  const proposalId = text(raw.proposalId);
+  return {
+    kind, ts, goalId: idPattern.test(goal) ? goal : null, category: safeCategory(value.category),
+    provenance: idPattern.test(proposalId) ? {
+      proposalId, plannerPass: label(raw.plannerPass) || null, hill: label(raw.hill, 128) || null,
+      whyNow: scrub(raw.whyNow, 160) || null, decidedAt: when(raw.decidedAt),
+      identity: /^[a-f0-9]{64}$/.test(text(raw.identity)) ? text(raw.identity) : null,
+    } : null,
+  };
+}
+
+// The journal tail is bounded, so older decisions simply have no lineage and stay unknown.
+async function readPlanningEvents(state: string): Promise<PlanningEvent[] | undefined> {
+  const meta = await lstat(join(state, 'events.jsonl')).catch(() => undefined);
+  if (!meta) return undefined;
+  const { lines } = await readTail(join(state, 'events.jsonl'));
+  return lines.map(parsePlanningEvent).filter((event): event is PlanningEvent => event !== undefined);
+}
+
+async function readPlanner(state: string): Promise<PlanningInput['planner']> {
+  const value = record(await soft(join(state, 'planner.json')));
+  return Object.keys(value).length === 0 ? null : { finishedAt: when(value.finishedAt), emptyPasses: count(value.emptyPasses) };
+}
+
+export function buildPlanning(input: PlanningInput): Planning {
+  const { now, loaded, goals, engine, mission } = input;
+  const events = input.events ?? [];
+  const hills = new Map(mission.hills.map(hill => [hill.id, hill.title]));
+  const hillsState = mission.sources.find(source => source.name === 'hills.md')?.state ?? 'unknown';
+  const steeringKnown = hillsState === 'present';
+  const decisions = new Map<string, PlanningEvent>();
+  for (const event of events) {
+    if (event.provenance && (event.kind === 'proposal.held' || event.kind === 'proposal.admitted')) decisions.set(`${event.kind}:${event.provenance.proposalId}`, event);
+  }
+  const stateOf = new Map(goals.map(goal => [goal.id, goal.state]));
+  const loadedIds = new Set(loaded.map(({ goal }) => text(goal.id)));
+  const seen = new Map<string, number>();
+  const items: PlanningItem[] = [];
+
+  const describe = (id: string, title: string | null, disposition: PlanningItem['disposition'], origin: Origin, requested: string,
+    event: PlanningEvent | undefined, rationale: string | null, reason: string | null, dependsOn: unknown): PlanningItem => {
+    const hillId = kebabCase(requested).slice(0, 128);
+    const linked = requested !== '' && steeringKnown && hills.has(hillId);
+    const flags: PlanningFlag[] = [];
+    if (requested !== '' && !steeringKnown) flags.push('missing-steering');
+    if (disposition === 'admitted' && rationale === null) flags.push('no-rationale');
+    if (Array.isArray(dependsOn) && dependsOn.some(dep => stateOf.get(String(dep)) !== 'landed')) flags.push('blocked-dependency');
+    const provenance = event?.provenance;
+    return {
+      id: tidy(id), title, disposition, origin, hill: requested === '' ? null : scrub(requested, 128),
+      hillState: requested === '' ? 'none' : linked ? 'linked' : 'unresolved', rationale, decidedAt: provenance?.decidedAt ?? event?.ts ?? null,
+      reason, flags,
+      direction: linked ? { state: 'advances', text: `Declares hill ${hills.get(hillId)}${rationale ? `: ${rationale}` : ''}`.slice(0, 300) }
+        : { state: 'unknown', text: 'Unknown: no declared hill matches a known hill' },
+      evidence: event ? [{ source: 'events.jsonl', kind: event.kind, at: event.ts, ref: provenance?.plannerPass ?? provenance?.identity?.slice(0, 12) ?? null }] : [],
+    };
+  };
+
+  loaded.forEach(({ goal, origin }, index) => {
+    const id = text(goal.id);
+    seen.set(id, (seen.get(id) ?? 0) + 1);
+    const event = decisions.get(`proposal.admitted:${id}`);
+    const engineMade = origin === 'admitted' && event?.provenance?.plannerPass != null;
+    const item = describe(id, goals[index]?.title ?? null, origin === 'admitted' ? 'admitted' : 'operator',
+      origin === 'admitted' ? engineMade ? 'engine' : 'unknown' : 'human', text(goal.hill).trim(), event,
+      event?.provenance?.whyNow ?? null, null, goal.dependsOn);
+    if (origin !== 'admitted') item.flags = item.flags.filter(flag => flag !== 'no-rationale');
+    items.push(item);
+  });
+  const proposals = Array.isArray(input.proposals) ? input.proposals : [];
+  for (const entry of proposals) {
+    const value = record(entry);
+    const id = text(value.id);
+    if (!idPattern.test(id)) continue;
+    const event = decisions.get(`proposal.held:${id}`);
+    const held = value.reason === 'needs-human';
+    const item = describe(id, scrub(value.title, 120) || null, held ? 'held' : 'pending', event?.provenance?.plannerPass ? 'engine' : 'unknown',
+      (event?.provenance?.hill ?? text(value.hill)).trim(), event, event?.provenance?.whyNow ?? (scrub(value.whyNow, 160) || null),
+      scrub(value.detail, 160) || null, value.dependsOn);
+    const duplicate = seen.get(id) ?? 0;
+    seen.set(id, duplicate + 1);
+    if (loadedIds.has(id)) {
+      const state = stateOf.get(id);
+      item.flags.push(state === 'landed' || state === 'dismissed' ? 'obsolete' : 'conflict');
+    } else if (duplicate > 0) item.flags.push('conflict');
+    items.push(item);
+  }
+
+  const plans = events.filter(event => event.kind.startsWith('plan.')).sort((a, b) => b.ts - a.ts);
+  const lastPlan = plans[0] ? { kind: plans[0].kind, category: plans[0].category, at: plans[0].ts } : null;
+  const newest = Math.max(0, ...events.map(event => event.ts), input.planner?.finishedAt ?? 0);
+  const outage = engine.state === 'backoff' || engine.state === 'error';
+  const stale = newest > 0 && now - newest > planningStaleMs;
+  const health: Planning['health'] = outage ? 'outage' : input.events === undefined && input.planner === null ? 'unknown' : stale ? 'stale' : 'fresh';
+
+  const runnable = goals.filter(goal => goal.state === 'ready' && !goal.dismissed).length;
+  const blocked = goals.filter(goal => goal.state === 'waiting').length;
+  const held = items.filter(item => item.disposition === 'held').length;
+  const skip = lastPlan?.kind === 'plan.skipped' ? lastPlan.category : null;
+  const readiness: Planning['readiness'] = [];
+  if (runnable > 0) readiness.push({ kind: 'runnable', count: runnable, detail: 'Goals are ready to run' });
+  if (blocked > 0) readiness.push({ kind: 'dependency-blocked', count: blocked, detail: 'Goals wait for a dependency to land' });
+  if (engine.active?.live && engine.active.goalId === 'planner') readiness.push({ kind: 'planning-active', count: null, detail: 'A planning attempt is running' });
+  if (skip === 'cooldown' && !stale) readiness.push({ kind: 'cooldown', count: null, detail: 'Planner is waiting out its cooldown' });
+  if (held > 0) readiness.push({ kind: 'needs-human', count: held, detail: 'Proposals are held for a human admission decision' });
+  else if (skip === 'escalations-pending' || skip === 'retry-pending') readiness.push({ kind: 'needs-human', count: null, detail: `Planning skipped: ${skip}` });
+  if (engine.paused) readiness.push({ kind: 'paused', count: null, detail: 'The engine is paused' });
+  const exhausted = skip === 'empty-pass-limit' || (input.planner?.emptyPasses ?? 0) >= 3;
+  if (exhausted) readiness.push({ kind: 'exhausted', count: input.planner?.emptyPasses ?? null, detail: 'Planner stopped after empty passes for this direction' });
+  if (health === 'unknown' || health === 'outage' || stale || readiness.length === 0) {
+    readiness.push({ kind: 'unknown', count: null,
+      detail: health === 'outage' ? 'The engine or a provider is unavailable' : stale ? 'Planning records are stale' : 'No planning evidence explains the queue' });
+  }
+
+  const ambition = mission.ambition.state;
+  let recommendation: Planning['recommendation'] = { kind: 'none', reason: 'No demonstrated gap; an empty queue alone is not a request for work' };
+  if (ambition === 'absent' || ambition === 'empty') recommendation = { kind: 'supply-ambition', reason: 'The approved ambition is missing' };
+  else if (hillsState === 'absent' || hillsState === 'empty') recommendation = { kind: 'supply-hills', reason: 'No hills are defined to direct proposals' };
+  else if (exhausted && health === 'fresh' && runnable === 0 && blocked === 0 && held === 0 && !engine.paused && !engine.active?.live) {
+    recommendation = { kind: 'supply-goals', reason: 'Planning is exhausted with nothing runnable; a goal, hill or ambition change is needed' };
+  }
+  return { health, readiness, recommendation, items: items.slice(0, planningItemCap), omitted: Math.max(0, items.length - planningItemCap), lastPlan };
+}
+
 async function runStatusInner({ store, state, manifest }: TargetRun, id: string, name: string): Promise<RunStatus> {
   const [{ goals: configured, skipped }, admitted, failureState, allLandings, files] = await Promise.all([
     stage('Goal manifest is unreadable', loadGoals(manifest)),
@@ -916,10 +1084,13 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
     admitted: admitted === undefined ? undefined : admitted.length, failures: failureState === undefined ? undefined : Object.keys(failures).length,
     landings: landings.length,
   }).catch(() => emptyMission(id, now));
+  const planning = await Promise.all([readPlanningEvents(state), soft(join(state, 'proposals.json')), readPlanner(state)])
+    .then(([planningEvents, proposals, planner]) => buildPlanning({ now, loaded, goals, proposals, events: planningEvents, planner, engine, mission }))
+    .catch(emptyPlanning);
   return {
     id, name, error: null, notices: skipped > 0 ? [`${skipped} goal ${skipped === 1 ? 'file was' : 'files were'} skipped`] : [],
     goals, landings: landings.slice(0, 12).map(publicLanding), engine, stats, friction: frictionSummary(stats, files.active, now), needsYou,
-    escalations: files.escalations, approvals, mission, evidence: buildEvidence(events, files.eventsTruncated, allLandings, landingOf),
+    escalations: files.escalations, approvals, mission, evidence: buildEvidence(events, files.eventsTruncated, allLandings, landingOf), planning,
   };
 }
 
@@ -957,7 +1128,7 @@ async function runStatus(target: TargetRun, id: string): Promise<RunStatus> {
     return {
       id, name, error: message, notices: [], goals: [], landings: [], engine: emptyEngine('error'),
       stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] }, friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
-      mission: emptyMission(id, Date.now()), evidence: emptyEvidence(),
+      mission: emptyMission(id, Date.now()), evidence: emptyEvidence(), planning: emptyPlanning(),
     };
   }
 }
@@ -997,6 +1168,7 @@ export async function collectStatus(repo: string, targets: readonly TargetRun[] 
     id: ids[index], name: ids[index], error: 'Target status is unavailable', notices: [], goals: [], landings: [],
     engine: emptyEngine('error'), stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] },
     friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [], mission: emptyMission(ids[index], Date.now()), evidence: emptyEvidence(),
+    planning: emptyPlanning(),
   });
   const now = Date.now();
   return {

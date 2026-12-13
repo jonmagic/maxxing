@@ -12,7 +12,7 @@ import { goalHash, targetGoalHash } from '../implementations/typescript/src/Maxx
 import { markdownContractHash } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
 import { createDashboard } from './http.ts';
 import type { Dashboard } from './http.ts';
-import { buildEvidence, collectMission, collectStatus, phaseDurations } from './status.ts';
+import { buildEvidence, buildPlanning, collectMission, collectStatus, phaseDurations } from './status.ts';
 import type { EngineEvent, Status, TargetRun } from './status.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -674,6 +674,121 @@ test('unit: evidence marks truncated history unknown and keeps a bare Git landin
   const bare = evidence.rows.find(row => row.attemptId === null)!;
   assert.deepEqual([bare.verification, bare.attempted, bare.landing], ['unknown', false, 'landed']);
   assert.deepEqual(evidence.counts, { attempted: 0, verified: 0, landed: 1, rolledBack: 0 });
+});
+
+type PlanArgs = Partial<Parameters<typeof buildPlanning>[0]>;
+const NOW = Date.parse('2026-01-10T00:00:00Z');
+const missionOf = (hillsState = 'present', ambition = 'present') => ({
+  ambition: { state: ambition, text: 'Ship', truncated: false },
+  hills: [{ id: 'docs', title: 'Docs' }],
+  sources: [{ name: 'hills.md', state: hillsState }],
+}) as never;
+const planGoal = (id: string, state: string, extra: Record<string, unknown> = {}) => ({
+  loaded: { goal: { id, title: id, ...extra }, origin: extra.origin ?? 'queue' }, status: { id, title: id, state, dismissed: false },
+});
+function plan(goals: ReturnType<typeof planGoal>[], extra: PlanArgs = {}) {
+  return buildPlanning({
+    now: NOW, loaded: goals.map(goal => goal.loaded) as never, goals: goals.map(goal => goal.status) as never, proposals: [],
+    events: [], planner: null, engine: { state: 'idle', paused: null, active: null }, mission: missionOf(), ...extra,
+  });
+}
+const planEvent = (kind: string, extra: Record<string, unknown> = {}) => ({ kind, ts: NOW - 1000, goalId: null, category: null, provenance: null, ...extra }) as never;
+const prov = (proposalId: string, extra: Record<string, unknown> = {}) => ({
+  proposalId, plannerPass: 'pass-1', hill: 'Docs', whyNow: 'Docs lag behind', decidedAt: NOW - 500, identity: null, ...extra,
+});
+const kinds = (result: ReturnType<typeof plan>) => result.readiness.map(item => item.kind);
+
+test('unit: planning separates human, engine and unknown origins without trusting file names', () => {
+  const result = plan([
+    planGoal('human-goal', 'ready', { hill: 'Docs' }),
+    planGoal('engine-goal', 'ready', { hill: 'Docs', origin: 'admitted' }),
+    planGoal('mystery-goal', 'ready', { origin: 'admitted' }),
+    planGoal('planner-looking.md', 'ready'),
+  ], { events: [planEvent('proposal.admitted', { provenance: prov('engine-goal') })] });
+  const origin = (id: string) => result.items.find(item => item.id === id)!;
+  assert.equal(origin('human-goal').origin, 'human');
+  assert.equal(origin('planner-looking.md').origin, 'human');
+  assert.equal(origin('engine-goal').origin, 'engine');
+  assert.equal(origin('engine-goal').direction.state, 'advances');
+  assert.match(origin('engine-goal').direction.text, /Docs lag behind/);
+  assert.equal(origin('engine-goal').evidence[0].kind, 'proposal.admitted');
+  assert.equal(origin('mystery-goal').origin, 'unknown');
+  assert.deepEqual(origin('mystery-goal').flags, ['no-rationale']);
+  assert.equal(origin('mystery-goal').direction.state, 'unknown');
+  assert.equal(origin('human-goal').flags.includes('no-rationale'), false);
+});
+
+test('unit: planning reports a runnable goal alongside a hold and shows only safe fields', () => {
+  const proposals = [{ id: 'held-1', reason: 'needs-human', title: 'Tidy docs', hill: 'Docs', whyNow: 'Because', detail: 'Wait', blob: 'SECRET-BLOB', body: 'SECRET-BODY' }];
+  const result = plan([planGoal('r1', 'ready')], { proposals, events: [planEvent('proposal.held', { provenance: prov('held-1') })] });
+  assert.deepEqual(kinds(result), ['runnable', 'needs-human']);
+  assert.equal(result.recommendation.kind, 'none');
+  const held = result.items.find(item => item.id === 'held-1')!;
+  assert.deepEqual([held.disposition, held.origin, held.hillState], ['held', 'engine', 'linked']);
+  assert.doesNotMatch(JSON.stringify(result), /SECRET/);
+});
+
+test('unit: planning keeps empty queues, outages and stale records from implying a request for work', () => {
+  const active = plan([], { engine: { state: 'active', paused: null, active: { live: true, goalId: 'planner' } } as never });
+  assert.deepEqual(kinds(active), ['planning-active']);
+  assert.equal(active.recommendation.kind, 'none');
+  const exhaustedState = { planner: { finishedAt: NOW, emptyPasses: 3 } };
+  const outage = plan([], { engine: { state: 'error', paused: null, active: null }, ...exhaustedState });
+  assert.equal(outage.health, 'outage');
+  assert.ok(kinds(outage).includes('unknown'));
+  assert.equal(outage.recommendation.kind, 'none');
+  const stale = plan([], { events: [planEvent('plan.skipped', { ts: NOW - 10 * 86400000, category: 'cooldown' })] });
+  assert.equal(stale.health, 'stale');
+  assert.deepEqual(kinds(stale), ['unknown']);
+  assert.equal(stale.recommendation.kind, 'none');
+  const unknown = plan([], { events: undefined });
+  assert.deepEqual([unknown.health, kinds(unknown), unknown.recommendation.kind], ['unknown', ['unknown'], 'none']);
+  assert.equal(plan([], { engine: { state: 'idle', paused: { at: 1, reason: null }, active: null } }).readiness.some(item => item.kind === 'paused'), true);
+});
+
+test('unit: planning distinguishes cooldown, exhausted direction and demonstrated gaps', () => {
+  const cooldown = plan([], { events: [planEvent('plan.skipped', { category: 'cooldown' })] });
+  assert.deepEqual(kinds(cooldown), ['cooldown']);
+  assert.equal(cooldown.recommendation.kind, 'none');
+  const exhausted = plan([], { events: [planEvent('plan.skipped', { category: 'empty-pass-limit' })] });
+  assert.deepEqual(kinds(exhausted), ['exhausted']);
+  assert.equal(exhausted.recommendation.kind, 'supply-goals');
+  const stillRunnable = plan([planGoal('r', 'ready')], { events: [planEvent('plan.skipped', { category: 'empty-pass-limit' })] });
+  assert.equal(stillRunnable.recommendation.kind, 'none');
+  assert.equal(plan([], { mission: missionOf('absent') }).recommendation.kind, 'supply-hills');
+  assert.equal(plan([], { mission: missionOf('present', 'absent') }).recommendation.kind, 'supply-ambition');
+  assert.equal(plan([planGoal('r', 'ready')]).recommendation.kind, 'none');
+});
+
+test('unit: planning flags conflicts, obsolete proposals, blocked dependencies and missing steering', () => {
+  const proposals = [{ id: 'live' }, { id: 'done' }, { id: 'twin' }, { id: 'twin' }, { id: 'bad id!' }];
+  const result = plan([
+    planGoal('live', 'ready'), planGoal('done', 'landed'),
+    planGoal('base', 'ready'), planGoal('child', 'waiting', { dependsOn: ['base'] }),
+  ], { proposals });
+  const flags = (id: string) => result.items.filter(item => item.id === id).map(item => item.flags);
+  assert.deepEqual(flags('live')[1], ['conflict']);
+  assert.deepEqual(flags('done')[1], ['obsolete']);
+  assert.deepEqual(flags('twin').map(list => list.includes('conflict')), [false, true]);
+  assert.equal(result.items.some(item => item.id.includes('!')), false);
+  assert.deepEqual(flags('child')[0], ['blocked-dependency']);
+  assert.deepEqual(kinds(result), ['runnable', 'dependency-blocked']);
+  const unsteered = plan([planGoal('g', 'ready', { hill: 'Docs' })], { mission: missionOf('absent') });
+  assert.deepEqual([unsteered.items[0].flags, unsteered.items[0].direction.state, unsteered.items[0].hillState], [['missing-steering'], 'unknown', 'unresolved']);
+});
+
+test('unit: planning bounds its items and keeps record text inert and blob-free', () => {
+  const many = plan([], { proposals: Array.from({ length: 60 }, (_, index) => ({ id: `p${index}`, whyNow: 'x'.repeat(1000) })) });
+  assert.equal(many.items.length, 50);
+  assert.equal(many.omitted, 10);
+  assert.ok(many.items.every(item => (item.rationale ?? '').length <= 160));
+  const held = plan([], {
+    proposals: [{ id: 'p1', reason: 'needs-human', title: 'Tidy <b>docs</b>', hill: 'Docs', blob: 'SECRET-BLOB' }],
+    events: [planEvent('proposal.held', { provenance: prov('p1') })],
+  });
+  assert.equal(held.items.find(entry => entry.id === 'p1')?.origin, 'engine');
+  assert.ok(held.readiness.some(entry => entry.kind === 'needs-human'));
+  assert.doesNotMatch(JSON.stringify(held), /SECRET-BLOB/);
 });
 
 test('unit: evidence retains a rolled-back landing for History and counts only the re-landing as current', () => {
