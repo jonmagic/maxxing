@@ -913,11 +913,27 @@ class ShellNode {
   click() { for (const listener of this.listeners.get('click') ?? []) listener(); }
 }
 
-function bootShell(hash: string, source: { current: Record<string, unknown> | null }) {
+class FakeStream {
+  static all: FakeStream[] = [];
+  listeners = new Map<string, ((event: { data: string }) => void)[]>();
+  constructor() { FakeStream.all.push(this); }
+  addEventListener(name: string, listener: (event: { data: string }) => void) { this.listeners.set(name, [...this.listeners.get(name) ?? [], listener]); }
+  emit(name: string, data?: unknown) { for (const listener of this.listeners.get(name) ?? []) listener({ data: JSON.stringify(data) }); }
+}
+
+function bootShell(hash: string, source: { current: Record<string, unknown> | null }, options: { clock?: { t: number }; stream?: boolean } = {}) {
+  const clock = options.clock;
+  const FakeDate = clock ? class extends Date {
+    constructor(...args: unknown[]) { if (args.length) super(...args as [number]); else super(clock.t); }
+    static now() { return clock.t; }
+  } : Date;
+  const visibility: (() => void)[] = [];
+  const fetches = { count: 0 };
+  FakeStream.all = [];
   const main = new ShellNode();
   const drawer = new ShellNode();
   const win = { scrollY: 0, listeners: [] as (() => void)[], addEventListener(_: string, listener: () => void) { this.listeners.push(listener); }, scrollTo(_x: number, y: number) { this.scrollY = y; } };
-  const location = { hash, reload() {} };
+  const location = { hash, reloads: 0, reload() { this.reloads++; } };
   const document = {
     hidden: false, activeElement: null as ShellNode | null,
     querySelector: (selector: string) => selector === 'main' ? main : selector === '#drawer' ? drawer : null,
@@ -928,7 +944,7 @@ function bootShell(hash: string, source: { current: Record<string, unknown> | nu
       return node;
     },
     createTextNode: (value: string) => Object.assign(new ShellNode(), { tag: '#text', textContent: value }),
-    addEventListener() {},
+    addEventListener(name: string, listener: () => void) { if (name === 'visibilitychange') visibility.push(listener); },
   };
   const intervals: (() => void)[] = [];
   const text = (node: ShellNode): string => [node.textContent, ...node.children.map(text)].join(' ');
@@ -938,8 +954,10 @@ function bootShell(hash: string, source: { current: Record<string, unknown> | nu
   const code = stripTypeScriptTypes(readFileSync(join(here, 'app.ts'), 'utf8'), { mode: 'strip' }).replaceAll('import.meta.url', "'http://localhost/app.js'");
   const settle = () => new Promise(resolve => setImmediate(resolve));
   runInNewContext(code, {
-    document, window: win, location, URL, JSON, Date, setInterval: (fn: () => void) => { intervals.push(fn); return intervals.length; }, clearInterval() {},
+    document, window: win, location, URL, JSON, Date: FakeDate, setInterval: (fn: () => void) => { intervals.push(fn); return intervals.length; }, clearInterval() {},
+    ...(options.stream ? { EventSource: FakeStream } : {}),
     fetch: async () => {
+      fetches.count++;
       if (!source.current) throw new Error('offline');
       return { ok: true, json: async () => source.current };
     },
@@ -950,7 +968,8 @@ function bootShell(hash: string, source: { current: Record<string, unknown> | nu
     await settle();
   };
   const refresh = async () => { for (const fn of intervals) fn(); await settle(); };
-  return { main, win, document, text, find, all, go, refresh, settle };
+  const resume = async () => { for (const fn of visibility) fn(); await settle(); };
+  return { main, win, document, text, find, all, go, refresh, settle, resume, fetches, intervals, location };
 }
 
 test('browser: phone shell fixture previews show the five states with exactly three bottom destinations', async () => {
@@ -1019,6 +1038,72 @@ test('browser: drill-down, Back, tab switches and live re-render restore per-vie
   assert.equal(shell.document.activeElement, shell.find('project:beta'));
   await shell.go('#/history');
   assert.ok(shell.text(shell.main).includes('Not responding'));
+});
+
+test('browser: freshness labels stream loss, failed fallback, healthy idle, sleep, late polls and restarts with a controlled clock', async () => {
+  const stale = 30000; // ten 3-second polls
+  const clock = { t: 1_800_000_000_000 };
+  const make = (host: string, time: number) => ({ ...previewStatus('active'), host, time, serverId: 'one' });
+  const source = { current: null as Record<string, unknown> | null };
+  const shell = bootShell('#/today', source, { clock, stream: true });
+  const stream = FakeStream.all[0];
+  const stamp = (time: number) => new Date(time).toISOString().slice(11, 19);
+  const first = make('first-host', clock.t);
+  stream.emit('hello', { serverId: 'one' });
+  stream.emit('snapshot', first);
+  assert.equal(shell.fetches.count, 0);
+  let page = shell.text(shell.main);
+  assert.ok(page.includes('Live') && page.includes('Sources: 2 of 2') && page.includes(stamp(first.time)));
+
+  // Healthy idle: beats keep the stream live though nothing changed, until the sources themselves go quiet.
+  clock.t += stale - 3000;
+  stream.emit('beat', { serverId: 'one', sent: clock.t, time: clock.t });
+  assert.ok(shell.text(shell.main).includes('Live'));
+  clock.t += 2 * stale;
+  stream.emit('beat', { serverId: 'one', sent: clock.t, time: first.time });
+  page = shell.text(shell.main);
+  assert.ok(page.includes('Stale') && page.includes('sources have not been re-read'));
+  stream.emit('beat', { serverId: 'one', sent: clock.t, time: clock.t });
+  assert.ok(shell.text(shell.main).includes('Live'));
+  const confirmed = clock.t;
+
+  // Stream loss with a failed fallback keeps the dated data and exactly one poller.
+  const before = shell.intervals.length;
+  clock.t += stale + 1000;
+  await shell.refresh();
+  await shell.refresh();
+  assert.equal(shell.intervals.length, before + 1);
+  page = shell.text(shell.main);
+  assert.ok(page.includes('Disconnected') && page.includes('Not responding') && page.includes(stamp(confirmed)));
+  assert.ok(page.includes('first-host'));
+
+  // Fallback recovers; a late older reply neither replaces data nor moves the confirmed time.
+  const fresh = make('fresh-host', clock.t);
+  source.current = fresh;
+  await shell.refresh();
+  assert.ok(shell.text(shell.main).includes('Polling') && shell.text(shell.main).includes(stamp(fresh.time)));
+  source.current = make('late-host', confirmed);
+  await shell.refresh();
+  page = shell.text(shell.main);
+  assert.ok(page.includes('fresh-host') && !page.includes('late-host') && page.includes(stamp(fresh.time)));
+  stream.emit('snapshot', make('late-host', confirmed));
+  assert.ok(!shell.text(shell.main).includes('late-host'));
+
+  // Background sleep: resuming checks age at once and restores fresh data.
+  clock.t += 3_600_000;
+  source.current = make('woke-host', clock.t);
+  const fetched = shell.fetches.count;
+  await shell.resume();
+  assert.equal(shell.fetches.count, fetched + 1);
+  page = shell.text(shell.main);
+  assert.ok(page.includes('woke-host') && page.includes(stamp(clock.t)) && !page.includes('Stale'));
+
+  // A restarted server with a new ID replaces the session instead of mixing with it.
+  stream.emit('hello', { serverId: 'two' });
+  assert.equal(shell.location.reloads, 1);
+  stream.emit('snapshot', { ...make('restart-host', clock.t - 3_000_000), serverId: 'two' });
+  page = shell.text(shell.main);
+  assert.ok(page.includes('restart-host') && !page.includes('woke-host'));
 });
 
 test('browser: phone shell keeps unknown routes, missing records and hostile text inert', async () => {

@@ -12,6 +12,12 @@ let status: Status | undefined;
 let serverId = '';
 let connection: 'connecting' | 'live' | 'polling' | 'offline' = 'connecting';
 let clockOffset = 0;
+// Data older than ten polls, or a stream silent that long, is called stale.
+const staleMs = pollMs * 10;
+let heardAt = 0;
+let confirmedAt = 0;
+let shownFresh = '';
+let freshNode: HTMLElement | undefined;
 let showAllTriage = false;
 type Activity = 'active' | 'attention' | 'idle';
 let activityFilter: 'all' | Activity = 'all';
@@ -49,6 +55,51 @@ function clock(milliseconds: number): string {
 
 const percent = (rate: number | null) => rate === null ? 'n/a' : `${Math.round(rate * 100)}%`;
 const now = () => Date.now() + clockOffset;
+
+type Freshness = { state: 'live' | 'polling' | 'stale' | 'disconnected' | 'connecting'; label: string; text: string };
+
+function freshness(): Freshness {
+  if (!status || !heardAt) return { state: 'connecting', label: 'Connecting', text: 'Waiting for the first update.' };
+  const at = Date.now();
+  const confirmed = `Last confirmed ${ago(confirmedAt, now())} (${new Date(confirmedAt).toISOString().slice(11, 19)} UTC)`;
+  const ok = status.runs.filter(run => !run.error).length;
+  const coverage = status.runs.length ? `Sources: ${ok} of ${status.runs.length} reporting.` : 'No sources configured.';
+  const make = (state: Freshness['state'], label: string, note = ''): Freshness => ({ state, label, text: `${confirmed}. ${coverage}${note ? ` ${note}` : ''}` });
+  if (connection === 'offline') return make('disconnected', 'Disconnected', 'Not responding. Showing the last update received.');
+  if (at - heardAt > staleMs) return make('stale', 'Stale', 'Nothing has been heard recently, so this may be out of date.');
+  if (now() - confirmedAt > staleMs) return make('stale', 'Stale', 'The connection is healthy, but the sources have not been re-read recently.');
+  return make(connection === 'live' ? 'live' : connection === 'polling' ? 'polling' : 'connecting', connection === 'live' ? 'Live' : connection === 'polling' ? 'Polling' : 'Connecting');
+}
+
+function freshLine(): HTMLElement {
+  const fresh = freshness();
+  const node = el('p', 'banner fresh', '', [pill(fresh.state === 'live' ? 'completed' : fresh.state === 'polling' ? 'ready' : 'stale', fresh.label), el('span', '', ` ${fresh.text}`)]);
+  node.setAttribute('data-fresh', fresh.state);
+  freshNode = node;
+  shownFresh = fresh.state;
+  return node;
+}
+
+// A beat or snapshot proves the stream is alive; only newer collection times move the confirmed date.
+function confirm(sent: number, collected: number): void {
+  clockOffset = sent - Date.now();
+  heardAt = Date.now();
+  if (collected > confirmedAt) confirmedAt = collected;
+}
+
+function checkFreshness(): void {
+  if (!status) return;
+  if (connection === 'live' && Date.now() - heardAt > staleMs) {
+    connection = 'polling';
+    startPolling();
+  }
+  if (!freshNode) return;
+  if (freshness().state !== shownFresh) render(status);
+  else {
+    const fresh = freshness();
+    freshNode.replaceChildren(pill(fresh.state === 'live' ? 'completed' : fresh.state === 'polling' ? 'ready' : 'stale', fresh.label), el('span', '', ` ${fresh.text}`));
+  }
+}
 
 function tick(): void {
   for (const node of document.querySelectorAll('[data-since]')) {
@@ -291,8 +342,9 @@ function phoneLink(): HTMLElement {
 function summary(current: Status): HTMLElement {
   const stat = (value: string, label: string, alert = false) => el('div', `stat ${alert ? 'alert' : ''}`, '', [el('b', '', value), el('span', '', label)]);
   const { triage } = current;
-  const label = connection === 'live' ? 'live' : connection === 'polling' ? 'polling' : connection === 'offline' ? 'not responding' : 'connecting';
-  const pulse = el('span', connection === 'live' ? 'live' : connection === 'offline' ? 'stale' : 'polling', label);
+  const fresh = freshness();
+  shownFresh = fresh.state;
+  const pulse = el('span', fresh.state === 'live' ? 'live' : fresh.state === 'polling' || fresh.state === 'connecting' ? 'polling' : 'stale', fresh.state === 'disconnected' ? 'not responding' : fresh.label.toLowerCase());
   pulse.id = 'pulse';
   return el('section', 'strip', '', [
     el('div', '', '', [el('h1', '', `Maxxing on ${current.host}`), el('p', 'muted', `${current.repo.branch} at ${current.repo.commit} · ${current.repo.subject}`), phoneLink()]),
@@ -362,6 +414,7 @@ function shellState(current: Status): { state: string; text: string } {
   const runs = current.runs;
   const goals = runs.flatMap(run => run.goals);
   if (connection === 'offline') return { state: 'stale', text: 'Not responding. This is the last update received, and it may be out of date.' };
+  if (freshness().state === 'stale') return { state: 'stale', text: 'Updates have stopped arriving. This is the last confirmed data, and it may be out of date.' };
   if (runs.length === 0) return { state: 'empty', text: 'No projects are configured yet.' };
   if (current.triage.needsYou > 0 || runs.some(run => run.engine.state === 'blocked')) return { state: 'blocked', text: 'Waiting for your judgment.' };
   if (runs.some(run => run.engine.state === 'stale')) return { state: 'stale', text: 'An engine stopped without finishing its attempt.' };
@@ -905,7 +958,7 @@ function renderShell(current: Status, route: string[]): void {
       page.parent ? link('parent', page.parent.href, [el('span', '', `‹ ${page.parent.label}`)], false) : el('p', 'eyebrow', `Maxxing · ${clip(current.host, 60)}`),
       title,
     ]),
-    ...(connection === 'offline' && tab !== 'today' ? [el('p', 'banner', 'Not responding. Showing the last update received.')] : []),
+    freshLine(),
     ...page.body,
     nav,
   );
@@ -917,7 +970,7 @@ function renderShell(current: Status, route: string[]): void {
 
 function render(current: Status): void {
   status = current;
-  clockOffset = current.time - Date.now();
+  freshNode = undefined;
   const route = shellRoute();
   if (route) return renderShell(current, route);
   shownRoute = '';
@@ -1013,13 +1066,32 @@ async function inspectGoal(target: string, goal: string): Promise<void> {
   }
 }
 
-function accept(next: Status & { serverId?: string }): void {
-  // A restarted server may serve a newer page, so reload instead of mixing versions.
-  if (next.serverId && serverId && next.serverId !== serverId) {
+// A restarted server may serve a newer page and unrelated history, so forget the old session and reload instead of mixing them.
+function adoptServer(id: string | undefined): boolean {
+  if (!id) return true;
+  if (serverId && id !== serverId) {
+    status = undefined;
+    heardAt = 0;
+    confirmedAt = 0;
+    clockOffset = 0;
+    serverId = id;
     location.reload();
+    return false;
+  }
+  serverId = id;
+  return true;
+}
+
+function accept(next: Status & { serverId?: string }): void {
+  const changed = !!next.serverId && !!serverId && next.serverId !== serverId;
+  adoptServer(next.serverId);
+  // A snapshot older than the one shown is a late reply: it proves the server answered, not that the data is current.
+  if (!changed && status && next.time < status.time) {
+    heardAt = Date.now();
+    if (freshNode) checkFreshness();
     return;
   }
-  if (next.serverId) serverId = next.serverId;
+  confirm(next.time, next.time);
   render(next);
 }
 
@@ -1035,8 +1107,9 @@ async function poll(): Promise<void> {
     // Resolve beside this script so the page also works under a proxy path.
     const response = await fetch(new URL('status.json', import.meta.url), { cache: 'no-store' });
     if (!response.ok) throw new Error(String(response.status));
-    accept(await response.json() as Status);
+    const next = await response.json() as Status;
     if (connection !== 'live') connection = 'polling';
+    accept(next);
   } catch {
     connection = 'offline';
     if (status) render(status);
@@ -1063,10 +1136,16 @@ function connect(): void {
   const source = new EventSource(new URL('events', import.meta.url));
   source.addEventListener('hello', event => {
     const id = (JSON.parse((event as MessageEvent).data) as { serverId: string }).serverId;
-    if (serverId && id !== serverId) location.reload();
-    serverId = id;
+    adoptServer(id);
     connection = 'live';
     stopPolling();
+  });
+  source.addEventListener('beat', event => {
+    const beat = JSON.parse((event as MessageEvent).data) as { serverId?: string; sent: number; time: number };
+    if (!adoptServer(beat.serverId) || !status) return;
+    connection = 'live';
+    confirm(Number(beat.sent) || Date.now(), Number(beat.time) || 0);
+    checkFreshness();
   });
   source.addEventListener('snapshot', event => {
     connection = 'live';
@@ -1080,7 +1159,13 @@ function connect(): void {
   });
 }
 
-setInterval(tick, 1000);
+setInterval(() => { tick(); checkFreshness(); }, 1000);
 document.addEventListener('keydown', event => { if (event.key === 'Escape') closeDrawer(); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && timer !== undefined) void poll(); });
+// A phone may sleep for hours: on resume, judge the age of what is shown and refresh once.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  const polling = timer !== undefined;
+  checkFreshness();
+  if (polling && timer !== undefined) void poll();
+});
 connect();

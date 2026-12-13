@@ -85,6 +85,7 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   let keepalive: NodeJS.Timeout | undefined;
   let debounce: NodeJS.Timeout | undefined;
   let last = '';
+  let lastCollected = 0;
 
   function emit(response: ServerResponse, event: string, data: unknown): void {
     response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -93,9 +94,17 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   async function publish(force = false): Promise<void> {
     if (clients.size === 0) return;
     const status = await snapshot().catch(() => undefined);
-    if (!status) return;
+    // A beat says the stream is healthy and when the data was last collected, so an unchanged status is not mistaken for a dead stream or stale sources.
+    if (!status) {
+      for (const client of clients) emit(client, 'beat', { serverId, sent: Date.now(), time: lastCollected });
+      return;
+    }
+    lastCollected = status.time;
     const print = fingerprint(status);
-    if (!force && print === last) return;
+    if (!force && print === last) {
+      for (const client of clients) emit(client, 'beat', { serverId, sent: Date.now(), time: status.time });
+      return;
+    }
     last = print;
     for (const client of clients) emit(client, 'snapshot', { ...status, serverId });
   }
