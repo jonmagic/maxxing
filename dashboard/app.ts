@@ -282,6 +282,12 @@ function triageSection(current: Status): HTMLElement | undefined {
   return el('section', '', '', children);
 }
 
+function phoneLink(): HTMLElement {
+  const node = el('a', '', 'Phone view');
+  node.setAttribute('href', '#/today');
+  return node;
+}
+
 function summary(current: Status): HTMLElement {
   const stat = (value: string, label: string, alert = false) => el('div', `stat ${alert ? 'alert' : ''}`, '', [el('b', '', value), el('span', '', label)]);
   const { triage } = current;
@@ -289,7 +295,7 @@ function summary(current: Status): HTMLElement {
   const pulse = el('span', connection === 'live' ? 'live' : connection === 'offline' ? 'stale' : 'polling', label);
   pulse.id = 'pulse';
   return el('section', 'strip', '', [
-    el('div', '', '', [el('h1', '', `Maxxing on ${current.host}`), el('p', 'muted', `${current.repo.branch} at ${current.repo.commit} · ${current.repo.subject}`)]),
+    el('div', '', '', [el('h1', '', `Maxxing on ${current.host}`), el('p', 'muted', `${current.repo.branch} at ${current.repo.commit} · ${current.repo.subject}`), phoneLink()]),
     stat(`${triage.activeEngines}/${triage.engines}`, 'engines active'),
     stat(String(triage.landed), 'landed'),
     stat(percent(triage.firstTryRate), 'first try'),
@@ -298,9 +304,187 @@ function summary(current: Status): HTMLElement {
   ]);
 }
 
+// The phone shell is a read-only view over the same live status, reached by hash so the operator page stays untouched.
+type View = { scroll: number; focus: string; selected: string };
+type Page = { title: string; parent: { label: string; href: string } | null; body: Node[] };
+const views = new Map<string, View>();
+const keyed = new Map<string, HTMLElement>();
+let shownRoute = '';
+let building = '';
+const tabs = [['today', 'Today'], ['projects', 'Projects'], ['history', 'History']] as const;
+const clip = (value: string, max = 160) => value.length > max ? `${value.slice(0, max - 1)}…` : value;
+const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+function viewOf(route: string): View {
+  let view = views.get(route);
+  if (!view) views.set(route, view = { scroll: 0, focus: '', selected: '' });
+  return view;
+}
+
+function shellRoute(): string[] | undefined {
+  const hash = typeof location === 'undefined' ? '' : String(location.hash ?? '');
+  if (!hash.startsWith('#/')) return undefined;
+  const parts = hash.slice(2).split('/').map(part => {
+    try { return decodeURIComponent(part); } catch { return ''; }
+  });
+  const tab = tabs.find(([name]) => name === parts[0])?.[0] ?? 'today';
+  return tab !== 'today' && parts[0] === tab && parts[1] ? [tab, clip(parts[1], 200)] : [tab];
+}
+
+function saveView(): void {
+  if (!shownRoute) return;
+  const view = viewOf(shownRoute);
+  view.scroll = typeof window === 'undefined' ? 0 : Number(window.scrollY) || 0;
+  view.focus = document.activeElement?.getAttribute?.('data-key') ?? '';
+}
+
+function link(key: string, href: string, children: Node[], select = true): HTMLElement {
+  const node = el('a', 'tap', '', children);
+  node.setAttribute('href', href);
+  node.setAttribute('data-key', key);
+  if (select && viewOf(building).selected === key) node.setAttribute('aria-current', 'true');
+  if (select) node.addEventListener('click', () => { viewOf(shownRoute).selected = key; });
+  keyed.set(key, node);
+  return node;
+}
+
+function shellState(current: Status): { state: string; text: string } {
+  const runs = current.runs;
+  const goals = runs.flatMap(run => run.goals);
+  if (connection === 'offline') return { state: 'stale', text: 'Not responding. This is the last update received, and it may be out of date.' };
+  if (runs.length === 0) return { state: 'empty', text: 'No projects are configured yet.' };
+  if (current.triage.needsYou > 0 || runs.some(run => run.engine.state === 'blocked')) return { state: 'blocked', text: 'Waiting for your judgment.' };
+  if (runs.some(run => run.engine.state === 'stale')) return { state: 'stale', text: 'An engine stopped without finishing its attempt.' };
+  if (runs.some(run => run.engine.state === 'active' || run.engine.state === 'draining')) return { state: 'active', text: 'Work is in progress. Nothing needs you.' };
+  if (goals.length > 0 && goals.every(goal => goal.state === 'landed')) return { state: 'completed', text: 'Every goal has landed.' };
+  return { state: 'idle', text: 'No attempt is running. Nothing needs you.' };
+}
+
+function routeLine(landed: number, total: number): HTMLElement {
+  const fill = el('i');
+  fill.style.width = total > 0 ? `${Math.round(landed / total * 100)}%` : '0%';
+  const rail = el('span', 'rail', '', [fill]);
+  rail.setAttribute('aria-hidden', 'true');
+  return el('p', 'route', '', [rail, el('span', '', total > 0 ? `${landed} of ${plural(total, 'goal')} landed` : 'No goals recorded')]);
+}
+
+const landedCount = (run: RunStatus) => run.goals.filter(goal => goal.state === 'landed').length;
+const heading = (text: string) => el('h2', '', text);
+
+function todayPage(current: Status): Page {
+  const { state, text } = shellState(current);
+  const needs = current.triage.items.slice(0, triageVisible);
+  const body: Node[] = [
+    el('p', 'state', '', [pill(state), el('span', '', text)]),
+    heading(`Needs you (${current.triage.needsYou})`),
+    needs.length
+      ? el('ul', 'rows', '', needs.map(item => el('li', '', '', [link(`need:${item.target}/${item.goalId}`, `#/projects/${encodeURIComponent(item.target)}`, [
+        el('b', '', clip(item.goalId, 80)), el('span', '', clip(item.reason || item.title)), el('small', '', `${clip(item.target, 80)} · ${item.kind} · ${ago(item.updatedAt, current.time)}`),
+      ])])))
+      : el('p', 'muted', 'Nothing is waiting on you.'),
+    heading('What moved'),
+    current.landings.length
+      ? el('ul', 'rows', '', current.landings.slice(0, 3).map(landing => el('li', '', '', [link(`moved:${landing.commit}`, `#/history/${encodeURIComponent(landing.commit)}`, [
+        el('b', '', clip(landing.goal, 80)), el('span', '', clip(landing.subject)), el('small', '', `${landing.commit} · ${ago(landing.time, current.time)}`),
+      ])])))
+      : el('p', 'muted', 'Nothing has landed yet.'),
+    el('p', 'muted', `${plural(current.triage.landed, 'goal')} landed across ${plural(current.runs.length, 'project')}.`),
+  ];
+  return { title: 'Today', parent: null, body };
+}
+
+function projectsPage(current: Status): Page {
+  const body: Node[] = current.runs.length === 0
+    ? [el('p', 'muted', 'No projects are configured yet.')]
+    : [el('ul', 'rows', '', current.runs.slice(0, 50).map(run => el('li', '', '', [link(`project:${run.id}`, `#/projects/${encodeURIComponent(run.id)}`, [
+      el('b', '', clip(run.name, 80)),
+      el('span', '', run.error ? 'Unavailable' : `Engine ${run.engine.state}`),
+      ...(run.error ? [] : [routeLine(landedCount(run), run.goals.length)]),
+    ])])))];
+  return { title: 'Projects', parent: null, body };
+}
+
+function projectPage(current: Status, id: string): Page {
+  const parent = { label: 'Projects', href: '#/projects' };
+  const run = current.runs.find(candidate => candidate.id === id);
+  if (!run) return { title: 'Project not found', parent, body: [el('p', 'muted', 'This project is not in the latest update.')] };
+  if (run.error) return { title: clip(run.name, 80), parent, body: [el('p', 'state', '', [pill('error', 'unavailable'), el('span', '', clip(run.error))])] };
+  const active = run.engine.active && run.engine.state !== 'stale' ? run.engine.active : null;
+  const body: Node[] = [
+    el('p', 'state', '', [pill(run.engine.state), el('span', '', active ? `Working on ${clip(active.goalId, 80)}, ${active.phase}.` : 'No attempt is running.')]),
+    routeLine(landedCount(run), run.goals.length),
+    heading('Goals'),
+    el('ul', 'rows', '', run.goals.slice(0, 40).map(goal => el('li', '', '', [
+      el('p', 'row-text', '', [pill(goal.state), el('b', '', clip(goal.id, 80))]),
+      el('span', '', clip(goal.title)),
+      ...(goal.reason ? [el('small', '', clip(goal.reason))] : []),
+    ]))),
+    ...(run.goals.length > 40 ? [el('p', 'muted', `${run.goals.length - 40} more goals are not shown.`)] : []),
+  ];
+  return { title: clip(run.name, 80), parent, body };
+}
+
+function historyPage(current: Status): Page {
+  const body: Node[] = current.landings.length === 0
+    ? [el('p', 'muted', 'Nothing has landed yet.')]
+    : [el('ul', 'rows', '', current.landings.slice(0, 30).map(landing => el('li', '', '', [link(`landing:${landing.commit}`, `#/history/${encodeURIComponent(landing.commit)}`, [
+      el('b', '', clip(landing.goal, 80)), el('span', '', clip(landing.subject)), el('small', '', `${landing.commit} · ${ago(landing.time, current.time)}`),
+    ])])))];
+  return { title: 'History', parent: null, body };
+}
+
+function historyEntry(current: Status, commit: string): Page {
+  const parent = { label: 'History', href: '#/history' };
+  const landing = current.landings.find(candidate => candidate.commit === commit);
+  if (!landing) return { title: 'Landing not found', parent, body: [el('p', 'muted', 'This landing is not in the latest update.')] };
+  const retry = landing.firstTry === true ? 'Landed on the first try.' : landing.firstTry === false ? 'Landed after a retry.' : 'First-try status is unknown.';
+  return { title: clip(landing.goal, 80), parent, body: [
+    el('p', '', clip(landing.subject)),
+    el('p', 'muted', `Commit ${landing.commit} · ${ago(landing.time, current.time)}`),
+    el('p', 'muted', retry),
+  ] };
+}
+
+function renderShell(current: Status, route: string[]): void {
+  saveView();
+  building = route.join('/');
+  keyed.clear();
+  const [tab, id] = route;
+  const page = tab === 'projects' ? (id ? projectPage(current, id) : projectsPage(current))
+    : tab === 'history' ? (id ? historyEntry(current, id) : historyPage(current)) : todayPage(current);
+  const title = el('h1', '', page.title);
+  title.setAttribute('tabindex', '-1');
+  title.setAttribute('data-key', 'title');
+  keyed.set('title', title);
+  const nav = el('nav', '', '', tabs.map(([name, label]) => {
+    const item = link(`tab:${name}`, `#/${name}`, [el('span', '', label)], false);
+    if (name === tab) item.setAttribute('aria-current', 'page');
+    return item;
+  }));
+  nav.setAttribute('aria-label', 'Primary');
+  main.className = 'phone';
+  main.replaceChildren(
+    el('header', '', '', [
+      page.parent ? link('parent', page.parent.href, [el('span', '', `‹ ${page.parent.label}`)], false) : el('p', 'eyebrow', `Maxxing · ${clip(current.host, 60)}`),
+      title,
+    ]),
+    ...(connection === 'offline' && tab !== 'today' ? [el('p', 'banner', 'Not responding. Showing the last update received.')] : []),
+    ...page.body,
+    nav,
+  );
+  const view = viewOf(building);
+  keyed.get(view.focus || (building === shownRoute ? '' : 'title'))?.focus({ preventScroll: true });
+  if (typeof window !== 'undefined' && window.scrollTo) window.scrollTo(0, view.scroll);
+  shownRoute = building;
+}
+
 function render(current: Status): void {
   status = current;
   clockOffset = current.time - Date.now();
+  const route = shellRoute();
+  if (route) return renderShell(current, route);
+  shownRoute = '';
+  main.className = '';
   const visible = current.runs.filter(run => activityFilter === 'all' || activityOf(run) === activityFilter);
   const cards = current.runs.length
     ? (visible.length ? visible.map(run => runCard(run, current.time)) : [el('p', 'muted', 'No projects match this filter.')])
@@ -400,6 +584,10 @@ function accept(next: Status & { serverId?: string }): void {
   }
   if (next.serverId) serverId = next.serverId;
   render(next);
+}
+
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('hashchange', () => { if (status) render(status); });
 }
 
 let timer: ReturnType<typeof setInterval> | undefined;

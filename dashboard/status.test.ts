@@ -803,3 +803,194 @@ test('unit: evidence retains a rolled-back landing for History and counts only t
   assert.deepEqual([again.landing, again.current, again.verification], ['landed', true, 'verified']);
   assert.deepEqual(evidence.counts, { attempted: 2, verified: 1, landed: 1, rolledBack: 1 });
 });
+
+// FIXTURE ONLY: these previews exist solely in this harness and are never imported by dashboard code, so they cannot act as a live fallback.
+const FIXTURE_ONLY = 'FIXTURE ONLY preview';
+type Preview = 'active' | 'blocked' | 'empty' | 'completed' | 'stale';
+function previewStatus(kind: Preview): Record<string, unknown> {
+  const time = Date.now();
+  const goal = (id: string, state: string) => ({ id, title: `${FIXTURE_ONLY} goal ${id}`, state, failures: 0, commit: null, reason: null, revised: false, dismissed: false, retryRequested: false });
+  const engineState = kind === 'active' ? 'active' : kind === 'stale' ? 'stale' : 'idle';
+  const run = (id: string) => ({
+    id, name: `${FIXTURE_ONLY} ${id}`, error: null, notices: [], landings: [], escalations: [], approvals: [], needsYou: [],
+    goals: [goal('g1', kind === 'completed' ? 'landed' : 'open'), goal('g2', kind === 'completed' ? 'landed' : 'open')],
+    engine: { state: engineState, paused: null, draining: null, active: kind === 'active' ? { goalId: 'g1', phase: 'checking' } : null, providers: [], events: [] },
+    stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] },
+  });
+  const items = kind === 'blocked' ? [{ target: 'alpha', goalId: 'g1', title: 'Held', reason: 'Needs a decision', kind: 'hold', updatedAt: time }] : [];
+  const landings = kind === 'empty' ? [] : [
+    { commit: 'aaaaaaaaaaaa', goal: 'g1', subject: `${FIXTURE_ONLY} first`, time, firstTry: true },
+    { commit: 'bbbbbbbbbbbb', goal: 'g2', subject: `${FIXTURE_ONLY} second`, time, firstTry: false },
+  ];
+  return {
+    host: 'fixture-host', time, generatedAt: '', serverId: 'one', load: [0, 0, 0], landings,
+    repo: { branch: 'main', commit: 'abc', subject: FIXTURE_ONLY, time, ahead: null, changes: 0 },
+    runs: kind === 'empty' ? [] : [run('alpha'), run('beta')],
+    triage: { engines: 2, activeEngines: kind === 'active' ? 1 : 0, landed: kind === 'completed' ? 4 : 0, firstTryRate: null, needsYou: items.length, items },
+  };
+}
+
+class ShellNode {
+  tag = ''; className = ''; id = ''; title = ''; textContent = ''; children: ShellNode[] = []; attributes = new Map<string, string>();
+  style: Record<string, string> = {}; listeners = new Map<string, (() => void)[]>();
+  append(...nodes: ShellNode[]) { this.children.push(...nodes); }
+  replaceChildren(...nodes: ShellNode[]) { this.children = nodes; }
+  addEventListener(name: string, listener: () => void) { this.listeners.set(name, [...this.listeners.get(name) ?? [], listener]); }
+  setAttribute(name: string, value: string) { this.attributes.set(name, value); }
+  getAttribute(name: string) { return this.attributes.get(name) ?? null; }
+  removeAttribute(name: string) { this.attributes.delete(name); }
+  hasAttribute(name: string) { return this.attributes.has(name); }
+  click() { for (const listener of this.listeners.get('click') ?? []) listener(); }
+}
+
+function bootShell(hash: string, source: { current: Record<string, unknown> | null }) {
+  const main = new ShellNode();
+  const drawer = new ShellNode();
+  const win = { scrollY: 0, listeners: [] as (() => void)[], addEventListener(_: string, listener: () => void) { this.listeners.push(listener); }, scrollTo(_x: number, y: number) { this.scrollY = y; } };
+  const location = { hash, reload() {} };
+  const document = {
+    hidden: false, activeElement: null as ShellNode | null,
+    querySelector: (selector: string) => selector === 'main' ? main : selector === '#drawer' ? drawer : null,
+    querySelectorAll: () => [],
+    createElement: (tag: string) => {
+      const node = Object.assign(new ShellNode(), { tag });
+      (node as unknown as { focus(): void }).focus = () => { document.activeElement = node; };
+      return node;
+    },
+    createTextNode: (value: string) => Object.assign(new ShellNode(), { tag: '#text', textContent: value }),
+    addEventListener() {},
+  };
+  const intervals: (() => void)[] = [];
+  const text = (node: ShellNode): string => [node.textContent, ...node.children.map(text)].join(' ');
+  const find = (key: string, node: ShellNode = main): ShellNode | undefined =>
+    node.getAttribute('data-key') === key ? node : node.children.map(child => find(key, child)).find(Boolean);
+  const all = (node: ShellNode = main): ShellNode[] => [node, ...node.children.flatMap(child => all(child))];
+  const code = stripTypeScriptTypes(readFileSync(join(here, 'app.ts'), 'utf8'), { mode: 'strip' }).replaceAll('import.meta.url', "'http://localhost/app.js'");
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  runInNewContext(code, {
+    document, window: win, location, URL, JSON, Date, setInterval: (fn: () => void) => { intervals.push(fn); return intervals.length; }, clearInterval() {},
+    fetch: async () => {
+      if (!source.current) throw new Error('offline');
+      return { ok: true, json: async () => source.current };
+    },
+  });
+  const go = async (next: string) => {
+    location.hash = next;
+    for (const listener of win.listeners) listener();
+    await settle();
+  };
+  const refresh = async () => { for (const fn of intervals) fn(); await settle(); };
+  return { main, win, document, text, find, all, go, refresh, settle };
+}
+
+test('browser: phone shell fixture previews show the five states with exactly three bottom destinations', async () => {
+  const expected: Record<Preview, string> = { active: 'Work is in progress', blocked: 'Waiting for your judgment', empty: 'No projects are configured', completed: 'Every goal has landed', stale: 'stopped without finishing' };
+  for (const kind of Object.keys(expected) as Preview[]) {
+    const shell = bootShell('#/today', { current: previewStatus(kind) });
+    await shell.settle();
+    const page = shell.text(shell.main);
+    assert.ok(page.includes(expected[kind]), kind);
+    assert.equal(shell.main.className, 'phone');
+    const nav = shell.all().find(node => node.tag === 'nav')!;
+    assert.deepEqual(nav.children.map(node => node.children[0].textContent), ['Today', 'Projects', 'History']);
+    assert.ok(nav.children.every(node => node.tag === 'a' && node.getAttribute('href')?.startsWith('#/')));
+    assert.equal(shell.all().filter(node => node.tag === 'h1').length, 1);
+  }
+});
+
+test('browser: phone shell never shows fixture previews as a live fallback', async () => {
+  const shell = bootShell('#/today', { current: null });
+  await shell.settle();
+  await shell.refresh();
+  assert.ok(!shell.text(shell.main).includes(FIXTURE_ONLY));
+  assert.equal(shell.main.children.length, 0);
+  const source = readFileSync(join(here, 'app.ts'), 'utf8') + readFileSync(join(here, 'index.html'), 'utf8');
+  assert.ok(!source.includes(FIXTURE_ONLY));
+});
+
+test('browser: drill-down, Back, tab switches and live re-render restore per-view scroll, focus and selection', async () => {
+  const source = { current: previewStatus('active') as Record<string, unknown> | null };
+  const shell = bootShell('#/projects', source);
+  await shell.settle();
+  assert.equal(shell.document.activeElement, shell.find('title'));
+
+  const row = shell.find('project:beta')!;
+  shell.win.scrollY = 300;
+  shell.document.activeElement = row;
+  row.click();
+  await shell.go('#/projects/beta');
+  assert.equal(shell.find('parent')?.getAttribute('href'), '#/projects');
+  assert.equal(shell.win.scrollY, 0);
+
+  shell.win.scrollY = 80;
+  await shell.go('#/projects');
+  assert.equal(shell.win.scrollY, 300);
+  assert.equal(shell.document.activeElement, shell.find('project:beta'));
+  assert.equal(shell.find('project:beta')?.getAttribute('aria-current'), 'true');
+  assert.equal(shell.find('project:alpha')?.getAttribute('aria-current'), null);
+
+  await shell.go('#/history');
+  assert.equal(shell.win.scrollY, 0);
+  await shell.go('#/projects');
+  assert.equal(shell.win.scrollY, 300);
+  assert.equal(shell.document.activeElement, shell.find('project:beta'));
+
+  const next = previewStatus('blocked');
+  source.current = next;
+  await shell.refresh();
+  assert.equal(shell.win.scrollY, 300);
+  assert.equal(shell.document.activeElement, shell.find('project:beta'));
+  assert.equal(shell.find('project:beta')?.getAttribute('aria-current'), 'true');
+
+  // Failure: losing the connection keeps the last update, labelled, with position intact.
+  source.current = null;
+  await shell.refresh();
+  assert.equal(shell.win.scrollY, 300);
+  assert.equal(shell.document.activeElement, shell.find('project:beta'));
+  await shell.go('#/history');
+  assert.ok(shell.text(shell.main).includes('Not responding'));
+});
+
+test('browser: phone shell keeps unknown routes, missing records and hostile text inert', async () => {
+  const hostile = '<img src=x onerror=alert(1)>';
+  const status = previewStatus('active');
+  (status.runs as { name: string }[])[0].name = hostile + 'x'.repeat(500);
+  const shell = bootShell('#/projects/%E0%A4%A', { current: status });
+  await shell.settle();
+  assert.ok(!shell.text(shell.main).includes('Project not found'));
+  assert.equal(shell.find('project:alpha')?.getAttribute('href'), '#/projects/alpha');
+  await shell.go('#/projects/missing');
+  assert.ok(shell.text(shell.main).includes('not in the latest update'));
+  assert.equal(shell.find('parent')?.getAttribute('href'), '#/projects');
+  await shell.go('#/history/nope');
+  assert.ok(shell.text(shell.main).includes('Landing not found'));
+  await shell.go('#/projects');
+  assert.ok(shell.text(shell.main).includes(hostile));
+  assert.ok(!shell.all().some(node => node.tag === 'img'));
+  assert.ok(!shell.text(shell.main).includes('x'.repeat(200)));
+  await shell.go('#/unknown');
+  assert.equal(shell.find('tab:today')?.getAttribute('aria-current'), 'page');
+});
+
+test('browser: DOM assertions for the phone shell are separate from the measured layout model', () => {
+  const html = readFileSync(join(here, 'index.html'), 'utf8');
+  const rule = (selector: string) => new RegExp(`${selector.replace(/[.[\]"=]/g, '\\$&')}\\s*\\{([^}]*)\\}`).exec(html)?.[1] ?? '';
+
+  // CSS declarations (not measurement): the stylesheet promises these properties.
+  assert.match(rule('main.phone .tap'), /min-height: 44px/);
+  assert.match(rule('main.phone .tap'), /min-width: 44px/);
+  assert.match(rule('main.phone .tap'), /overflow-wrap: anywhere/);
+  assert.match(rule('main.phone nav a'), /min-height: 48px/);
+  assert.match(html, /safe-area-inset-bottom/);
+  assert.match(html, /safe-area-inset-left/);
+  assert.match(html, /a:focus-visible/);
+
+  // Computed layout model from those declarations; a real browser or device must still confirm it.
+  for (const viewport of [320, 390, 430]) {
+    for (const textScale of [1, 2]) {
+      const content = viewport - 16 * 2;
+      assert.ok(viewport / 3 >= 44, `${viewport} tab width`);
+      assert.ok(content >= 16 * textScale * 8, `${viewport}px at ${textScale * 100}% leaves room to wrap text`);
+    }
+  }
+});
