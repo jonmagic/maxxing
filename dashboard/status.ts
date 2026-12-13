@@ -81,6 +81,8 @@ export type RunStatus = {
   capabilities: Capability[];
   planning: Planning;
   learning: Learning;
+  // Only an explicit queue manifest "identity" counts; names, paths and Git remotes never do.
+  identity?: 'maxxing' | 'other' | 'unknown';
 };
 
 export type LearningStage = 'proposed' | 'unfinished' | 'unconfirmed' | 'tested';
@@ -460,6 +462,16 @@ async function loadGoals(manifest: string): Promise<{ goals: LoadedGoal[]; skipp
   const configured = record(queue).goals;
   if (!Array.isArray(configured)) throw new Error('Goal manifest is invalid');
   return { goals: configured.map((goal): LoadedGoal => ({ goal: record(goal), origin: 'queue' })), skipped: 0 };
+}
+
+export function identityOf(queue: unknown): NonNullable<RunStatus['identity']> {
+  const value = record(queue).identity;
+  return value === 'maxxing' || value === 'other' ? value : 'unknown';
+}
+
+async function readIdentity(manifest: string): Promise<NonNullable<RunStatus['identity']>> {
+  if (await isDirectory(manifest)) return 'unknown';
+  return identityOf(await soft(manifest));
 }
 
 async function stage<T>(message: string, work: Promise<T>): Promise<T> {
@@ -1266,7 +1278,7 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
     return { goalId: goals[index].id, title: goals[index].title, name: declared === '' ? null : declared, aliases };
   });
   return {
-    id, name, error: null, notices: skipped > 0 ? [`${skipped} goal ${skipped === 1 ? 'file was' : 'files were'} skipped`] : [],
+    id, name, error: null, identity: await readIdentity(manifest), notices: skipped > 0 ? [`${skipped} goal ${skipped === 1 ? 'file was' : 'files were'} skipped`] : [],
     goals, landings: landings.slice(0, 12).map(publicLanding), engine, stats, friction: frictionSummary(stats, files.active, now), needsYou,
     escalations: files.escalations, approvals, mission, evidence, capabilities: buildCapabilities(id, declarations, evidence), planning,
     learning: await readLearning(state, id, new Set(goals.map(goal => goal.id))).catch(() => emptyLearning('unreadable')),

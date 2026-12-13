@@ -334,6 +334,10 @@ function shellRoute(): string[] | undefined {
   }
   if (tab === 'history' && parts[0] === tab && parts[1] === 'capability' && parts[2]) return [tab, 'capability', clip(parts[2], 300)];
   if (tab === 'history' && parts[0] === tab && parts[1] === 'learning') return [tab, 'learning'];
+  if (tab === 'history' && parts[0] === tab && parts[1] === 'today') {
+    const kind = ['self', 'projects', 'decisions'].includes(parts[2]) ? parts[2] : 'changes';
+    return kind === 'self' && parts[3] ? [tab, 'today', kind, clip(parts[3], 200)] : [tab, 'today', kind];
+  }
   return tab !== 'today' && parts[0] === tab && parts[1] ? [tab, clip(parts[1], 200)] : [tab];
 }
 
@@ -452,6 +456,128 @@ function learningSummaryNodes(current: Status): Node[] {
   ];
 }
 
+type Day = { start: number; end: number };
+const inDay = (time: number | null, window: Day) => time !== null && time >= window.start && time < window.end;
+
+// A change is verified only when its own row is verified and landed; counts of attempts or activity prove nothing.
+function dayWork(run: RunStatus, window: Day) {
+  const rows = (run.evidence?.rows ?? []).filter(row => inDay(row.ts, window));
+  return {
+    verified: rows.filter(row => row.verification === 'verified' && row.landing === 'landed'),
+    failed: rows.filter(row => row.verification === 'rejected'),
+    attempted: rows.filter(row => row.attempted),
+  };
+}
+
+// One plain-language judgment per project, from the most urgent evidence down. Unknown stays unknown and never implies work.
+function judgment(run: RunStatus): { state: string; text: string } {
+  if (run.error) return { state: 'error', text: 'Unavailable, so nothing can be judged. Status is unknown.' };
+  const planning = run.planning;
+  const kinds = new Set((planning?.readiness ?? []).map(item => item.kind));
+  const held = planning?.readiness.find(item => item.kind === 'needs-human')?.count ?? null;
+  if (run.needsYou.length > 0) return { state: 'blocked', text: `Decide on ${plural(run.needsYou.length, 'item')} that ${run.needsYou.length === 1 ? 'is' : 'are'} blocked on you.` };
+  if (kinds.has('needs-human')) return { state: 'blocked', text: held ? `Admit or reject ${plural(held, 'held proposal')}; work is awaiting admission.` : 'Planning is waiting on a human decision.' };
+  if (kinds.has('runnable')) return { state: 'active', text: 'Runnable work is queued. Nothing is needed from you.' };
+  if (kinds.has('planning-active')) return { state: 'active', text: 'Planning is in progress. Check back later.' };
+  if (kinds.has('dependency-blocked')) return { state: 'stale', text: 'Work is blocked on goals that have not landed. Nothing runs until they do.' };
+  const gap = planning?.recommendation;
+  if (gap && gap.kind !== 'none') return { state: 'blocked', text: `Direction gap: ${clip(gap.reason, 160)}.` };
+  const unaimed = (planning?.items ?? []).filter(item => item.origin !== 'human' && item.direction.state === 'unknown').length;
+  if (unaimed > 0) return { state: 'stale', text: `${plural(unaimed, 'proposal')} name no known hill, so direction is unknown. No gap is demonstrated.` };
+  if (kinds.has('unknown') || !planning) return { state: 'unknown', text: 'Planning evidence is unavailable. Unknown, not idle.' };
+  return { state: 'idle', text: 'Nothing is runnable and nothing needs you.' };
+}
+
+function selfImprovementNodes(runs: RunStatus[], window: Day): Node[] {
+  const own = runs.filter(run => !run.error && run.identity === 'maxxing');
+  const nodes: Node[] = [heading('Maxxing improving itself')];
+  if (own.length === 0) return [...nodes, el('p', 'muted', 'Unknown: no project declares an explicit Maxxing identity, so self-improvement cannot be separated from other work.')];
+  for (const run of own) {
+    const work = dayWork(run, window);
+    const items = run.planning?.items ?? [];
+    const engine = items.filter(item => item.origin === 'engine');
+    const human = items.filter(item => item.origin === 'human');
+    const admitted = items.filter(item => item.disposition === 'admitted').length;
+    nodes.push(
+      el('p', 'row-text', '', [el('b', '', clip(run.name, 60)), el('span', '', judgment(run).text)]),
+      el('p', 'muted', `Proposed by Maxxing itself: ${engine.length}. Directed by a human: ${human.length}. Origin unknown: ${items.length - engine.length - human.length}.`),
+      ...engine.slice(0, 3).map(item => el('small', '', `${clip(item.id, 60)} · ${item.direction.state === 'advances' ? clip(item.direction.text, 160) : 'does not name a known hill'}`)),
+      el('p', 'muted', `Admitted ${admitted}, attempted ${work.attempted.length}, verified and delivered ${work.verified.length} today.`),
+      work.failed.length ? el('p', 'muted', `${plural(work.failed.length, 'change')} failed verification today and did not land.`) : el('small', '', 'No failed changes today.'),
+      link(`self:${run.id}`, `#/history/today/self/${encodeURIComponent(run.id)}`, [el('span', '', `Open verified changes for ${clip(run.name, 40)}`)]),
+    );
+  }
+  return nodes;
+}
+
+function briefingNodes(current: Status): Node[] {
+  const window = localDay(current.time);
+  const live = current.runs.filter(run => !run.error);
+  const active = live.filter(run => run.engine.state === 'active' || run.engine.state === 'draining').length;
+  const all = live.map(run => ({ run, work: dayWork(run, window) }));
+  const verified = all.reduce((total, entry) => total + entry.work.verified.length, 0);
+  const others = current.runs.filter(run => run.identity !== 'maxxing');
+  const unknownIdentity = others.filter(run => run.identity !== 'other').length;
+  const coverage = current.runs.length - live.length;
+  return [
+    heading('Today at a glance'),
+    link('briefing:projects', '#/history/today/projects', [el('b', '', `${plural(current.runs.length, 'project')} managed, ${active} active`)]),
+    link('briefing:changes', '#/history/today/changes', [
+      el('b', '', coverage > 0 ? `At least ${plural(verified, 'verified change')}` : `${plural(verified, 'verified change')}`),
+      el('small', '', coverage > 0 ? `${plural(coverage, 'project')} unavailable, so this is a lower bound, not the total.` : `${window.label}. Landed with passing verification.`),
+    ]),
+    link('briefing:decisions', '#/history/today/decisions', [el('b', '', `${plural(current.triage.needsYou, 'decision')} outstanding`)]),
+    ...selfImprovementNodes(current.runs, window),
+    heading('Other project work'),
+    ...(others.length === 0 ? [el('p', 'muted', 'No other projects.')] : [el('ul', 'rows', '', others.slice(0, 20).map(run => {
+      const work = run.error ? null : dayWork(run, window);
+      const verdict = judgment(run);
+      return el('li', '', '', [link(`other:${run.id}`, projectHref(run), [
+        el('p', 'row-text', '', [pill(verdict.state), el('b', '', clip(run.name, 60))]),
+        el('span', '', verdict.text),
+        el('small', '', `${run.identity === 'other' ? 'Not Maxxing' : 'Identity unknown'} · ${work ? (work.verified.length === 0 && work.attempted.length === 0 && work.failed.length === 0 ? 'Quiet today' : `${work.verified.length} verified, ${work.failed.length} failed today`) : 'Today unknown'}`),
+      ])]);
+    }))]),
+    ...(unknownIdentity > 0 ? [el('p', 'muted', `${plural(unknownIdentity, 'project')} could not be matched to Maxxing or to another project, so ${unknownIdentity === 1 ? 'it is' : 'they are'} reported as unknown.`)] : []),
+  ];
+}
+
+function todayChangesPage(current: Status, kind: string, runId?: string): Page {
+  const parent = { label: 'Today', href: '#/today' };
+  const window = localDay(current.time);
+  if (kind === 'projects') {
+    return { title: 'Managed projects', parent, body: [
+      current.runs.length
+        ? el('ul', 'rows', '', current.runs.slice(0, 50).map(run => el('li', '', '', [link(`project:${run.id}`, projectHref(run), [
+          el('b', '', clip(run.name, 80)), el('span', '', run.error ? 'Unavailable' : `Engine ${run.engine.state}`),
+        ])])))
+        : el('p', 'muted', 'No projects are configured yet.'),
+    ] };
+  }
+  if (kind === 'decisions') {
+    const items = current.triage.items.slice(0, triageVisible);
+    return { title: 'Decisions outstanding', parent, body: [
+      items.length
+        ? el('ul', 'rows', '', items.map(item => el('li', '', '', [link(`need:${item.target}/${item.goalId}`, `#/projects/${encodeURIComponent(item.target)}`, [
+          el('b', '', clip(item.goalId, 80)), el('span', '', clip(item.reason || item.title)), el('small', '', `${clip(item.target, 80)} · ${item.kind}`),
+        ])])))
+        : el('p', 'muted', 'Nothing is waiting on you.'),
+    ] };
+  }
+  const selfOnly = kind === 'self';
+  const rows = current.runs
+    .filter(run => !run.error && (selfOnly ? run.identity === 'maxxing' && (runId === undefined || run.id === runId) : true))
+    .flatMap(run => dayWork(run, window).verified.map(row => ({ run, row })));
+  return { title: selfOnly ? 'Maxxing changes today' : 'Verified changes today', parent, body: [
+    el('p', 'muted', `${window.label}. Each change landed and passed its own verification.`),
+    rows.length
+      ? el('ul', 'rows', '', rows.slice(0, 40).map(({ run, row }) => el('li', '', '', [link(`change:${run.id}:${row.id}`, projectHref(run, 'evidence', row.id), [
+        el('b', '', clip(row.goalId, 80)), el('span', '', `${clip(run.name, 40)} · ${row.commit ? clip(row.commit, 12) : 'commit unknown'}`),
+      ])])))
+      : el('p', 'muted', 'No verified changes are recorded for this day.'),
+  ] };
+}
+
 function todayPage(current: Status): Page {
   const { state, text } = shellState(current);
   const needs = current.triage.items.slice(0, triageVisible);
@@ -470,6 +596,7 @@ function todayPage(current: Status): Page {
       ])])))
       : el('p', 'muted', 'Nothing has landed yet.'),
     el('p', 'muted', `${plural(current.triage.landed, 'goal')} landed across ${plural(current.runs.length, 'project')}.`),
+    ...briefingNodes(current),
     ...learningSummaryNodes(current),
   ];
   return { title: 'Today', parent: null, body };
@@ -761,7 +888,7 @@ function renderShell(current: Status, route: string[]): void {
   const [tab, id] = route;
   const page = tab === 'projects' ? (id ? (route[2] === 'hills' ? hillPage(current, id, route[3]) : route[2] === 'goals' ? goalPage(current, id, route[3])
     : route[2] === 'evidence' ? evidencePage(current, id, route[3]) : projectPage(current, id)) : projectsPage(current))
-    : tab === 'history' ? (id === 'learning' ? learningPage(current) : id === 'capability' && route[2] ? capabilityPage(current, route[2]) : id ? historyEntry(current, id) : historyPage(current)) : todayPage(current);
+    : tab === 'history' ? (id === 'learning' ? learningPage(current) : id === 'today' ? todayChangesPage(current, route[2], route[3]) : id === 'capability' && route[2] ? capabilityPage(current, route[2]) : id ? historyEntry(current, id) : historyPage(current)) : todayPage(current);
   const title = el('h1', '', page.title);
   title.setAttribute('tabindex', '-1');
   title.setAttribute('data-key', 'title');

@@ -12,7 +12,7 @@ import { goalHash, targetGoalHash } from '../implementations/typescript/src/Maxx
 import { markdownContractHash } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
 import { createDashboard } from './http.ts';
 import type { Dashboard } from './http.ts';
-import { buildCapabilities, buildEvidence, buildLearning, buildPlanning, collectMission, collectStatus, phaseDurations } from './status.ts';
+import { buildCapabilities, buildEvidence, buildLearning, buildPlanning, collectMission, collectStatus, identityOf, phaseDurations } from './status.ts';
 import type { EngineEvent, Status, TargetRun } from './status.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -355,6 +355,76 @@ test('browser renders operator-visible text as text, not markup', async () => {
   const page = text(main);
   assert.ok(page.includes(payload));
   assert.ok(!tags(main).includes('img'));
+});
+
+test('unit: identity is Maxxing or other only when explicit, never by similar names', () => {
+  assert.equal(identityOf({ identity: 'maxxing' }), 'maxxing');
+  assert.equal(identityOf({ identity: 'other' }), 'other');
+  for (const value of ['maxxing-like', 'Maxxing', ' maxxing ', 'my-maxxing', '', 7, null, undefined, {}]) assert.equal(identityOf({ identity: value }), 'unknown');
+  assert.equal(identityOf({ target: { git: 'maxxing.git' } }), 'unknown');
+  assert.equal(identityOf(null), 'unknown');
+});
+
+test('browser: Today separates Maxxing work, judges each project and keeps quiet and unknown days honest', async () => {
+  const now = Date.now();
+  const midnight = new Date(new Date(now).getFullYear(), new Date(now).getMonth(), new Date(now).getDate()).getTime();
+  const row = (id: string, verification: string, landing: string, ts: number) => ({ id, goalId: id, ts, verification, landing, attempted: true, commit: 'abcdef123456' });
+  const base = (id: string, name: string, identity: string | undefined, extra: Record<string, unknown> = {}) => ({
+    id, name, identity, error: null, notices: [], landings: [], escalations: [], approvals: [], needsYou: [], goals: [],
+    engine: { state: 'idle', paused: null, draining: null, active: null, providers: [], events: [] },
+    stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [] },
+    evidence: { rows: [] }, ...extra,
+  });
+  const readiness = (kind: string, count = 1) => ({ readiness: [{ kind, count }], recommendation: { kind: 'none', reason: '' }, items: [] });
+  const runs = [
+    base('self', 'self-target', 'maxxing', {
+      evidence: { rows: [row('landed-self', 'verified', 'landed', midnight + 1000), row('failed-self', 'rejected', 'none', midnight + 2000), row('old', 'verified', 'landed', midnight - 86400000)] },
+      planning: { ...readiness('runnable'), items: [
+        { id: 'p1', origin: 'engine', disposition: 'admitted', direction: { state: 'advances', text: 'Advances hill six' }, flags: [], evidence: [] },
+        { id: 'p2', origin: 'human', disposition: 'queued', direction: { state: 'unknown', text: '' }, flags: [], evidence: [] },
+      ] },
+    }),
+    base('lookalike', 'maxxing-lookalike', 'unknown', { planning: readiness('needs-human', 2) }),
+    base('busy', 'busy-project', 'other', {
+      planning: { readiness: [{ kind: 'exhausted', count: 0 }], recommendation: { kind: 'supply-hills', reason: 'no hills are declared' }, items: [] },
+    }),
+    base('quiet', 'quiet-project', 'other', { planning: { readiness: [], recommendation: { kind: 'none', reason: '' }, items: [] } }),
+    base('blocked', 'blocked-project', 'other', { needsYou: [{ goalId: 'g' }], planning: readiness('runnable') }),
+    base('broken', 'broken-project', undefined, { error: 'Unavailable' }),
+  ];
+  const status = {
+    host: 'host', time: now, generatedAt: '', serverId: 'one', load: [0, 0, 0], landings: [],
+    repo: { branch: 'main', commit: 'abc', subject: 's', time: now, ahead: null, changes: 0 },
+    runs, triage: { engines: 6, activeEngines: 0, landed: 1, firstTryRate: null, needsYou: 1, items: [] },
+  };
+  const shell = bootShell('#/today', { current: status });
+  await shell.settle();
+  const main = shell.main;
+  const tags = shell.all().map(node => node.tag);
+  const hrefs = shell.all().map(node => node.getAttribute('href') ?? '');
+  const page = shell.text(main).replace(/\s+/g, ' ');
+  assert.match(page, /6 projects managed/);
+  assert.match(page, /At least 1 verified change/);
+  assert.match(page, /Maxxing improving itself/);
+  assert.match(page, /Proposed by Maxxing itself: 1\. Directed by a human: 1\./);
+  assert.match(page, /Admitted 1, attempted 2, verified and delivered 1 today/);
+  assert.match(page, /1 change failed verification today and did not land/);
+  assert.match(page, /Runnable work is queued/);
+  assert.match(page, /Admit or reject 2 held proposals/);
+  assert.match(page, /Direction gap: no hills are declared/);
+  assert.match(page, /Decide on 1 item/);
+  assert.match(page, /Quiet today/);
+  assert.match(page, /Identity unknown/);
+  assert.match(page, /could not be matched to Maxxing or to another project/);
+  assert.match(page, /Unavailable, so nothing can be judged/);
+  assert.ok(hrefs.includes('#/history/today/changes'));
+  assert.ok(hrefs.includes('#/history/today/projects'));
+  assert.ok(hrefs.includes('#/history/today/decisions'));
+  assert.ok(hrefs.some(href => /^#\/history\/today\/self\/[^/]+$/.test(href)));
+  assert.ok(!hrefs.includes('#/history/today/self'));
+  assert.ok(!tags.some(tag => tag === 'button' || tag === 'form' || tag === 'input'));
+  const selfSection = page.slice(page.indexOf('Maxxing improving itself'), page.indexOf('Other project work'));
+  assert.doesNotMatch(selfSection, /maxxing-lookalike|busy-project/);
 });
 
 test('unit: dashboard cards show hill progress and activity filters hide projects', async () => {
