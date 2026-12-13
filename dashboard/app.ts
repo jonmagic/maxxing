@@ -332,6 +332,7 @@ function shellRoute(): string[] | undefined {
     const detail = ['hills', 'goals', 'evidence'].includes(parts[2]) && parts[3] ? [parts[2], clip(parts[3], 200)] : [];
     return [tab, clip(parts[1], 200), ...detail];
   }
+  if (tab === 'history' && parts[0] === tab && parts[1] === 'capability' && parts[2]) return [tab, 'capability', clip(parts[2], 300)];
   return tab !== 'today' && parts[0] === tab && parts[1] ? [tab, clip(parts[1], 200)] : [tab];
 }
 
@@ -545,13 +546,84 @@ function evidencePage(current: Status, id: string, rowId: string): Page {
   ] };
 }
 
+let capabilityQuery = '';
+const stateLabels: Record<string, string> = {
+  verified: 'Currently verified', 'retained-unproven': 'Retained, no current proof', 'rolled-back': 'Rolled back', unknown: 'Unknown',
+};
+const capabilitiesOf = (current: Status) => current.runs.flatMap(run => (run.capabilities ?? []).map(capability => ({ run, capability })));
+
+// Only names and aliases are searched, so similar titles are never treated as the same capability.
+function capabilityMatches(current: Status, query: string) {
+  const needle = query.trim().toLowerCase().replace(/\s+/g, ' ');
+  return capabilitiesOf(current).filter(({ capability }) => needle === ''
+    || [capability.name, ...capability.aliases].some(candidate => candidate.toLowerCase().includes(needle)));
+}
+
+function capabilityRow({ run, capability }: ReturnType<typeof capabilitiesOf>[number]): HTMLElement {
+  return el('li', '', '', [link(`capability:${capability.key}`, `#/history/capability/${encodeURIComponent(capability.key)}`, [
+    el('p', 'row-text', '', [pill(capability.state, stateLabels[capability.state] ?? capability.state), el('b', '', clip(capability.name, 80))]),
+    el('span', '', capability.named ? 'Named capability' : 'Goal title (no capability name declared)'),
+    el('small', '', `${clip(run.name, 40)} · ${capability.everDelivered ? 'Ever delivered' : 'No delivery recorded'}`),
+  ])]);
+}
+
 function historyPage(current: Status): Page {
-  const body: Node[] = current.landings.length === 0
+  const input = el('input', 'search');
+  input.setAttribute('type', 'search');
+  input.setAttribute('data-key', 'search');
+  input.setAttribute('aria-label', 'Search capability names and aliases');
+  input.setAttribute('placeholder', 'Search capability names and aliases');
+  (input as HTMLInputElement).value = capabilityQuery;
+  keyed.set('search', input);
+  input.addEventListener('input', () => {
+    capabilityQuery = clip((input as HTMLInputElement).value, 80);
+    if (status) renderShell(status, ['history']);
+  });
+  const matches = capabilityMatches(current, capabilityQuery);
+  const incomplete = current.runs.some(run => run.error !== null || run.evidence?.truncated || (run.evidence?.unknowns.length ?? 0) > 0);
+  const results: Node[] = matches.length > 0
+    ? [el('ul', 'rows', '', matches.slice(0, 40).map(capabilityRow))]
+    : [el('p', 'muted', capabilityQuery.trim() === '' ? 'No capabilities are recorded.' : 'No capability name or alias matches.'),
+      ...(incomplete ? [el('p', 'muted', 'History is incomplete for some projects, so no match is not proof that a capability was never delivered.')] : [])];
+  const landings: Node[] = current.landings.length === 0
     ? [el('p', 'muted', 'Nothing has landed yet.')]
     : [el('ul', 'rows', '', current.landings.slice(0, 30).map(landing => el('li', '', '', [link(`landing:${landing.commit}`, `#/history/${encodeURIComponent(landing.commit)}`, [
       el('b', '', clip(landing.goal, 80)), el('span', '', clip(landing.subject)), el('small', '', `${landing.commit} · ${ago(landing.time, current.time)}`),
     ])])))];
-  return { title: 'History', parent: null, body };
+  return { title: 'History', parent: null, body: [
+    input, heading(`Capabilities (${matches.length})`), ...results, heading('Recent landings'), ...landings,
+  ] };
+}
+
+const roleLabels: Record<string, string> = {
+  'current-proof': 'Current landing with matching verification', 'current-landing': 'Current landing without verification',
+  'stale-proof': 'Verification for an older or reversed landing', 'rolled-back': 'Landing that was rolled back',
+};
+
+function capabilityPage(current: Status, key: string): Page {
+  const parent = { label: 'History', href: '#/history' };
+  const found = capabilitiesOf(current).find(({ capability }) => capability.key === key);
+  if (!found) return { title: 'Capability not found', parent, body: [el('p', 'muted', 'This capability is not in the latest update.')] };
+  const { run, capability } = found;
+  return { title: clip(capability.name, 80), parent, body: [
+    el('p', 'state', '', [pill(capability.state, stateLabels[capability.state] ?? capability.state), el('span', '', clip(capability.reason, 200))]),
+    el('p', 'muted', `Ever delivered: ${capability.everDelivered ? 'yes' : 'no record'}. Present-day proof is a separate claim.`),
+    el('p', 'muted', capability.named ? `Named capability in ${clip(run.name, 40)}.` : `Goal title shown as a fallback in ${clip(run.name, 40)}; no capability name is declared.`),
+    ...(capability.aliases.length ? [el('p', 'muted', `Also known as: ${capability.aliases.map(alias => clip(alias, 40)).join(', ')}`)] : []),
+    heading(`Goals (${capability.goals.length})`),
+    el('ul', 'rows', '', capability.goals.slice(0, 10).map(goal => el('li', '', '', [link(`goal:${goal.id}`, projectHref(run, 'goals', goal.id), [
+      el('b', '', clip(goal.id, 80)), el('span', '', clip(goal.title || 'Title unknown')),
+    ])]))),
+    heading(`Supporting rows (${capability.support.length})`),
+    capability.support.length
+      ? el('ul', 'rows', '', capability.support.slice(0, 12).map(item => el('li', '', '', [link(`support:${item.rowId}:${item.role}`, projectHref(run, 'evidence', item.rowId), [
+        el('b', '', roleLabels[item.role] ?? item.role),
+        el('span', '', `${item.commit ? `Commit ${clip(item.commit, 12)}` : 'Commit unknown'} · ${day(item.ts)}`),
+        ...(item.reversal ? [el('small', '', `Reversed by ${clip(item.reversal, 12)}`)] : []),
+      ])])))
+      : el('p', 'muted', 'No supporting rows are recorded. That is unknown, not absent.'),
+    ...capability.gaps.slice(0, 4).map(gap => el('p', 'muted', clip(gap))),
+  ] };
 }
 
 function historyEntry(current: Status, commit: string): Page {
@@ -573,7 +645,7 @@ function renderShell(current: Status, route: string[]): void {
   const [tab, id] = route;
   const page = tab === 'projects' ? (id ? (route[2] === 'hills' ? hillPage(current, id, route[3]) : route[2] === 'goals' ? goalPage(current, id, route[3])
     : route[2] === 'evidence' ? evidencePage(current, id, route[3]) : projectPage(current, id)) : projectsPage(current))
-    : tab === 'history' ? (id ? historyEntry(current, id) : historyPage(current)) : todayPage(current);
+    : tab === 'history' ? (id === 'capability' && route[2] ? capabilityPage(current, route[2]) : id ? historyEntry(current, id) : historyPage(current)) : todayPage(current);
   const title = el('h1', '', page.title);
   title.setAttribute('tabindex', '-1');
   title.setAttribute('data-key', 'title');

@@ -78,6 +78,7 @@ export type RunStatus = {
   approvals: PendingApproval[];
   mission: Mission;
   evidence: Evidence;
+  capabilities: Capability[];
   planning: Planning;
 };
 
@@ -92,6 +93,16 @@ export type EvidenceRow = {
   id: string; goalId: string; attemptId: string | null; contract: string | null; commit: string | null; ts: number | null;
   attempted: boolean; verification: 'verified' | 'rejected' | 'unknown'; landing: 'landed' | 'rolled-back' | 'none';
   current: boolean; records: EvidenceRecord[]; gaps: string[];
+};
+export type CapabilityState = 'verified' | 'retained-unproven' | 'rolled-back' | 'unknown';
+export type CapabilitySupport = {
+  rowId: string; goalId: string; role: 'current-proof' | 'current-landing' | 'stale-proof' | 'rolled-back';
+  commit: string | null; ts: number | null; reversal: string | null;
+};
+// A named capability is declared by a goal's explicit capability field; otherwise the goal title is only a labelled fallback.
+export type Capability = {
+  key: string; targetId: string; name: string; named: boolean; aliases: string[]; goals: { id: string; title: string }[];
+  everDelivered: boolean; state: CapabilityState; reason: string; support: CapabilitySupport[]; gaps: string[];
 };
 export type Evidence = {
   rows: EvidenceRow[]; counts: { attempted: number; verified: number; landed: number; rolledBack: number };
@@ -634,6 +645,59 @@ function landingRecords(landing: RawLanding): EvidenceRecord[] {
   return records;
 }
 
+export type CapabilityDeclaration = { goalId: string; title: string; name: string | null; aliases: string[] };
+
+// Present behavior needs a verified row whose landing is the current, unreversed one. Delivery, rollback and verification never prove each other.
+export function buildCapabilities(targetId: string, declarations: readonly CapabilityDeclaration[], evidence: Evidence): Capability[] {
+  const groups = new Map<string, CapabilityDeclaration[]>();
+  const seen = new Set(declarations.map(item => item.goalId));
+  const all = [...declarations, ...evidence.rows.filter(row => !seen.has(row.goalId) && seen.add(row.goalId))
+    .map((row): CapabilityDeclaration => ({ goalId: row.goalId, title: '', name: null, aliases: [] }))];
+  for (const item of all) {
+    const key = item.name === null ? `goal:${item.goalId}` : `name:${item.name.toLowerCase().replace(/\s+/g, ' ')}`;
+    groups.set(key, [...groups.get(key) ?? [], item]);
+  }
+  return [...groups.entries()].slice(0, listCap).map(([key, items]): Capability => {
+    const named = items[0].name !== null;
+    const ids = new Set(items.map(item => item.goalId));
+    const rows = evidence.rows.filter(row => ids.has(row.goalId));
+    const landed = rows.filter(row => row.landing !== 'none');
+    const live = rows.filter(row => row.landing === 'landed' && row.current);
+    const proof = live.filter(row => row.verification === 'verified');
+    const staleProof = rows.filter(row => row.verification === 'verified' && row.landing !== 'rolled-back' && !live.includes(row));
+    const gaps: string[] = [];
+    let state: CapabilityState;
+    let reason: string;
+    if (proof.length > 0) {
+      state = 'verified'; reason = 'A current landing has matching checks, independent review and fresh health.';
+    } else if (live.length > 0) {
+      state = 'retained-unproven';
+      reason = rows.some(row => row.verification === 'verified' && !live.includes(row)) ? 'Landed and retained, but the only verification belongs to an older or reversed landing.'
+        : 'Landed and retained, but no matching verification is recorded for the current landing.';
+    } else if (landed.some(row => row.landing === 'rolled-back') && !landed.some(row => row.landing === 'landed')) {
+      state = 'rolled-back'; reason = 'Every recorded landing was reversed.';
+    } else {
+      state = 'unknown';
+      reason = landed.length > 0 ? 'A landing exists but it is not confirmed as the current one.' : 'No landing is recorded; that is unknown, not absent.';
+    }
+    if (evidence.truncated) gaps.push('Event history is truncated; older delivery is unknown');
+    if (rows.some(row => row.gaps.length > 0) && state !== 'verified') gaps.push('Some rows have missing evidence');
+    const links = (list: EvidenceRow[], role: CapabilitySupport['role']) => list.map((row): CapabilitySupport => ({
+      rowId: row.id, goalId: row.goalId, role, commit: row.commit, ts: row.ts,
+      reversal: row.records.find(record => record.kind === 'reversal')?.commit ?? null,
+    }));
+    const support = [...links(proof, 'current-proof'), ...links(live.filter(row => !proof.includes(row)), 'current-landing'),
+      ...links(staleProof, 'stale-proof'), ...links(rows.filter(row => row.landing === 'rolled-back'), 'rolled-back')]
+      .filter((item, index, list) => list.findIndex(other => other.rowId === item.rowId && other.role === item.role) === index);
+    const name = named ? items[0].name! : items[0].title || items[0].goalId;
+    const aliases = [...new Set(items.flatMap(item => item.aliases))].slice(0, 8);
+    return {
+      key: `${targetId}:${key}`, targetId, name, named, aliases, goals: items.slice(0, 10).map(item => ({ id: item.goalId, title: item.title })),
+      everDelivered: landed.length > 0, state, reason, support: support.slice(0, 12), gaps,
+    };
+  });
+}
+
 function frictionSummary(stats: RunStats, active: ActiveAttempt | null, now: number): Friction {
   const rework = stats.firstTryKnown - stats.firstTry;
   return {
@@ -1102,10 +1166,16 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
   const planning = await Promise.all([readPlanningEvents(state), soft(join(state, 'proposals.json')), readPlanner(state)])
     .then(([planningEvents, proposals, planner]) => buildPlanning({ now, loaded, goals, proposals, events: planningEvents, planner, engine, mission }))
     .catch(emptyPlanning);
+  const evidence = buildEvidence(events, files.eventsTruncated, allLandings, landingOf);
+  const declarations = loaded.slice(0, goalFilesCap).map(({ goal }, index): CapabilityDeclaration => {
+    const declared = scrub(goal.capability, 80);
+    const aliases = Array.isArray(goal.aliases) ? goal.aliases.slice(0, 8).map(alias => scrub(alias, 64)).filter(alias => alias !== '') : [];
+    return { goalId: goals[index].id, title: goals[index].title, name: declared === '' ? null : declared, aliases };
+  });
   return {
     id, name, error: null, notices: skipped > 0 ? [`${skipped} goal ${skipped === 1 ? 'file was' : 'files were'} skipped`] : [],
     goals, landings: landings.slice(0, 12).map(publicLanding), engine, stats, friction: frictionSummary(stats, files.active, now), needsYou,
-    escalations: files.escalations, approvals, mission, evidence: buildEvidence(events, files.eventsTruncated, allLandings, landingOf), planning,
+    escalations: files.escalations, approvals, mission, evidence, capabilities: buildCapabilities(id, declarations, evidence), planning,
   };
 }
 
@@ -1143,7 +1213,7 @@ async function runStatus(target: TargetRun, id: string): Promise<RunStatus> {
     return {
       id, name, error: message, notices: [], goals: [], landings: [], engine: emptyEngine('error'),
       stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] }, friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [],
-      mission: emptyMission(id, Date.now()), evidence: emptyEvidence(), planning: emptyPlanning(),
+      mission: emptyMission(id, Date.now()), evidence: emptyEvidence(), capabilities: [], planning: emptyPlanning(),
     };
   }
 }
@@ -1182,7 +1252,7 @@ export async function collectStatus(repo: string, targets: readonly TargetRun[] 
   const runs = settled.map((result, index) => result.status === 'fulfilled' ? result.value : {
     id: ids[index], name: ids[index], error: 'Target status is unavailable', notices: [], goals: [], landings: [],
     engine: emptyEngine('error'), stats: { landed: 0, firstTry: 0, firstTryKnown: 0, firstTryRate: null, failures: [], phaseDurations: [] },
-    friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [], mission: emptyMission(ids[index], Date.now()), evidence: emptyEvidence(),
+    friction: { ...emptyFriction }, needsYou: [], escalations: [], approvals: [], mission: emptyMission(ids[index], Date.now()), evidence: emptyEvidence(), capabilities: [],
     planning: emptyPlanning(),
   });
   const now = Date.now();

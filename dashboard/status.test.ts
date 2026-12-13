@@ -12,7 +12,7 @@ import { goalHash, targetGoalHash } from '../implementations/typescript/src/Maxx
 import { markdownContractHash } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
 import { createDashboard } from './http.ts';
 import type { Dashboard } from './http.ts';
-import { buildEvidence, buildPlanning, collectMission, collectStatus, phaseDurations } from './status.ts';
+import { buildCapabilities, buildEvidence, buildPlanning, collectMission, collectStatus, phaseDurations } from './status.ts';
 import type { EngineEvent, Status, TargetRun } from './status.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -1069,4 +1069,79 @@ test('browser: DOM assertions for the phone shell are separate from the measured
       assert.ok(content >= 16 * textScale * 8, `${viewport}px at ${textScale * 100}% leaves room to wrap text`);
     }
   }
+});
+
+const decl = (goalId: string, title: string, name: string | null, aliases: string[] = []) => ({ goalId, title, name, aliases });
+
+test('unit: capabilities separate delivery from current proof across rollback, reintroduction and stale verification', () => {
+  const second = rawLanding(full2, 25);
+  const reversed = rawLanding(full1, 6, { commit: 'c'.repeat(40), time: 8 });
+
+  const again = buildEvidence([...verifiedRun('a1', 1, { commit: full1 }), ...verifiedRun('a2', 20, { commit: full2 })], false, [second, reversed], new Map([['g', second]]));
+  const [reintroduced] = buildCapabilities('p', [decl('g', 'Goal g', 'Search', ['Find'])], again);
+  assert.deepEqual([reintroduced.state, reintroduced.everDelivered, reintroduced.named], ['verified', true, true]);
+  assert.deepEqual(reintroduced.support.map(item => item.role).sort(), ['current-proof', 'rolled-back']);
+  assert.ok(reintroduced.support.every(item => again.rows.some(row => row.id === item.rowId)));
+  assert.equal(reintroduced.support.find(item => item.role === 'rolled-back')?.reversal, 'c'.repeat(12));
+
+  const gone = buildEvidence(verifiedRun('a1', 1, { commit: full1 }), false, [reversed], new Map());
+  const [rolledBack] = buildCapabilities('p', [decl('g', 'Goal g', 'Search')], gone);
+  assert.deepEqual([rolledBack.state, rolledBack.everDelivered], ['rolled-back', true]);
+
+  const firstKept = rawLanding(full1, 6);
+  const staleEvents = [...verifiedRun('a1', 1, { commit: full1 }), evt(20, 'attempt.started', 'a2'), evt(21, 'check.finished', 'a2', { outcome: 'passed' }), evt(24, 'goal.landed', 'a2', { commit: full2 })];
+  const stale = buildEvidence(staleEvents, false, [second, firstKept], new Map([['g', second]]));
+  const [retained] = buildCapabilities('p', [decl('g', 'Goal g', 'Search')], stale);
+  assert.equal(retained.state, 'retained-unproven');
+  assert.deepEqual(retained.support.map(item => item.role).sort(), ['current-landing', 'stale-proof']);
+});
+
+test('unit: capabilities never infer presence from an unrelated tip, missing data or similar titles, and keep projects apart', () => {
+  const other = { ...rawLanding(full2, 25), goal: 'h' };
+  const events = verifiedRun('a1', 20, { commit: full2 }).map(event => ({ ...event, goalId: 'h' }));
+  const evidence = buildEvidence(events, false, [other], new Map([['h', other]]));
+  const caps = buildCapabilities('p', [decl('g', 'Same title', 'Search'), decl('h', 'Same title', null), decl('i', 'Same title', null)], evidence);
+  const byGoal = new Map(caps.map(cap => [cap.goals[0].id, cap]));
+  assert.deepEqual([byGoal.get('g')?.state, byGoal.get('g')?.everDelivered, byGoal.get('g')?.support.length], ['unknown', false, 0]);
+  assert.deepEqual([byGoal.get('h')?.state, byGoal.get('h')?.named], ['verified', false]);
+  assert.equal(byGoal.get('i')?.state, 'unknown');
+  assert.equal(caps.length, 3);
+  const [elsewhere] = buildCapabilities('q', [decl('h', 'Same title', null)], buildEvidence([], false, [], new Map()));
+  assert.notEqual(elsewhere.key, byGoal.get('h')?.key);
+  assert.equal(elsewhere.state, 'unknown');
+});
+
+test('browser: history searches capability names and aliases and links results to supporting rows', async () => {
+  const cap = (key: string, name: string, extra: Record<string, unknown> = {}) => ({
+    key, targetId: 'alpha', name, named: true, aliases: [], goals: [{ id: 'g1', title: 'Same title' }], everDelivered: true, state: 'verified',
+    reason: 'Because.', support: [{ rowId: 'r1', goalId: 'g1', role: 'current-proof', commit: 'abc', ts: 0, reversal: null }], gaps: [], ...extra,
+  });
+  const status = previewStatus('active');
+  const runs = status.runs as Record<string, unknown>[];
+  runs[0].capabilities = [cap('alpha:name:search', 'Search', { aliases: ['Find'] })];
+  runs[1].capabilities = [cap('beta:goal:g1', 'Same title', { named: false, state: 'unknown', everDelivered: false, support: [] })];
+  runs[1].evidence = { rows: [], truncated: true, unknowns: [], counts: { attempted: 0, verified: 0, landed: 0, rolledBack: 0 } };
+  const shell = bootShell('#/history', { current: status });
+  await shell.settle();
+  assert.ok(shell.text(shell.main).includes('Currently verified'));
+  assert.ok(shell.text(shell.main).includes('no capability name declared'));
+  const search = (value: string) => {
+    const input = shell.find('search') as ShellNode & { value?: string };
+    input.value = value;
+    shell.document.activeElement = input;
+    input.listeners.get('input')![0]();
+  };
+  search('find');
+  assert.ok(shell.text(shell.main).includes('Search'));
+  assert.ok(!shell.text(shell.main).includes('Same title'));
+  assert.equal(shell.document.activeElement, shell.find('search'));
+  search('zzz');
+  assert.ok(shell.text(shell.main).includes('No capability name or alias matches'));
+  assert.ok(shell.text(shell.main).includes('not proof'));
+  await shell.go('#/history/capability/alpha%3Aname%3Asearch');
+  assert.ok(shell.text(shell.main).includes('Current landing with matching verification'));
+  assert.equal(shell.find('support:r1:current-proof')?.getAttribute('href'), '#/projects/alpha/evidence/r1');
+  await shell.go('#/history/capability/missing');
+  assert.ok(shell.text(shell.main).includes('Capability not found'));
+  assert.ok(!shell.all().some(node => node.tag === 'img'));
 });
