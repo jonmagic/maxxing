@@ -7,6 +7,7 @@ import {
 } from './native_loop.ts';
 import { planPrompt, type ProposedGoal } from './native_planner.ts';
 import type { PassRecord } from './native_planner_pass.ts';
+import { computeSteeringHash, parseSteeringConfig } from './native_steering.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
 
@@ -50,6 +51,33 @@ export async function validateLoopPlannerFixture(): Promise<void> {
   const pair = JSON.stringify({ goals: [first, second] });
   const empty = JSON.stringify({ goals: [], reason: ' Nothing timely ' });
   const reviewer = { provider: 'copilot', model: 'fixture-reviewer', effort: 'medium' } as const;
+  const steeringState = new Map<string, unknown>();
+  let plannerCalls = 0;
+  const pass = (now: number, hills: string, constraints = 'Original constraints') => runLoop([], {
+    readLanded: () => new Set(),
+    runGoal: () => assert.fail('Dispatched a proposal from earlier steering'),
+    reportFailure(_id, error) { throw error; },
+  }, {
+    objective, reviewer, manifestGoals: [],
+    steering: {
+      root: '/fixture', configFound: true, config: parseSteeringConfig({}), protectedPaths: [],
+      hills: { path: 'hills.md', text: hills, truncated: false },
+      constraints: { path: 'constraints.md', text: constraints, truncated: false },
+      steeringHash: computeSteeringHash({ hills, constraints }),
+    },
+    readTip: () => 'a'.repeat(40), readObjective: () => objective, now: () => now,
+    readFailures: () => null, readState: file => steeringState.get(file), writeState: (file, value) => { steeringState.set(file, value); },
+    readTree: () => ({ paths: first.editableFiles, sizes: new Map(first.editableFiles.map(path => [path, 100])) }),
+    async infer() { plannerCalls++; return empty; },
+  });
+  for (let i = 0; i < 3; i++) await pass(i * 600_000, 'First hill');
+  assert.equal((await pass(1_800_000, 'First hill')).line, 'plan skipped: empty-pass-limit');
+  assert.equal((await pass(1_800_000, 'Second hill')).line, 'planned none:  Nothing timely ');
+  assert.equal(plannerCalls, 4);
+  steeringState.set('proposals.json', [proposal('previous-direction', [])]);
+  assert.equal((await pass(1_800_001, 'Second hill', 'Revised constraints')).line, 'plan skipped: cooldown');
+  assert.deepEqual(steeringState.get('proposals.json'), [needsHuman(proposal('previous-direction', []))]);
+  assert.equal(plannerCalls, 4);
   const view = {
     ambitionHash: createHash('sha256').update(Buffer.from(objective, 'utf8')).digest('hex'),
     landingTip: 'a'.repeat(40),

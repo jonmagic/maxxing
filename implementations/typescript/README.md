@@ -99,6 +99,8 @@ The loop checks operator requests again after Git history inspection. An explici
 
 `plan.finished` carries the planning attempt ID, including on failure. Its successful categories distinguish `empty` from `proposed`; a proposal is not yet an admission. `plan.skipped` records a cooldown, empty-pass limit, pending escalations or pending retry without creating an attempt. `plan.failed` reports a preparation failure before inference. Neither needs a billing entry. Older journals can contain unlinked completions; the scorecard leaves billing unknown when it cannot match them to a single planner attempt.
 
+After three planning passes without runnable admissions, the planner stops proposing work for that Git tip and direction. A new tip or a change to the objective, ambition, hills or constraints lets it reconsider after the normal cooldown. Saved proposals from an earlier direction require human review. Changing direction does not reset provider allowances or change previously admitted contracts.
+
 ### Verified progress per dollar
 
 Run `story BARE_REPO STATE --scorecard FILE --format json` against a TypeScript event journal. In the scorecard, group commits by independently useful outcome, not by patch count. The operator judges which changes belong together and whether they deliver the behavior. Use full commit hashes and a UTC interval including `from` but excluding `until`. The following example uses synthetic identifiers and prices.

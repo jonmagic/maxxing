@@ -255,7 +255,13 @@ function decideProposalAdmission(
   };
 }
 
-const hashObjective = (objective: string) => createHash('sha256').update(objective).digest('hex');
+function hashObjective(objective: string, steering?: Steering): string {
+  // Preserve the original pass identity for manifests without steering documents.
+  const hash = createHash('sha256');
+  if (steering?.ambition || steering?.hills || steering?.constraints) hash.update(steering.steeringHash).update('\0');
+  return hash.update(objective).digest('hex');
+}
+
 const plannerCooldownMs = 10 * 60 * 1000;
 
 export async function watchRepository(run: (signal: AbortSignal) => Promise<number>, state?: string): Promise<number> {
@@ -337,7 +343,7 @@ async function runPlan(
   }, sizes));
   const after = {
     landingTip: await planner.readTip(),
-    ambitionHash: hashObjective(planner.readObjective() ?? ''),
+    ambitionHash: hashObjective(planner.readObjective() ?? '', planner.steering),
   };
   let outcome = settlePass(before, after, raw, known, target
     ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope) : undefined);
@@ -475,9 +481,9 @@ export async function runLoop(
       if (planner === undefined || landingTip === undefined) throw new Error('Planner is not configured');
       const saved = readList(planner.readState('proposals.json'), 'proposals.json');
       const last = readPassRecord(planner.readState('planner.json'));
-      const before = { ambitionHash: hashObjective(planner.objective), landingTip };
+      const before = { ambitionHash: hashObjective(planner.objective, planner.steering), landingTip };
       const currentObjective = planner.readObjective();
-      const current = currentObjective !== undefined && last?.ambitionHash === hashObjective(currentObjective) &&
+      const current = currentObjective !== undefined && last?.ambitionHash === hashObjective(currentObjective, planner.steering) &&
         last.landingTip === landingTip;
       let tree: Promise<PlannerTree> | undefined;
       const readTree = () => tree ??= Promise.resolve(planner.readTree(planner.target ? { tree: landingTip, prefix: '.' } : plannerTreeRequest(landingTip)))
