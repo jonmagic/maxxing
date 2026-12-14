@@ -175,7 +175,7 @@ function readChecks(value: unknown): Goal['checks'] {
 function readGoal(
   value: unknown, existingIds: ReadonlySet<string>, requireEditable: boolean,
   sourcePaths: readonly string[] | undefined, allowLegacy: boolean, earlier?: string, target?: TargetPlannerScope,
-  hillIds?: readonly string[],
+  hillIds?: readonly string[], landed?: ReadonlySet<string>,
 ): ProposedGoal {
   if (!object(value)) invalid();
   // Only a missing own member counts as omitted; a non-enumerable one (as on a returned legacy proposal) is validated.
@@ -188,10 +188,10 @@ function readGoal(
   if ((!present && !allowLegacy) || !hasFields(value, named ? [...fields, 'hill'] : fields)) invalid();
   const { id, title, acceptance, nonGoals, dependsOn, whyNow, editableFiles, contextFiles, checks } = value;
   if (typeof id !== 'string' || id.length > 128 || !idPattern.test(id) ||
-      existingIds.has(id) || id === earlier || !nonblank(title) || !nonblank(acceptance) ||
+      existingIds.has(id) || landed?.has(id) || id === earlier || !nonblank(title) || !nonblank(acceptance) ||
       !nonblank(whyNow) || !array(nonGoals) || !nonGoals.every(nonblank) ||
       !array(dependsOn) || !dependsOn.every((dep): dep is string =>
-        typeof dep === 'string' && (!requireEditable || existingIds.has(dep) || dep === earlier)) ||
+        typeof dep === 'string' && (!requireEditable || existingIds.has(dep) || dep === earlier || landed?.has(dep) === true)) ||
       !array(editableFiles) || editableFiles.length < 1 || editableFiles.length > 4 ||
       !editableFiles.every((file): file is string =>
         typeof file === 'string' && (!requireEditable || (target
@@ -254,9 +254,9 @@ export function proposalsForHumanReview(
 }
 
 export function targetProposal(value: unknown, existingIds: ReadonlySet<string>, paths: readonly string[], target: TargetPlannerScope,
-  hillIds?: readonly string[]): ProposedGoal | undefined {
+  hillIds?: readonly string[], landed?: ReadonlySet<string>): ProposedGoal | undefined {
   try {
-    return readGoal(value, existingIds, true, paths, false, undefined, target, hillIds);
+    return readGoal(value, existingIds, true, paths, false, undefined, target, hillIds, landed);
   } catch (error) {
     if (!invalidReply(error)) throw error;
     return undefined;
@@ -264,14 +264,14 @@ export function targetProposal(value: unknown, existingIds: ReadonlySet<string>,
 }
 
 export function planTargetProposals(raw: string, ids: ReadonlySet<string>, paths: readonly string[], target: TargetPlannerScope,
-  hillIds?: readonly string[]): PlanResult {
-  return readProposals(raw, ids, true, paths, false, target, hillIds);
+  hillIds?: readonly string[], landed?: ReadonlySet<string>): PlanResult {
+  return readProposals(raw, ids, true, paths, false, target, hillIds, landed);
 }
 
 function readProposals(
   raw: string, existingIds: ReadonlySet<string>, requireEditable: boolean,
   sourcePaths: readonly string[] | undefined, allowLegacy: boolean, target?: TargetPlannerScope,
-  hillIds?: readonly string[],
+  hillIds?: readonly string[], landed?: ReadonlySet<string>,
 ): PlanResult {
   if (typeof raw !== 'string') invalid();
   let value: unknown;
@@ -289,9 +289,9 @@ function readProposals(
     return { goals: [], reason };
   }
   if (goals.length > 2 || !hasFields(value, ['goals'])) invalid();
-  const first = readGoal(goals[0], existingIds, requireEditable, sourcePaths, allowLegacy, undefined, target, hillIds);
+  const first = readGoal(goals[0], existingIds, requireEditable, sourcePaths, allowLegacy, undefined, target, hillIds, landed);
   return goals.length === 1 ? { goals: [first] }
-    : { goals: [first, readGoal(goals[1], existingIds, requireEditable, sourcePaths, allowLegacy, first.id, target, hillIds)] };
+    : { goals: [first, readGoal(goals[1], existingIds, requireEditable, sourcePaths, allowLegacy, first.id, target, hillIds, landed)] };
 }
 
 export function validatePlannerFixture(): void {

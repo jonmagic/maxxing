@@ -7,6 +7,7 @@ import { openEngineEvents } from './native_events.ts';
 import { canRepairCandidate, classifyFailure, EngineFailure, failureSignature, goalAttempts, isCounted,
   nextStrategy, openFailureHistory, oscillates, strategyInstruction, type AttemptRecord } from './native_failures.ts';
 import { runLoop } from './native_loop.ts';
+import { targetProposal } from './native_planner.ts';
 import { buildTriagePrompt, canRunTriage, parseTriageReply } from './native_triage.ts';
 import { detectLandedReversal, validateAllowReversalGlobs, type LandedCommitSnapshot } from './native_reversal.ts';
 
@@ -117,6 +118,43 @@ function validateReviewerEval(): void {
   assert.match(formatEvalReport(flawed), /MISMATCH reject-fenced/);
 }
 
+async function validateLandedOnlyDependency(): Promise<void> {
+  const tip = 'b'.repeat(40);
+  const state = new Map<string, unknown>();
+  const landed = new Set(['seed', 'landed-only']);
+  const dispatched: string[] = [];
+  const goal = { id: 'after-landing', hill: 'fixture-hill', title: 'After', acceptance: 'Pass', nonGoals: [], dependsOn: ['landed-only'],
+    whyNow: 'Needed', editableFiles: ['file'], contextFiles: [], checks: [] };
+  let reply: unknown = { goals: [goal] };
+  const io = {
+    objective: 'Fixture', reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'low' } as const,
+    manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: true, hillIds: ['fixture-hill'] },
+    readTip: () => tip, readObjective: () => 'Fixture', readTree: () => ({ paths: ['file'], sizes: new Map([['file', 1]]) }),
+    async infer(): Promise<string> { return assert.fail('Used patch inference'); },
+    async planInWorkspace() {
+      const out = JSON.stringify(reply);
+      reply = { goals: [], reason: 'Nothing further' };
+      return out;
+    },
+    now: () => Date.UTC(2026, 0, 1), readFailures: () => '{}',
+    readState: (file: string) => state.get(file), writeState: (file: string, value: unknown) => { state.set(file, structuredClone(value)); },
+  };
+  await runLoop([{ id: 'seed', dependsOn: [] }], {
+    readLanded: () => landed, runGoal(id) { dispatched.push(id); landed.add(id); }, reportFailure(_id, error) { throw error; },
+  }, io as never);
+  assert.deepEqual(dispatched, ['after-landing']);
+  assert.deepEqual((state.get('admitted.json') as { id: string }[]).map(item => item.id), ['after-landing']);
+
+  // Unknown dependencies and ID collisions with landed goals are still rejected.
+  const scope = () => true;
+  const known = new Set(['seed']);
+  const paths = ['file'];
+  assert.ok(targetProposal(goal, known, paths, scope, ['fixture-hill'], new Set(['landed-only'])));
+  assert.equal(targetProposal(goal, known, paths, scope, ['fixture-hill']), undefined);
+  assert.equal(targetProposal({ ...goal, dependsOn: ['missing'] }, known, paths, scope, ['fixture-hill'], new Set(['landed-only'])), undefined);
+  assert.equal(targetProposal({ ...goal, id: 'landed-only', dependsOn: [] }, known, paths, scope, ['fixture-hill'], new Set(['landed-only'])), undefined);
+}
+
 async function validateProposalProvenance(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'maxxing-provenance-'));
   try {
@@ -190,6 +228,7 @@ async function validateProposalProvenance(): Promise<void> {
 
 export async function validateResilienceFixture(): Promise<void> {
   await validateProposalProvenance();
+  await validateLandedOnlyDependency();
   validateReversalGuard();
   validateTriage();
   validateReviewerEval();

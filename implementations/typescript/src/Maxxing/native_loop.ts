@@ -124,7 +124,8 @@ function readRegressionChecks(value: unknown): GoalContract['checks'] {
   }))).goals[0].checks;
 }
 
-export function splitLoopManifest(input: unknown) {
+// Only the first `checked` goals must depend on listed goals; later admitted goals may depend on landed-only IDs.
+export function splitLoopManifest(input: unknown, checked = Infinity) {
   if (!isRecord(input) || !Array.isArray(input.goals)) {
     throw new Error('Loop manifest requires a goals array');
   }
@@ -156,7 +157,7 @@ export function splitLoopManifest(input: unknown) {
     return goal;
   });
   const ids = new Set(goals.map(goal => goal.id));
-  for (const goal of goals) {
+  for (const goal of goals.slice(0, checked)) {
     for (const dependency of goal.dependsOn) {
       if (!ids.has(dependency)) throw new Error(`Unknown dependency ${dependency} for ${goal.id}`);
     }
@@ -176,12 +177,18 @@ export function singleGoalManifest(queue: { goals: readonly Fields[] }, id: stri
 export function loopSnapshot(
   goals: readonly Goal[], landed: ReadonlySet<string>, parked: ReadonlySet<string>, objective?: string,
 ): Snapshot {
-  const tasks = reconcile(goals.map(goal => ({
-    ...goal,
-    state: goal.dependsOn.length ? 'waiting' : 'ready',
-    rounds: 0,
-    maxRounds: 1,
-  })), landed);
+  const ids = new Set(goals.map(goal => goal.id));
+  const tasks = reconcile(goals.map(goal => {
+    // A dependency that landed without being scheduled is already satisfied.
+    const dependsOn = goal.dependsOn.filter(id => ids.has(id) || !landed.has(id));
+    return {
+      ...goal,
+      dependsOn,
+      state: dependsOn.length ? 'waiting' : 'ready',
+      rounds: 0,
+      maxRounds: 1,
+    };
+  }), landed);
   for (const task of tasks) {
     if (task.state !== 'landed' && parked.has(task.id)) task.state = 'parked';
   }
@@ -347,7 +354,7 @@ async function runPlan(
     ambitionHash: hashObjective(planner.readObjective() ?? '', planner.steering),
   };
   let outcome = settlePass(before, after, raw, known, target
-    ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope, target.hillIds) : undefined);
+    ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope, target.hillIds, landed) : undefined);
   if (!target && outcome.kind === 'invalid') {
     const reviewable = proposalsForHumanReview(raw, known) ?? proposalsForHumanReview(raw, known, paths);
     if (reviewable && reviewable.goals.length !== 0) outcome = { kind: 'proposed', goals: reviewable.goals };
@@ -399,7 +406,7 @@ export async function runLoop(
     io.reportFailure(id, error);
   }
   const stored = [...readList(state?.readState('admitted.json'), 'admitted.json')];
-  const restored = splitLoopManifest({ goals: [...goals, ...stored] });
+  const restored = splitLoopManifest({ goals: [...goals, ...stored] }, goals.length);
   const scheduled = restored.goals;
   const known = new Set(scheduled.map(goal => goal.id));
   if (known.size !== scheduled.length) throw new Error('Duplicate loop goal ID');
@@ -453,7 +460,7 @@ export async function runLoop(
       let bounded: ProposedGoal | undefined;
       if (record && !(typeof entryId === 'string' && reserved.has(entryId))) {
         bounded = planner.target
-          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope, planner.target.hillIds)
+          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope, planner.target.hillIds, landed)
           : Object.hasOwn(entry, 'contextFiles') ? boundedProposal(entry, known, (await readTree()).paths) : boundedProposal(entry, known);
       }
       const proposal = bounded && !hasInvalidExpectedOutput(bounded.checks) ? bounded : undefined;
