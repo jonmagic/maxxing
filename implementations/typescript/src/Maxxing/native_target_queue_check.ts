@@ -403,7 +403,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
     assert.deepEqual(calls, [
       ...prefix, ...(scenario === 'land' ? ['pin', `trailers:${earlier.id}`] : []),
       'pin', `trailers:${goal.id}`, 'paths', 'blob:src/file.txt', 'blob:notes.txt', 'reserve', 'attempt-1',
-      ...(scenario === 'fallback' ? ['builder:openai', 'builder-reply.txt', 'fallback', 'attempt-2'] : []),
+      ...(scenario === 'fallback' ? ['builder:openai', 'builder-reply.txt', 'fallback', 'attempt-2', 'fallback.json'] : []),
       ...(repairs ? [
         'builder:copilot', 'stage', 'pin-stage', 'checkout', 'temp', 'checks', 'gate.json',
         ...(scenario === 'repair-review' ? ['diff', 'candidate.diff', 'reviewer', 'review.json'] : []),
@@ -421,9 +421,11 @@ export async function validateTargetQueueFixture(): Promise<void> {
     const rejectedReceipts = scenario === 'fallback' ? ['builder-reply.txt'] :
       scenario === 'repair-check' ? ['gate.json'] :
       scenario === 'repair-review' ? ['gate.json', 'candidate.diff', 'review.json'] : [];
-    assert.equal(receipts.size, rejectedReceipts.length + Number(reachedChecks) + Number(reachedDiff) + Number(reachedReview) + Number(reachedHealth));
+    assert.equal(receipts.size, rejectedReceipts.length + Number(scenario === 'fallback') + Number(reachedChecks) + Number(reachedDiff) + Number(reachedReview) + Number(reachedHealth));
     for (const name of rejectedReceipts) assert.ok(receipts.has(`attempt-1/${name}`));
     if (scenario === 'fallback') {
+      assert.deepEqual(JSON.parse(receipt('fallback.json')),
+        { fromProvider: 'openai', toProvider: 'copilot', reason: 'rejected-reply' });
       assert.equal(receipts.get('attempt-1/builder-reply.txt')?.toString('utf8'),
         '{"edits":[{"path":"notes.txt","old":"context","new":"wrong"}]}');
     }

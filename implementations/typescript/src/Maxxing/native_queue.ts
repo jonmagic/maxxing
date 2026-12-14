@@ -227,17 +227,24 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
   retrying: boolean, prompt: string | (() => string), verifyEntry: () => void, parseEdits: (raw: string) => Edits,
   infer = runInference, diagnose = (message: string) => console.error(message),
   attempts?: ReturnType<typeof goalAttempts>): Promise<{ attempt: Attempt; edits: Edits }> {
+  let fallback: { fromProvider: string; reason: 'cooldown' | 'inference-failure' | 'rejected-reply' } | undefined;
   async function begin(route: Parameters<typeof infer>[0]) {
     const attempt = await state.newAttempt();
     identifier(attempt.id);
     verifyEntry();
     attempts?.begin(attempt.id, attempts.strategy(), route);
+    if (fallback && route === queue.copilotBuilder) {
+      const receipt = { fromProvider: fallback.fromProvider, toProvider: route.provider, reason: fallback.reason };
+      try { await attempt.write('fallback.json', Buffer.from(JSON.stringify(receipt))); }
+      catch (writeError) { diagnose(`Could not save fallback receipt for ${attempt.id}: ${String(writeError)}`); }
+    }
     return attempt;
   }
   async function build(route: Parameters<typeof infer>[0], label?: string) {
     if (state.connectivity && label) {
       try { state.connectivity.assertAvailable(route); } catch (error) {
         if (classifyFailure(error) !== 'provider-outage') throw error;
+        fallback = { fromProvider: route.provider, reason: 'cooldown' };
         diagnose(`${label} is cooling down; switching to Copilot`);
         return;
       }
@@ -251,6 +258,7 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
     } catch (error) {
       if (!label) throw error;
       attempts?.fail(error);
+      fallback = { fromProvider: route.provider, reason: 'inference-failure' };
       diagnose(`${label} inference failed; switching to a fresh Copilot attempt`);
       return;
     }
@@ -262,6 +270,7 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
           `Builder reply rejected before checks: ${error.message}`, error) : error;
       if (!label) throw failure;
       attempts?.fail(failure);
+      fallback = { fromProvider: route.provider, reason: 'rejected-reply' };
       diagnose(`${label} proposal failed contract validation; switching to a fresh Copilot attempt`);
     }
   }
@@ -269,6 +278,7 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
   try { state.connectivity?.assertAvailable(queue.openAiBuilder); } catch (error) {
     if (classifyFailure(error) !== 'provider-outage') throw error;
     openAiAvailable = false;
+    if (!retrying) fallback = { fromProvider: queue.openAiBuilder.provider, reason: 'cooldown' };
   }
   let result;
   if (!retrying && openAiAvailable && await state.reserve(queue.openAiCallsPerDay)) {
