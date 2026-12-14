@@ -104,6 +104,8 @@ export async function validateTargetQueueFixture(): Promise<void> {
       '{"accept":true,"reason":"fixture approval"}';
     let branch = base;
     let attempts = 0;
+    const observed = scenario === 'land' || scenario === 'fallback';
+    const usageEvents: { kind: string; inference?: unknown }[] = [];
     let scratchCount = 0;
     let pins = 0;
     function outputs(phase: 'checks' | 'health', i: number) {
@@ -156,7 +158,11 @@ export async function validateTargetQueueFixture(): Promise<void> {
               receipts.set(`${id}/${name}`, data);
             } };
           },
-        });
+          ...(observed && { events: {
+            emit() {},
+            begin: () => ({ phase() {}, close() {}, emit: (event: { kind: string }) => { if (event.kind === 'inference.usage') usageEvents.push(event); } }),
+          } }),
+        } as never);
       },
       async pin(store, allowed) {
         calls.push('pin');
@@ -289,7 +295,8 @@ export async function validateTargetQueueFixture(): Promise<void> {
         calls.push('temp');
         assert.equal(path, `/fixture-snapshot-${scratchCount}/tmp`);
       },
-      async infer(route, prompt) {
+      async infer(route, prompt, observe) {
+        observe?.({ latencyMs: 9, usage: { inputTokens: 11, cachedInputTokens: 3, outputTokens: 5 } });
         if (route === copilotReviewer) {
           calls.push('reviewer');
           const evidence = {
@@ -363,7 +370,11 @@ export async function validateTargetQueueFixture(): Promise<void> {
           return { command, termination: 'exit', code: fail && i === 1 ? 7 : 0, stdout, stderr };
         });
       },
-    }, interrupted ? { control: {
+    }, observed ? { control: {
+      boundary: () => ({ stop: undefined, dismissed: new Set<string>(), retries: new Set<string>() }),
+      retry: () => undefined,
+      async approve() { assert.fail('Unexpected approval'); },
+    } } : interrupted ? { control: {
       boundary() {
         const prepared = calls.includes(`trailers:${goal.id}`);
         return {
@@ -448,6 +459,17 @@ export async function validateTargetQueueFixture(): Promise<void> {
     }
     if (reachedDiff) assert.deepEqual(receipts.get(`attempt-${attempts}/candidate.diff`), diff);
     if (reachedReview) assert.equal(receipt('review.json'), rawReview);
+    if (observed) {
+      const usage = { inputTokens: 11, cachedInputTokens: 3, outputTokens: 5 };
+      const call = (r: { provider: string; model: string }, fallback?: object) =>
+        ({ kind: 'inference.usage', summary: `Inference call: ${r.provider}/${r.model}`,
+          inference: { provider: r.provider, model: r.model, latencyMs: 9, usage, ...(fallback && { fallback }) } });
+      assert.deepEqual(usageEvents, scenario === 'land' ? [call(openAiBuilder), call(copilotReviewer)] : [
+        call(openAiBuilder),
+        call(copilotBuilder, { fromProvider: 'openai', fromModel: 'openai-builder', toProvider: 'copilot', toModel: 'copilot-builder', reason: 'rejected-reply' }),
+        call(copilotReviewer),
+      ]);
+    }
   }
 
   const targetOriginals = new Map([['src/file.txt', Buffer.from('line before\n')]]);

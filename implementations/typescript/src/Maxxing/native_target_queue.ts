@@ -544,7 +544,11 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         requireThat(Buffer.byteLength(request) <= reviewRequestLimit, 'Review evidence exceeds the reviewer limit');
         attempts.current()?.phase('reviewing', queue.copilotReviewer);
         const verdict = await reviewWithRetry(request, async (prompt, receipt) => {
-          const raw = await infer(queue.copilotReviewer, prompt);
+          const route = queue.copilotReviewer;
+          const raw = await infer(route, prompt, ({ latencyMs, usage }) => {
+            attempts.current()?.emit({ kind: 'inference.usage', summary: `Inference call: ${route.provider}/${route.model}`,
+              inference: { provider: route.provider, model: route.model, latencyMs, usage } });
+          });
           await attempt.write(receipt, Buffer.from(raw));
           return raw;
         }, steps.verdict, steps.report);
