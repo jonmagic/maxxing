@@ -230,6 +230,29 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.equal(landed.size, workspace ? 4 : 0);
     assert.equal((state.get('proposals.json') as unknown[]).length, workspace ? 0 : 3);
   }
+  {
+    const state = new Map<string, unknown>();
+    const landed = new Set<string>();
+    let treeReads = 0;
+    await runLoop([], {
+      readLanded: () => landed,
+      runGoal(id) { landed.add(id); },
+      reportFailure(_id, error) { throw error; },
+    }, {
+      objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
+      readTip: () => view.landingTip, readObjective: () => objective,
+      readTree() {
+        treeReads++;
+        return { paths: [readOnly], sizes: new Map([[readOnly, 100]]) };
+      },
+      infer: async () => JSON.stringify({ goals: ['batch-a', 'batch-b', 'batch-c'].map(id =>
+        ({ ...first, id, dependsOn: [], editableFiles: [readOnly], contextFiles: [], checks: [] })) }),
+      now: () => wake, readFailures: () => null, readState: file => state.get(file),
+      writeState(file, value) { state.set(file, value); },
+    });
+    assert.deepEqual([...landed].sort(), ['batch-a', 'batch-b', 'batch-c']);
+    assert.equal(treeReads, 1, 'target proposal admission reads the planner tree once for the batch');
+  }
   const cases: {
     name: string;
     last?: PassRecord;
