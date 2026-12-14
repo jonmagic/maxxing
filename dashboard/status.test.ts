@@ -13,7 +13,7 @@ import { goalHash, targetGoalHash } from '../implementations/typescript/src/Maxx
 import { markdownContractHash } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
 import { createDashboard } from './http.ts';
 import type { Dashboard } from './http.ts';
-import { buildCapabilities, buildEvidence, buildLearning, buildPlanning, collectMission, collectStatus, identityOf, phaseDurations } from './status.ts';
+import { buildCapabilities, buildEvidence, buildLearning, buildPlanning, collectMission, collectStatus, identityOf, phaseDurations, readEvents, summarizeInference } from './status.ts';
 import type { EngineEvent, Status, TargetRun } from './status.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -503,6 +503,35 @@ test('unit: phase durations aggregate count avg max and total per phase', () => 
     { phase: 'building', count: 2, avgMs: 700, maxMs: 1000, totalMs: 1400 },
     { phase: 'checking', count: 2, avgMs: 150, maxMs: 200, totalMs: 300 },
   ]);
+});
+
+test('unit: inference usage events are summarized with unknown tokens and malformed payloads are ignored', async () => {
+  const state = mkdtempSync(join(tmpdir(), 'maxxing-usage-'));
+  const row = (inference: unknown, kind = 'inference.usage') =>
+    JSON.stringify({ version: 1, ts: new Date().toISOString(), kind, summary: 'Inference call', inference });
+  const usage = (inputTokens: number | null, outputTokens: number | null) => ({ inputTokens, cachedInputTokens: null, outputTokens });
+  writeFileSync(join(state, 'events.jsonl'), [
+    row({ provider: 'codex', model: 'sol', latencyMs: 120, usage: usage(10, 5) }),
+    row({ provider: 'claude', model: 'opus', latencyMs: 80.4, usage: usage(null, 7),
+      fallback: { fromProvider: 'codex', fromModel: 'sol', toProvider: 'claude', toModel: 'opus', reason: 'quota' } }),
+    row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: usage(-1, 5) }),
+    row({ provider: 'bad provider!', model: 'sol', latencyMs: 1, usage: usage(1, 1) }),
+    row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: 'nope' }),
+    row(null),
+    '{"kind":"inference.usage","inference":',
+  ].join('\n') + '\n');
+  try {
+    assert.deepEqual(summarizeInference(await readEvents(state)), {
+      calls: 2, tokensKnown: 1, tokensUnknown: 1, fallbacks: 1, inputTokens: 10, outputTokens: 12,
+      recent: [
+        { provider: 'codex', model: 'sol', latencyMs: 120, inputTokens: 10, cachedInputTokens: null, outputTokens: 5, fallback: null },
+        { provider: 'claude', model: 'opus', latencyMs: 80, inputTokens: null, cachedInputTokens: null, outputTokens: 7,
+          fallback: { fromProvider: 'codex', fromModel: 'sol', toProvider: 'claude', toModel: 'opus', reason: 'quota' } },
+      ],
+    });
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
 });
 
 test('unit: dashboard cards show first-try rework and top friction as text only', async () => {

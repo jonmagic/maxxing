@@ -27,6 +27,16 @@ export type EngineEvent = {
   ts: number; kind: string; goalId: string | null; attemptId: string | null; strategy: string | null;
   outcome: string | null; category: string | null; firstTry: boolean | null; commit: string | null; summary: string;
   contractHash?: string | null;
+  inference?: InferenceCall | null;
+};
+// A null count means the provider did not report it.
+export type InferenceCall = {
+  provider: string; model: string; latencyMs: number; inputTokens: number | null; cachedInputTokens: number | null;
+  outputTokens: number | null; fallback: { fromProvider: string; fromModel: string; toProvider: string; toModel: string; reason: string } | null;
+};
+export type InferenceUsageSummary = {
+  calls: number; tokensKnown: number; tokensUnknown: number; fallbacks: number; inputTokens: number; outputTokens: number;
+  recent: InferenceCall[];
 };
 export type ProviderHealth = {
   name: string; status: 'ok' | 'degraded' | 'down'; consecutiveFailures: number; backoffUntil: number | null;
@@ -55,6 +65,7 @@ export type PhaseDuration = { phase: PhaseName; count: number; avgMs: number | n
 export type RunStats = {
   landed: number; firstTry: number; firstTryKnown: number; firstTryRate: number | null; failures: { category: string; count: number }[];
   phaseDurations: PhaseDuration[];
+  inferenceUsage?: InferenceUsageSummary;
 };
 
 export type Friction = {
@@ -304,6 +315,48 @@ async function readTail(path: string): Promise<{ lines: string[]; truncated: boo
   }
 }
 
+const inferenceName = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$/;
+
+// Returns undefined for any malformed payload so one bad event cannot distort the summary.
+function parseInference(value: unknown): InferenceCall | undefined {
+  const object = (item: unknown): Json | undefined =>
+    item !== null && typeof item === 'object' && !Array.isArray(item) ? item as Json : undefined;
+  const name = (item: unknown) => typeof item === 'string' && inferenceName.test(item) ? item : undefined;
+  const tokens = (item: unknown) => item === null ? null : typeof item === 'number' && Number.isSafeInteger(item) && item >= 0 ? item : undefined;
+  const input = object(value);
+  const usage = object(input?.usage);
+  if (!input || !usage) return undefined;
+  const provider = name(input.provider);
+  const model = name(input.model);
+  const inputTokens = tokens(usage.inputTokens);
+  const cachedInputTokens = tokens(usage.cachedInputTokens);
+  const outputTokens = tokens(usage.outputTokens);
+  const latency = input.latencyMs;
+  if (!provider || !model || inputTokens === undefined || cachedInputTokens === undefined || outputTokens === undefined ||
+      typeof latency !== 'number' || !Number.isFinite(latency) || latency < 0) return undefined;
+  let fallback: InferenceCall['fallback'] = null;
+  if (input.fallback !== undefined) {
+    const raw = object(input.fallback);
+    const parts = raw && [raw.fromProvider, raw.fromModel, raw.toProvider, raw.toModel, raw.reason].map(name);
+    if (!raw || !parts || parts.some(part => part === undefined)) return undefined;
+    const [fromProvider, fromModel, toProvider, toModel, reason] = parts as string[];
+    fallback = { fromProvider, fromModel, toProvider, toModel, reason };
+  }
+  return { provider, model, latencyMs: Math.round(latency), inputTokens, cachedInputTokens, outputTokens, fallback };
+}
+
+export function summarizeInference(events: readonly EngineEvent[]): InferenceUsageSummary {
+  const calls = events.flatMap(event => event.kind === 'inference.usage' && event.inference ? [event.inference] : []);
+  const complete = calls.filter(call => call.inputTokens !== null && call.outputTokens !== null).length;
+  return {
+    calls: calls.length, tokensKnown: complete, tokensUnknown: calls.length - complete,
+    fallbacks: calls.filter(call => call.fallback !== null).length,
+    inputTokens: calls.reduce((sum, call) => sum + (call.inputTokens ?? 0), 0),
+    outputTokens: calls.reduce((sum, call) => sum + (call.outputTokens ?? 0), 0),
+    recent: calls.slice(-5),
+  };
+}
+
 function parseEvent(line: string): EngineEvent | undefined {
   let value: Json;
   try { value = record(JSON.parse(line)); } catch { return undefined; }
@@ -318,6 +371,7 @@ function parseEvent(line: string): EngineEvent | undefined {
     firstTry: typeof value.firstTry === 'boolean' ? value.firstTry : null,
     commit: /^[a-f0-9]{7,64}$/.test(commit) ? commit : null, summary: scrub(value.summary),
     contractHash: /^[a-f0-9]{64}$/.test(text(value.contractHash)) ? text(value.contractHash) : null,
+    inference: kind === 'inference.usage' ? parseInference(value.inference) ?? null : null,
   };
 }
 
@@ -565,6 +619,7 @@ function summarize(events: EngineEvent[], goals: GoalStatus[], landed: number): 
     landed, firstTry, firstTryKnown: known.length, firstTryRate: known.length ? firstTry / known.length : null,
     failures: [...counts].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([category, total]) => ({ category, count: total })),
     phaseDurations: phaseDurations(events),
+    inferenceUsage: summarizeInference(events),
   };
 }
 

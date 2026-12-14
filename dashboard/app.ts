@@ -267,6 +267,21 @@ function phaseSummary(run: RunStatus): HTMLElement {
   return el('div', '', '', [el('h3', '', 'Phase durations'), ...body]);
 }
 
+function inferenceSummary(run: RunStatus): HTMLElement {
+  const usage = run.stats.inferenceUsage;
+  const body = usage && usage.calls > 0
+    ? [
+      el('p', 'muted inference-usage', `${usage.calls} recent call${usage.calls === 1 ? '' : 's'}, ${usage.fallbacks} fallback${usage.fallbacks === 1 ? '' : 's'}`),
+      el('p', 'muted inference-usage', usage.tokensUnknown === 0
+        ? `Tokens known for all ${usage.calls} calls: ${usage.inputTokens} in, ${usage.outputTokens} out`
+        : `Tokens known for ${usage.tokensKnown} of ${usage.calls} calls; unknown for ${usage.tokensUnknown}. Totals so far (lower bound): ${usage.inputTokens} in, ${usage.outputTokens} out`),
+      ...usage.recent.map(call => el('p', 'muted inference-call',
+        `${call.provider}/${call.model}: ${formatMs(call.latencyMs)}, in ${call.inputTokens ?? 'unknown'}, cached ${call.cachedInputTokens ?? 'unknown'}, out ${call.outputTokens ?? 'unknown'}${call.fallback ? `, fallback from ${call.fallback.fromProvider}/${call.fallback.fromModel} (${call.fallback.reason})` : ''}`)),
+    ]
+    : [el('p', 'muted inference-usage', 'No inference usage recorded yet; token usage is unknown.')];
+  return el('div', '', '', [el('h3', '', 'Inference usage'), ...body]);
+}
+
 function formatMs(value: number | null): string {
   if (value === null) return 'n/a';
   return value >= 1000 ? `${(value / 1000).toFixed(1)}s` : `${value}ms`;
@@ -298,6 +313,7 @@ function runCard(run: RunStatus, time: number): HTMLElement {
     hillProgress(run),
     ...frictionSummary(run),
     phaseSummary(run),
+    inferenceSummary(run),
     el('div', '', '', [el('h3', '', 'Now & next'), nowAndNext(run)]),
     el('div', '', '', [el('h3', '', 'Recent ships'), ships(run, time)]),
     el('div', '', '', [el('h3', '', 'Velocity & friction'), friction(run)]),
