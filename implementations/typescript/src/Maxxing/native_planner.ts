@@ -198,13 +198,15 @@ function readGoal(
       !editableFiles.every((file): file is string =>
         typeof file === 'string' && (!requireEditable || (target
           ? sourcePaths?.includes(file) && target(file) : isEditableSourcePath('typescript', file)))) ||
-      new Set(editableFiles).size !== editableFiles.length) invalid();
+      new Set(editableFiles.map(file => file.toLowerCase())).size !== editableFiles.length) invalid();
   const files = present ? contextFiles : [];
   if (!array(files) || files.length > 3) invalid();
   const context: string[] = [];
+  const folded = new Set(editableFiles.map(file => file.toLowerCase()));
   for (const file of files) {
     if (typeof file !== 'string' || !sourcePaths?.includes(file) || !(target ? target(file) : isContextSourcePath(file)) ||
-        editableFiles.includes(file) || context.includes(file)) invalid();
+        folded.has(file.toLowerCase())) invalid();
+    folded.add(file.toLowerCase());
     context.push(file);
   }
   if (target && (!array(checks) || checks.length !== 0)) invalid();
@@ -352,6 +354,16 @@ export function validatePlannerFixture(): void {
     { ...targetGoal, contextFiles: ['protected.md'] },
   ]) {
     assert.throws(() => planTargetProposals(targetReply(goal), new Set(), targetPaths, scope), /Invalid planner reply/);
+  }
+  const aliasPaths = ['README.md', 'readme.md'];
+  const aliasScope = (path: string) => aliasPaths.includes(path);
+  for (const goal of [
+    { ...targetGoal, editableFiles: ['README.md', 'readme.md'] },
+    { ...targetGoal, editableFiles: ['README.md'], contextFiles: ['readme.md'] },
+    { ...targetGoal, editableFiles: ['readme.md'], contextFiles: ['README.md'] },
+  ]) {
+    assert.throws(() => planTargetProposals(targetReply(goal), new Set(), aliasPaths, aliasScope), /Invalid planner reply/);
+    assert.equal(targetProposal(goal, new Set(), aliasPaths, aliasScope), undefined);
   }
   assert.deepEqual(Object.keys(decoded),
     ['instruction', 'objective', 'existingIds', 'recentLandings', 'friction', 'sourcePaths', 'exampleChecks']);
