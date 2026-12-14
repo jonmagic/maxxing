@@ -485,11 +485,12 @@ export async function validateTargetQueueFixture(): Promise<void> {
     branch: 'main', editable: ['src/**'], protected: [], checks: [['check-one']], health: [['health-one']],
     landing: 'local', builderMode: 'workspace',
   }));
-  for (const [name, reserved, claude, openAiDown, expected] of [
-    ['reserved', true, false, false, ['openai', 'copilot']],
-    ['fallback', false, false, false, ['copilot', 'copilot']],
-    ['reserved-claude-retry', true, true, false, ['openai', 'claude']],
-    ['outage', true, false, true, ['copilot', 'copilot']],
+  for (const [name, reserved, claude, openAiDown, expected, inferenceFails] of [
+    ['reserved', true, false, false, ['openai', 'copilot'], false],
+    ['fallback', false, false, false, ['copilot', 'copilot'], false],
+    ['reserved-claude-retry', true, true, false, ['openai', 'claude'], false],
+    ['outage', true, false, true, ['copilot', 'copilot'], false],
+    ['inference-failure', true, false, false, ['openai', 'copilot'], true],
   ] as const) {
     const log: string[] = [];
     const settings = parseTargetSettings(workspaceSettingsBytes);
@@ -528,6 +529,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
       async workspaceEdits(options) {
         routes.push(options.route.provider);
         assert.equal(options.route, [openAiBuilder, claudeBuilder, copilotBuilder].find(route => route.provider === options.route.provider));
+        if (inferenceFails && routes.length === 1) throw new Error('Native inference failed: openai');
         return [];
       },
       async stage(_store, _settings, _edits) {
@@ -546,6 +548,13 @@ export async function validateTargetQueueFixture(): Promise<void> {
     for (const { inference } of workspaceUsage) {
       assert.deepEqual(boundInferenceUsage(inference), { ...inference, latencyMs: Math.round(inference.latencyMs) }, name);
     }
+    // Cooldown on the first attempt and a Copilot retry after an inference failure carry metadata; other runs omit it.
+    const receiptTo = (reason: string) => ({
+      fromProvider: 'openai', fromModel: openAiBuilder.model, toProvider: 'copilot', toModel: copilotBuilder.model, reason,
+    });
+    assert.deepEqual(workspaceUsage.map(event => (event.inference as { fallback?: object }).fallback),
+      expected.map((_, index) => openAiDown && index === 0 ? receiptTo('cooldown')
+        : inferenceFails && index === 1 ? receiptTo('inference-failure') : undefined), name);
     assert.deepEqual(log.filter(entry => entry === 'reserve'), openAiDown ? [] : ['reserve'], name);
     assert.deepEqual(log.filter(entry => entry.startsWith('call:')), expected.map(provider => `call:${provider}`), name);
   }
