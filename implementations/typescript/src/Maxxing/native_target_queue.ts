@@ -489,6 +489,8 @@ export async function runTargetQueue(repository: string, statePath: string, mani
           else if (retrying && queue.claudeBuilder && available(queue.claudeBuilder)) route = queue.claudeBuilder;
           if (route === queue.copilotBuilder) state.connectivity?.assertAvailable(route);
           const launch = async (route: Route, fallback: ReturnType<typeof fallbackReceipt> | undefined) => {
+          const reason = fallback ? `fallback-after-${fallback.reason}` : route === queue.openAiBuilder ? 'first-attempt-openai-reservation' :
+            route === queue.claudeBuilder ? 'retry-claude-route' : retrying ? 'retry-copilot-route' : 'first-attempt-copilot-route';
           const repairTree = repair?.repairTree(attempts.previous());
           const attempt = await state.newAttempt();
           requireThat(/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(attempt.id), 'Invalid attempt trailer identifier');
@@ -503,7 +505,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
               // The workspace builder reports no token counts, so they stay unreported (null).
               attempts.current()?.emit({ kind: 'inference.usage', summary: `Inference call: ${route.provider}/${route.model}`,
                 inference: { provider: route.provider, model: route.model, latencyMs: Math.round(performance.now() - started),
-                  usage: { inputTokens: null, cachedInputTokens: null, outputTokens: null }, ...(fallback && { fallback }) } });
+                  usage: { inputTokens: null, cachedInputTokens: null, outputTokens: null }, reason, ...(fallback && { fallback }) } });
             }
           };
           const buildWorkspace = () => steps.scratch(store, stateDir, root => steps.workspaceEdits({
@@ -569,7 +571,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
           const route = queue.copilotReviewer;
           const raw = await infer(route, prompt, ({ latencyMs, usage }) => {
             attempts.current()?.emit({ kind: 'inference.usage', summary: `Inference call: ${route.provider}/${route.model}`,
-              inference: { provider: route.provider, model: route.model, latencyMs, usage } });
+              inference: { provider: route.provider, model: route.model, latencyMs, usage, reason: 'independent-review' } });
           });
           await attempt.write(receipt, Buffer.from(raw));
           return raw;

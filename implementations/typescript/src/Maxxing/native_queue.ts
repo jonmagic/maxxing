@@ -260,9 +260,11 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
     const attempt = await begin(route);
     const request = typeof prompt === 'string' ? prompt : prompt();
     const emitted = fallback && route === queue.copilotBuilder ? fallbackReceipt(fallback.from, route, fallback.reason) : undefined;
+    const reason = emitted ? `fallback-after-${emitted.reason}` : route === queue.openAiBuilder ? 'first-attempt-openai-reservation' :
+      route === queue.claudeBuilder ? 'retry-claude-route' : retrying ? 'retry-copilot-route' : 'first-attempt-copilot-route';
     const observe = ({ latencyMs, usage }: { latencyMs: number; usage: TokenUsage }) => {
       attempts?.current()?.emit({ kind: 'inference.usage', summary: `Inference call: ${route.provider}/${route.model}`,
-        inference: { provider: route.provider, model: route.model, latencyMs, usage, ...(emitted && { fallback: emitted }) } });
+        inference: { provider: route.provider, model: route.model, latencyMs, usage, reason, ...(emitted && { fallback: emitted }) } });
     };
     let raw: string;
     try {
@@ -732,10 +734,10 @@ export async function validateQueueFixture(): Promise<void> {
   }, () => {}, usageAttempts);
   assert.equal(usageEvents.length, 2);
   assert.deepEqual(usageEvents[0].inference, { provider: 'openai', model: builders.openai.model, latencyMs: 7,
-    usage: { inputTokens: null, cachedInputTokens: null, outputTokens: null } });
+    usage: { inputTokens: null, cachedInputTokens: null, outputTokens: null }, reason: 'first-attempt-openai-reservation' });
   assert.equal(usageEvents[1].kind, 'inference.usage');
   assert.deepEqual(usageEvents[1].inference, { provider: 'copilot', model: builders.copilot.model, latencyMs: 12, usage,
-    fallback: { fromProvider: 'openai', fromModel: builders.openai.model, toProvider: 'copilot', toModel: builders.copilot.model, reason: 'inference-failure' } });
+    reason: 'fallback-after-inference-failure', fallback: { fromProvider: 'openai', fromModel: builders.openai.model, toProvider: 'copilot', toModel: builders.copilot.model, reason: 'inference-failure' } });
   const validUsage = usageEvents[1].inference;
   assert.deepEqual(boundInferenceUsage(validUsage), validUsage);
   for (const bad of [undefined, { ...validUsage, usage: undefined }, { ...validUsage, usage: { inputTokens: 1, cachedInputTokens: 0 } },

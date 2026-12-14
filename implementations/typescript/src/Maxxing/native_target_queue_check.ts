@@ -463,13 +463,13 @@ export async function validateTargetQueueFixture(): Promise<void> {
     if (reachedReview) assert.equal(receipt('review.json'), rawReview);
     if (observed) {
       const usage = { inputTokens: 11, cachedInputTokens: 3, outputTokens: 5 };
-      const call = (r: { provider: string; model: string }, fallback?: object) =>
+      const call = (r: { provider: string; model: string }, reason: string, fallback?: object) =>
         ({ kind: 'inference.usage', summary: `Inference call: ${r.provider}/${r.model}`,
-          inference: { provider: r.provider, model: r.model, latencyMs: 9, usage, ...(fallback && { fallback }) } });
-      assert.deepEqual(usageEvents, scenario === 'land' ? [call(openAiBuilder), call(copilotReviewer)] : [
-        call(openAiBuilder),
-        call(copilotBuilder, { fromProvider: 'openai', fromModel: 'openai-builder', toProvider: 'copilot', toModel: 'copilot-builder', reason: 'rejected-reply' }),
-        call(copilotReviewer),
+          inference: { provider: r.provider, model: r.model, latencyMs: 9, usage, reason, ...(fallback && { fallback }) } });
+      assert.deepEqual(usageEvents, scenario === 'land' ? [call(openAiBuilder, 'first-attempt-openai-reservation'), call(copilotReviewer, 'independent-review')] : [
+        call(openAiBuilder, 'first-attempt-openai-reservation'),
+        call(copilotBuilder, 'fallback-after-rejected-reply', { fromProvider: 'openai', fromModel: 'openai-builder', toProvider: 'copilot', toModel: 'copilot-builder', reason: 'rejected-reply' }),
+        call(copilotReviewer, 'independent-review'),
       ]);
     }
   }
@@ -485,19 +485,19 @@ export async function validateTargetQueueFixture(): Promise<void> {
     branch: 'main', editable: ['src/**'], protected: [], checks: [['check-one']], health: [['health-one']],
     landing: 'local', builderMode: 'workspace',
   }));
-  for (const [name, reserved, claude, openAiDown, expected, inferenceFails] of [
-    ['reserved', true, false, false, ['openai', 'copilot'], false],
-    ['fallback', false, false, false, ['copilot', 'copilot'], false],
-    ['reserved-claude-retry', true, true, false, ['openai', 'claude'], false],
-    ['outage', true, false, true, ['copilot', 'copilot'], false],
-    ['inference-failure', true, false, false, ['openai', 'copilot'], true],
+  for (const [name, reserved, claude, openAiDown, expected, inferenceFails, reasons] of [
+    ['reserved', true, false, false, ['openai', 'copilot'], false, ['first-attempt-openai-reservation', 'retry-copilot-route']],
+    ['fallback', false, false, false, ['copilot', 'copilot'], false, ['first-attempt-copilot-route', 'retry-copilot-route']],
+    ['reserved-claude-retry', true, true, false, ['openai', 'claude'], false, ['first-attempt-openai-reservation', 'retry-claude-route']],
+    ['outage', true, false, true, ['copilot', 'copilot'], false, ['fallback-after-cooldown', 'retry-copilot-route']],
+    ['inference-failure', true, false, false, ['openai', 'copilot'], true, ['first-attempt-openai-reservation', 'fallback-after-inference-failure']],
   ] as const) {
     const log: string[] = [];
     const settings = parseTargetSettings(workspaceSettingsBytes);
     const queue = { goals: [goal], openAiCallsPerDay: 2, retryFailedCandidate: true, openAiBuilder, copilotBuilder, copilotReviewer,
       ...(claude && { claudeBuilder }) };
     const routes: string[] = [];
-    const workspaceUsage: { inference: { provider: string; model: string; latencyMs: number; usage: object } }[] = [];
+    const workspaceUsage: { inference: { provider: string; model: string; latencyMs: number; usage: object; reason?: string } }[] = [];
     let attempt = 0;
     await assert.rejects(() => runTargetQueue('bare', 'state', 'manifest', 'settings', {
       read: () => workspaceSettingsBytes,
@@ -545,6 +545,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
     const routeOf = (provider: string) => [openAiBuilder, claudeBuilder, copilotBuilder].find(route => route.provider === provider)!;
     assert.deepEqual(workspaceUsage.map(event => [event.inference.provider, event.inference.model]),
       expected.map(provider => [provider, routeOf(provider).model]), name);
+    assert.deepEqual(workspaceUsage.map(event => event.inference.reason), reasons, name);
     for (const { inference } of workspaceUsage) {
       assert.deepEqual(boundInferenceUsage(inference), { ...inference, latencyMs: Math.round(inference.latencyMs) }, name);
     }

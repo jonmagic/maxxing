@@ -20,6 +20,7 @@ export type EventKind = 'engine.started' | 'engine.paused' | 'engine.resumed' | 
 export type InferenceUsageEvent = Readonly<{
   provider: string; model: string; latencyMs: number;
   usage: Readonly<{ inputTokens: number | null; cachedInputTokens: number | null; outputTokens: number | null; reasoningTokens?: number | null }>;
+  reason?: string;
   fallback?: Readonly<{ fromProvider: string; fromModel: string; toProvider: string; toModel: string; reason: string }>;
 }>;
 export type ProposalProvenance = Readonly<{
@@ -85,6 +86,7 @@ export function boundInferenceUsage(value: unknown): InferenceUsageEvent {
   if (typeof input.latencyMs !== 'number' || !Number.isFinite(input.latencyMs) || input.latencyMs < 0) throw new Error('Invalid inference usage event');
   const result = {
     provider: text(input.provider), model: text(input.model), latencyMs: Math.round(input.latencyMs),
+    ...(input.reason === undefined ? {} : { reason: text(input.reason) }),
     usage: { inputTokens: count(usage.inputTokens), cachedInputTokens: count(usage.cachedInputTokens), outputTokens: count(usage.outputTokens),
       ...(usage.reasoningTokens === undefined ? {} : { reasoningTokens: count(usage.reasoningTokens) }) },
   };
