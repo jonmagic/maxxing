@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { goalAttempts } from './native_failures.ts';
+import { boundInferenceUsage } from './native_events.ts';
 import { parseTargetSettings } from './native_target.ts';
 import { parseTargetGoal } from './native_target_manifest.ts';
 import type { TargetGoal } from './native_target_manifest.ts';
@@ -495,6 +496,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
     const queue = { goals: [goal], openAiCallsPerDay: 2, retryFailedCandidate: true, openAiBuilder, copilotBuilder, copilotReviewer,
       ...(claude && { claudeBuilder }) };
     const routes: string[] = [];
+    const workspaceUsage: { inference: { provider: string; model: string; latencyMs: number; usage: object } }[] = [];
     let attempt = 0;
     await assert.rejects(() => runTargetQueue('bare', 'state', 'manifest', 'settings', {
       read: () => workspaceSettingsBytes,
@@ -505,6 +507,10 @@ export async function validateTargetQueueFixture(): Promise<void> {
         await use({
           reserve(limit: number) { log.push('reserve'); assert.equal(limit, 2); return reserved; },
           newAttempt() { return { id: `attempt-${++attempt}`, write() {} }; },
+          events: {
+            emit() {},
+            begin: () => ({ phase() {}, close() {}, emit: (event: { kind: string }) => { if (event.kind === 'inference.usage') workspaceUsage.push(event as never); } }),
+          },
           connectivity: {
             assertAvailable(route: { provider: string }) {
               log.push(`available:${route.provider}`);
@@ -528,8 +534,18 @@ export async function validateTargetQueueFixture(): Promise<void> {
         if (attempt === 2) throw new Error('stop after the retry');
         return { tree: base, diff: Buffer.alloc(0) };
       },
-    }), /stop after the retry/, name);
+    }, { control: {
+      boundary: () => ({ stop: undefined, dismissed: new Set<string>(), retries: new Set<string>() }),
+      retry: () => undefined,
+      async approve() { assert.fail('Unexpected approval'); },
+    } } as never), /stop after the retry/, name);
     assert.deepEqual(routes, expected, name);
+    const routeOf = (provider: string) => [openAiBuilder, claudeBuilder, copilotBuilder].find(route => route.provider === provider)!;
+    assert.deepEqual(workspaceUsage.map(event => [event.inference.provider, event.inference.model]),
+      expected.map(provider => [provider, routeOf(provider).model]), name);
+    for (const { inference } of workspaceUsage) {
+      assert.deepEqual(boundInferenceUsage(inference), { ...inference, latencyMs: Math.round(inference.latencyMs) }, name);
+    }
     assert.deepEqual(log.filter(entry => entry === 'reserve'), openAiDown ? [] : ['reserve'], name);
     assert.deepEqual(log.filter(entry => entry.startsWith('call:')), expected.map(provider => `call:${provider}`), name);
   }
