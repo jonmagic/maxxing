@@ -215,10 +215,15 @@ export function goalAttempts(state: AttemptState, goalId: string, contractHash: 
     diagnostic: () => diagnostic,
     begin(id: string, strategy: Strategy, route: { provider: string; model: string }) {
       if (active) throw new Error('Previous attempt is still active');
-      active = { id, strategy, events: state.events?.begin({
-        goalId, contractHash, baseCommit, attemptId: id, attemptNumber: ++number,
+      const sink = state.events as { begin?: unknown } | null | undefined;
+      const attemptNumber = ++number;
+      const started = typeof sink?.begin === 'function' ? state.events!.begin({
+        goalId, contractHash, baseCommit, attemptId: id, attemptNumber,
         strategy, phase: 'preparing', ...route,
-      }) };
+      }) : undefined;
+      const shape = started as unknown as Record<string, unknown> | null | undefined;
+      const valid = ['phase', 'emit', 'close'].every(key => typeof shape?.[key] === 'function');
+      active = { id, strategy, events: valid ? started : undefined };
       active.events?.phase('building');
     },
     current: () => active?.events,

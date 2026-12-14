@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { goalAttempts } from './native_failures.ts';
 import { parseTargetSettings } from './native_target.ts';
 import type { TargetGoal } from './native_target_manifest.ts';
 import { checkoutTargetTree, runTargetQueue, targetEdits } from './native_target_queue.ts';
@@ -533,5 +534,17 @@ export async function validateTargetQueueFixture(): Promise<void> {
       scratch: async (_store, _state, use) => use('/workspace-scratch'),
     }), /stop after malformed events/);
     assert.ok(reached);
+  }
+
+  const route = { provider: 'p', model: 'm' };
+  const malformedSinks = [{}, { begin: 'bad' }, { begin() {} }, { begin: () => ({ phase() {}, emit() {} }) },
+    { begin: () => 'bad' }, { begin: () => ({ phase() {}, emit() {}, close: 1 }) }];
+  for (const events of malformedSinks) {
+    for (const finish of ['fail', 'succeed'] as const) {
+      const attempts = goalAttempts({ events } as never, 'goal', 'hash', base);
+      attempts.begin('attempt-1', 'direct', route);
+      if (finish === 'fail') attempts.fail(new Error('boom'));
+      else attempts.succeed(base);
+    }
   }
 }
