@@ -526,10 +526,13 @@ export async function validateTargetQueueFixture(): Promise<void> {
           async regularPaths() { return ['src/file.txt', 'notes.txt']; } } as never;
       },
       scratch: async (_store, _state, use) => use('/workspace-scratch'),
+      workspaceBuilder: async () => {
+        if (inferenceFails && routes.length === 1) throw new Error('Native inference failed: openai');
+      },
       async workspaceEdits(options) {
         routes.push(options.route.provider);
         assert.equal(options.route, [openAiBuilder, claudeBuilder, copilotBuilder].find(route => route.provider === options.route.provider));
-        if (inferenceFails && routes.length === 1) throw new Error('Native inference failed: openai');
+        await options.builder!('/workspace-scratch/workspace', '/workspace-scratch/session', options.prompt, options.route);
         return [];
       },
       async stage(_store, _settings, _edits) {
@@ -558,6 +561,44 @@ export async function validateTargetQueueFixture(): Promise<void> {
         : inferenceFails && index === 1 ? receiptTo('inference-failure') : undefined), name);
     assert.deepEqual(log.filter(entry => entry === 'reserve'), openAiDown ? [] : ['reserve'], name);
     assert.deepEqual(log.filter(entry => entry.startsWith('call:')), expected.map(provider => `call:${provider}`), name);
+  }
+
+  {
+    // A local setup failure before workspaceEdits executes is not a provider call.
+    const settings = parseTargetSettings(workspaceSettingsBytes);
+    const queue = { goals: [goal], openAiCallsPerDay: 2, retryFailedCandidate: false, openAiBuilder, copilotBuilder, copilotReviewer };
+    const usage: string[] = [];
+    let editsCalled = 0;
+    let attempt = 0;
+    await assert.rejects(() => runTargetQueue('bare', 'state', 'manifest', 'settings', {
+      read: () => workspaceSettingsBytes,
+      parseSettings: () => settings,
+      parseQueue: () => queue,
+      storage: () => ({ store: '/bare', stateDir: '/state' }),
+      async state(_directory, use) {
+        await use({
+          reserve() { return true; },
+          newAttempt() { return { id: `attempt-${++attempt}`, write() {} }; },
+          events: {
+            emit() {},
+            begin: () => ({ phase() {}, close() {}, emit: (event: { kind: string }) => { if (event.kind === 'inference.usage') usage.push(event.kind); } }),
+          },
+        } as never);
+      },
+      async pin() {
+        return { commit: base, tree: base, async completed() { return false; },
+          async regularPaths() { return ['src/file.txt', 'notes.txt']; } } as never;
+      },
+      scratch: async () => { throw new Error('scratch setup failed'); },
+      async workspaceEdits() { editsCalled++; return []; },
+    }, { control: {
+      boundary: () => ({ stop: undefined, dismissed: new Set<string>(), retries: new Set<string>() }),
+      retry: () => undefined,
+      async approve() { assert.fail('Unexpected approval'); },
+    } } as never), /scratch setup failed/);
+    assert.equal(editsCalled, 0);
+    assert.equal(attempt, 2);
+    assert.deepEqual(usage, []);
   }
 
   for (const events of [{}, { emit() {} }, 'bad', 1]) {
