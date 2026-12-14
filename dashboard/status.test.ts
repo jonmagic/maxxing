@@ -509,11 +509,16 @@ test('unit: inference usage events are summarized with unknown tokens and malfor
   const state = mkdtempSync(join(tmpdir(), 'maxxing-usage-'));
   const row = (inference: unknown, kind = 'inference.usage') =>
     JSON.stringify({ version: 1, ts: new Date().toISOString(), kind, summary: 'Inference call', inference });
-  const usage = (inputTokens: number | null, outputTokens: number | null) => ({ inputTokens, cachedInputTokens: null, outputTokens });
+  const usage = (inputTokens: number | null, outputTokens: number | null, extra: Record<string, unknown> = {}) =>
+    ({ inputTokens, cachedInputTokens: null, outputTokens, ...extra });
   writeFileSync(join(state, 'events.jsonl'), [
     row({ provider: 'codex', model: 'sol', latencyMs: 120, usage: usage(10, 5) }),
     row({ provider: 'claude', model: 'opus', latencyMs: 80.4, usage: usage(null, 7),
       fallback: { fromProvider: 'codex', fromModel: 'sol', toProvider: 'claude', toModel: 'opus', reason: 'quota' } }),
+    row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: usage(1, 1, { reasoningTokens: -1 }) }),
+    row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: usage(1, 1, { reasoningTokens: '3' }) }),
+    row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: usage(1, 1, { reasoningTokens: 1.5 }) }),
+    row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: usage(1, 1, { reasoningTokens: 4, cachedInputTokens: 2 }) }),
     row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: usage(-1, 5) }),
     row({ provider: 'bad provider!', model: 'sol', latencyMs: 1, usage: usage(1, 1) }),
     row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: 'nope' }),
@@ -522,11 +527,12 @@ test('unit: inference usage events are summarized with unknown tokens and malfor
   ].join('\n') + '\n');
   try {
     assert.deepEqual(summarizeInference(await readEvents(state)), {
-      calls: 2, tokensKnown: 1, tokensUnknown: 1, fallbacks: 1, inputTokens: 10, outputTokens: 12,
+      calls: 3, tokensKnown: 2, tokensUnknown: 1, fallbacks: 1, inputTokens: 11, cachedInputTokens: 2, outputTokens: 13, reasoningTokens: 4,
       recent: [
-        { provider: 'codex', model: 'sol', latencyMs: 120, inputTokens: 10, cachedInputTokens: null, outputTokens: 5, fallback: null },
-        { provider: 'claude', model: 'opus', latencyMs: 80, inputTokens: null, cachedInputTokens: null, outputTokens: 7,
+        { provider: 'codex', model: 'sol', latencyMs: 120, inputTokens: 10, cachedInputTokens: null, outputTokens: 5, reasoningTokens: null, fallback: null },
+        { provider: 'claude', model: 'opus', latencyMs: 80, inputTokens: null, cachedInputTokens: null, outputTokens: 7, reasoningTokens: null,
           fallback: { fromProvider: 'codex', fromModel: 'sol', toProvider: 'claude', toModel: 'opus', reason: 'quota' } },
+        { provider: 'codex', model: 'sol', latencyMs: 1, inputTokens: 1, cachedInputTokens: 2, outputTokens: 1, reasoningTokens: 4, fallback: null },
       ],
     });
   } finally {

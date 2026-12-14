@@ -32,10 +32,11 @@ export type EngineEvent = {
 // A null count means the provider did not report it.
 export type InferenceCall = {
   provider: string; model: string; latencyMs: number; inputTokens: number | null; cachedInputTokens: number | null;
-  outputTokens: number | null; fallback: { fromProvider: string; fromModel: string; toProvider: string; toModel: string; reason: string } | null;
+  outputTokens: number | null; reasoningTokens: number | null; fallback: { fromProvider: string; fromModel: string; toProvider: string; toModel: string; reason: string } | null;
 };
 export type InferenceUsageSummary = {
-  calls: number; tokensKnown: number; tokensUnknown: number; fallbacks: number; inputTokens: number; outputTokens: number;
+  calls: number; tokensKnown: number; tokensUnknown: number; fallbacks: number; inputTokens: number; cachedInputTokens: number;
+  outputTokens: number; reasoningTokens: number;
   recent: InferenceCall[];
 };
 export type ProviderHealth = {
@@ -331,8 +332,10 @@ function parseInference(value: unknown): InferenceCall | undefined {
   const inputTokens = tokens(usage.inputTokens);
   const cachedInputTokens = tokens(usage.cachedInputTokens);
   const outputTokens = tokens(usage.outputTokens);
+  const reasoningTokens = usage.reasoningTokens === undefined ? null : tokens(usage.reasoningTokens);
   const latency = input.latencyMs;
   if (!provider || !model || inputTokens === undefined || cachedInputTokens === undefined || outputTokens === undefined ||
+      reasoningTokens === undefined ||
       typeof latency !== 'number' || !Number.isFinite(latency) || latency < 0) return undefined;
   let fallback: InferenceCall['fallback'] = null;
   if (input.fallback !== undefined) {
@@ -342,7 +345,7 @@ function parseInference(value: unknown): InferenceCall | undefined {
     const [fromProvider, fromModel, toProvider, toModel, reason] = parts as string[];
     fallback = { fromProvider, fromModel, toProvider, toModel, reason };
   }
-  return { provider, model, latencyMs: Math.round(latency), inputTokens, cachedInputTokens, outputTokens, fallback };
+  return { provider, model, latencyMs: Math.round(latency), inputTokens, cachedInputTokens, outputTokens, reasoningTokens, fallback };
 }
 
 export function summarizeInference(events: readonly EngineEvent[]): InferenceUsageSummary {
@@ -352,7 +355,9 @@ export function summarizeInference(events: readonly EngineEvent[]): InferenceUsa
     calls: calls.length, tokensKnown: complete, tokensUnknown: calls.length - complete,
     fallbacks: calls.filter(call => call.fallback !== null).length,
     inputTokens: calls.reduce((sum, call) => sum + (call.inputTokens ?? 0), 0),
+    cachedInputTokens: calls.reduce((sum, call) => sum + (call.cachedInputTokens ?? 0), 0),
     outputTokens: calls.reduce((sum, call) => sum + (call.outputTokens ?? 0), 0),
+    reasoningTokens: calls.reduce((sum, call) => sum + (call.reasoningTokens ?? 0), 0),
     recent: calls.slice(-5),
   };
 }
