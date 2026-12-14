@@ -582,7 +582,9 @@ export async function validateTargetQueueFixture(): Promise<void> {
 
   const route = { provider: 'p', model: 'm' };
   const malformedSinks = [{}, { begin: 'bad' }, { begin() {} }, { begin: () => ({ phase() {}, emit() {} }) },
-    { begin: () => 'bad' }, { begin: () => ({ phase() {}, emit() {}, close: 1 }) }];
+    { begin: () => 'bad' }, { begin: () => ({ phase() {}, emit() {}, close: 1 }) },
+    { begin() { throw new Error('begin must not run without emit'); } },
+    { begin() { throw new Error('begin must not run without emit'); }, emit: 'bad' }];
   for (const events of malformedSinks) {
     for (const finish of ['fail', 'succeed'] as const) {
       const attempts = goalAttempts({ events } as never, 'goal', 'hash', base);

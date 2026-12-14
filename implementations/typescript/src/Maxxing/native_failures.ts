@@ -215,9 +215,9 @@ export function goalAttempts(state: AttemptState, goalId: string, contractHash: 
     diagnostic: () => diagnostic,
     begin(id: string, strategy: Strategy, route: { provider: string; model: string }) {
       if (active) throw new Error('Previous attempt is still active');
-      const sink = state.events as { begin?: unknown } | null | undefined;
+      const sink = state.events as { begin?: unknown; emit?: unknown } | null | undefined;
       const attemptNumber = ++number;
-      const started = typeof sink?.begin === 'function' ? state.events!.begin({
+      const started = typeof sink?.begin === 'function' && typeof sink.emit === 'function' ? state.events!.begin({
         goalId, contractHash, baseCommit, attemptId: id, attemptNumber,
         strategy, phase: 'preparing', ...route,
       }) : undefined;
