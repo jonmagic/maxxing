@@ -17,7 +17,8 @@ export class NativeInferenceError extends Error {
   }
 }
 type RecordValue = Record<string, unknown>;
-export type TokenUsage = { inputTokens: number | null; cachedInputTokens: number | null; outputTokens: number | null };
+export type TokenUsage = { inputTokens: number | null; cachedInputTokens: number | null; outputTokens: number | null;
+  reasoningTokens?: number | null };
 export type InferenceReport = { latencyMs: number; usage: TokenUsage };
 
 function claudeUsage(stdout: string): TokenUsage {
@@ -25,9 +26,9 @@ function claudeUsage(stdout: string): TokenUsage {
   try {
     const usage = (JSON.parse(stdout) as { usage?: Record<string, unknown> | null }).usage;
     return { inputTokens: count(usage?.input_tokens), cachedInputTokens: count(usage?.cache_read_input_tokens),
-      outputTokens: count(usage?.output_tokens) };
+      outputTokens: count(usage?.output_tokens), reasoningTokens: count(usage?.reasoning_tokens ?? usage?.reasoning_output_tokens) };
   } catch {
-    return { inputTokens: null, cachedInputTokens: null, outputTokens: null };
+    return { inputTokens: null, cachedInputTokens: null, outputTokens: null, reasoningTokens: null };
   }
 }
 const outputCap = 1024 * 1024;
@@ -344,7 +345,7 @@ function copilotAnswer(bytes: Buffer, model: string, report?: (usage: TokenUsage
     }
   }
   requireReply(terminal && answer !== undefined);
-  report?.({ inputTokens: null, cachedInputTokens: null, outputTokens });
+  report?.({ inputTokens: null, cachedInputTokens: null, outputTokens, reasoningTokens: null });
   return answer;
 }
 
@@ -362,12 +363,14 @@ function codexAnswer(bytes: Buffer, last: Buffer, model: string, report?: (usage
   requireReply(completed.type === 'turn.completed');
   modelIdentity(completed, model);
   const usage = record(completed.usage);
-  keys(usage, 'input_tokens cached_input_tokens output_tokens');
+  keys(usage, 'input_tokens cached_input_tokens output_tokens reasoning_output_tokens');
   for (const count of Object.values(usage)) {
     requireReply(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0);
   }
+  requireReply(['input_tokens', 'cached_input_tokens', 'output_tokens'].every(name => Object.hasOwn(usage, name)));
   report?.({ inputTokens: usage.input_tokens as number, cachedInputTokens: usage.cached_input_tokens as number,
-    outputTokens: usage.output_tokens as number });
+    outputTokens: usage.output_tokens as number,
+    reasoningTokens: Object.hasOwn(usage, 'reasoning_output_tokens') ? usage.reasoning_output_tokens as number : null });
   let answer: string | undefined;
   const ids = new Set<string>();
   for (let index = 2; index < log.length - 1; index++) {

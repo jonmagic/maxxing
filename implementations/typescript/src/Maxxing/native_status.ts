@@ -201,12 +201,12 @@ const operatorCommands = Object.freeze({
 
 export type InferenceUsageSummary = Readonly<{
   calls: number; knownTokenCalls: number; unknownTokenCalls: number; fallbacks: number; malformed: number;
-  tokens: Readonly<{ input: number; cachedInput: number; output: number }>;
+  tokens: Readonly<{ input: number; cachedInput: number; output: number; reasoning: number }>;
 }>;
 
 // Unknown (null) token counts add nothing to totals; a call with any unknown count is tallied as unknown.
 export function summarizeInferenceUsage(events: readonly EventRecord[]): InferenceUsageSummary {
-  let calls = 0, known = 0, fallbacks = 0, malformed = 0, input = 0, cachedInput = 0, output = 0;
+  let calls = 0, known = 0, fallbacks = 0, malformed = 0, input = 0, cachedInput = 0, output = 0, reasoning = 0;
   const add = (total: number, value: number | null) => Math.min(Number.MAX_SAFE_INTEGER, total + (value ?? 0));
   for (const event of events) {
     if (event.kind !== 'inference.usage') continue;
@@ -218,12 +218,13 @@ export function summarizeInferenceUsage(events: readonly EventRecord[]): Inferen
       input = add(input, usage.inputTokens);
       cachedInput = add(cachedInput, usage.cachedInputTokens);
       output = add(output, usage.outputTokens);
+      reasoning = add(reasoning, usage.reasoningTokens ?? null);
     } catch {
       malformed++;
     }
   }
   return Object.freeze({ calls, knownTokenCalls: known, unknownTokenCalls: calls - known, fallbacks, malformed,
-    tokens: Object.freeze({ input, cachedInput, output }) });
+    tokens: Object.freeze({ input, cachedInput, output, reasoning }) });
 }
 
 export type OperatorStatus = Readonly<{
