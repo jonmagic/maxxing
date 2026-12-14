@@ -13,7 +13,7 @@ import { loadQueueSteering, readGoalSource } from './native_goal_source.ts';
 import { runInference } from './native_inference.ts';
 import { splitLoopManifest } from './native_loop.ts';
 import { needsApproval, openOperatorGate, workerSteering, type GoalExecution } from './native_operator_gate.ts';
-import { chooseProposal } from './native_queue.ts';
+import { chooseProposal, fallbackReceipt } from './native_queue.ts';
 import { guardRepair } from './native_repair.ts';
 import { reviewRequestLimit, reviewVerdict, reviewWithRetry } from './native_review.ts';
 import { withQueueState, type RepairState } from './native_state.ts';
@@ -478,13 +478,18 @@ export async function runTargetQueue(repository: string, statePath: string, mani
           };
           // Reserve OpenAI allowance only for a first attempt whose route is available.
           let route: Route = queue.copilotBuilder;
-          if (!retrying && available(queue.openAiBuilder) && await state.reserve(queue.openAiCallsPerDay)) route = queue.openAiBuilder;
+          const openAiAvailable = retrying || available(queue.openAiBuilder);
+          if (!retrying && openAiAvailable && await state.reserve(queue.openAiCallsPerDay)) route = queue.openAiBuilder;
           else if (retrying && queue.claudeBuilder && available(queue.claudeBuilder)) route = queue.claudeBuilder;
           if (route === queue.copilotBuilder) state.connectivity?.assertAvailable(route);
           const repairTree = repair?.repairTree(attempts.previous());
           const attempt = await state.newAttempt();
           requireThat(/^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(attempt.id), 'Invalid attempt trailer identifier');
           attempts.begin(attempt.id, attempts.strategy(), route);
+          if (route === queue.copilotBuilder && !openAiAvailable) {
+            try { await attempt.write('fallback.json', Buffer.from(JSON.stringify(fallbackReceipt(queue.openAiBuilder, route, 'cooldown')))); }
+            catch (writeError) { steps.report(`Could not save fallback receipt for ${attempt.id}: ${String(writeError)}`); }
+          }
           const build = () => steps.scratch(store, stateDir, root => steps.workspaceEdits({
             root, store, commit: git.commit, repairTree, editable: goal.editableFiles, materialize: steps.checkout,
             route: route as Parameters<typeof collectWorkspaceEdits>[0]['route'],

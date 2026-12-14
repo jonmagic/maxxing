@@ -425,7 +425,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
     for (const name of rejectedReceipts) assert.ok(receipts.has(`attempt-1/${name}`));
     if (scenario === 'fallback') {
       assert.deepEqual(JSON.parse(receipt('fallback.json')),
-        { fromProvider: 'openai', toProvider: 'copilot', reason: 'rejected-reply' });
+        { fromProvider: 'openai', fromModel: 'openai-builder', toProvider: 'copilot', toModel: 'copilot-builder', reason: 'rejected-reply' });
       assert.equal(receipts.get('attempt-1/builder-reply.txt')?.toString('utf8'),
         '{"edits":[{"path":"notes.txt","old":"context","new":"wrong"}]}');
     }

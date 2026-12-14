@@ -223,18 +223,24 @@ async function executeGoal<Context, Candidate>(retry: boolean, steps: {
   throw finalError ?? new Error('Candidate rejected: No accepted candidate');
 }
 
+export type FallbackReason = 'cooldown' | 'inference-failure' | 'rejected-reply';
+
+export function fallbackReceipt(from: { provider: string; model: string }, to: { provider: string; model: string }, reason: FallbackReason) {
+  return { fromProvider: from.provider, fromModel: from.model, toProvider: to.provider, toModel: to.model, reason };
+}
+
 export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'openAiCallsPerDay' | 'openAiBuilder' | 'copilotBuilder' | 'claudeBuilder'>,
   retrying: boolean, prompt: string | (() => string), verifyEntry: () => void, parseEdits: (raw: string) => Edits,
   infer = runInference, diagnose = (message: string) => console.error(message),
   attempts?: ReturnType<typeof goalAttempts>): Promise<{ attempt: Attempt; edits: Edits }> {
-  let fallback: { fromProvider: string; reason: 'cooldown' | 'inference-failure' | 'rejected-reply' } | undefined;
+  let fallback: { from: { provider: string; model: string }; reason: FallbackReason } | undefined;
   async function begin(route: Parameters<typeof infer>[0]) {
     const attempt = await state.newAttempt();
     identifier(attempt.id);
     verifyEntry();
     attempts?.begin(attempt.id, attempts.strategy(), route);
     if (fallback && route === queue.copilotBuilder) {
-      const receipt = { fromProvider: fallback.fromProvider, toProvider: route.provider, reason: fallback.reason };
+      const receipt = fallbackReceipt(fallback.from, route, fallback.reason);
       try { await attempt.write('fallback.json', Buffer.from(JSON.stringify(receipt))); }
       catch (writeError) { diagnose(`Could not save fallback receipt for ${attempt.id}: ${String(writeError)}`); }
     }
@@ -244,7 +250,7 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
     if (state.connectivity && label) {
       try { state.connectivity.assertAvailable(route); } catch (error) {
         if (classifyFailure(error) !== 'provider-outage') throw error;
-        fallback = { fromProvider: route.provider, reason: 'cooldown' };
+        fallback = { from: route, reason: 'cooldown' };
         diagnose(`${label} is cooling down; switching to Copilot`);
         return;
       }
@@ -258,7 +264,7 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
     } catch (error) {
       if (!label) throw error;
       attempts?.fail(error);
-      fallback = { fromProvider: route.provider, reason: 'inference-failure' };
+      fallback = { from: route, reason: 'inference-failure' };
       diagnose(`${label} inference failed; switching to a fresh Copilot attempt`);
       return;
     }
@@ -270,7 +276,7 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
           `Builder reply rejected before checks: ${error.message}`, error) : error;
       if (!label) throw failure;
       attempts?.fail(failure);
-      fallback = { fromProvider: route.provider, reason: 'rejected-reply' };
+      fallback = { from: route, reason: 'rejected-reply' };
       diagnose(`${label} proposal failed contract validation; switching to a fresh Copilot attempt`);
     }
   }
@@ -278,7 +284,7 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
   try { state.connectivity?.assertAvailable(queue.openAiBuilder); } catch (error) {
     if (classifyFailure(error) !== 'provider-outage') throw error;
     openAiAvailable = false;
-    if (!retrying) fallback = { fromProvider: queue.openAiBuilder.provider, reason: 'cooldown' };
+    if (!retrying) fallback = { from: queue.openAiBuilder, reason: 'cooldown' };
   }
   let result;
   if (!retrying && openAiAvailable && await state.reserve(queue.openAiCallsPerDay)) {
@@ -592,6 +598,7 @@ export async function validateQueueFixture(): Promise<void> {
   ] as const) {
     const calls: string[] = [];
     let attempts = 0;
+    const fallbackReceipts: unknown[] = [];
     const state: State = {
       reserve(limit) {
         calls.push(`reserve:${limit}`);
@@ -600,7 +607,7 @@ export async function validateQueueFixture(): Promise<void> {
       newAttempt() {
         const id = `attempt-${++attempts}`;
         calls.push(id);
-        return { id, write() {} };
+        return { id, write(name, data) { if (name === 'fallback.json') fallbackReceipts.push(JSON.parse(data.toString('utf8'))); } };
       },
     };
     const routes = {
@@ -638,6 +645,11 @@ export async function validateQueueFixture(): Promise<void> {
       assert.equal(proposal.attempt.id, expected.filter(call => call.startsWith('attempt-')).at(-1));
     }
     assert.deepEqual(calls, expected);
+    const reason = failure === 'parse' || failure === 'malformed-claude' ? 'rejected-reply' : failure === 'openai' || failure === 'claude' ? 'inference-failure' : null;
+    const from = failure === 'claude' || failure === 'malformed-claude' ? builders.claude : builders.openai;
+    assert.deepEqual(fallbackReceipts, reason === null ? [] : [{
+      fromProvider: from.provider, fromModel: from.model, toProvider: 'copilot', toModel: builders.copilot.model, reason,
+    }]);
   }
 
   for (const [reply, writeFails, expectedBytes] of [
