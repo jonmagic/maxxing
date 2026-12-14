@@ -7,7 +7,7 @@ import { openEngineEvents } from './native_events.ts';
 import { canRepairCandidate, classifyFailure, EngineFailure, failureSignature, goalAttempts, isCounted,
   nextStrategy, openFailureHistory, oscillates, strategyInstruction, type AttemptRecord } from './native_failures.ts';
 import { runLoop } from './native_loop.ts';
-import { targetProposal } from './native_planner.ts';
+import { planTargetProposals, targetProposal } from './native_planner.ts';
 import { buildTriagePrompt, canRunTriage, parseTriageReply } from './native_triage.ts';
 import { detectLandedReversal, validateAllowReversalGlobs, type LandedCommitSnapshot } from './native_reversal.ts';
 
@@ -153,6 +153,12 @@ async function validateLandedOnlyDependency(): Promise<void> {
   assert.equal(targetProposal(goal, known, paths, scope, ['fixture-hill']), undefined);
   assert.equal(targetProposal({ ...goal, dependsOn: ['missing'] }, known, paths, scope, ['fixture-hill'], new Set(['landed-only'])), undefined);
   assert.equal(targetProposal({ ...goal, id: 'landed-only', dependsOn: [] }, known, paths, scope, ['fixture-hill'], new Set(['landed-only'])), undefined);
+  // Known-but-not-landed IDs are rejected; an earlier proposal in the same reply is accepted.
+  assert.equal(targetProposal({ ...goal, dependsOn: ['seed'] }, known, paths, scope, ['fixture-hill'], new Set(['landed-only'])), undefined);
+  assert.throws(() => planTargetProposals(JSON.stringify({ goals: [{ ...goal, dependsOn: ['seed'] }] }), known, paths, scope, ['fixture-hill'], new Set(['landed-only'])), /Invalid planner reply/);
+  const first = { ...goal, id: 'first-goal', dependsOn: [] };
+  const second = { ...goal, id: 'second-goal', dependsOn: ['first-goal'] };
+  assert.deepEqual(planTargetProposals(JSON.stringify({ goals: [first, second] }), known, paths, scope, ['fixture-hill'], new Set(['landed-only'])).goals, [first, second]);
 }
 
 async function validateProposalProvenance(): Promise<void> {
@@ -163,7 +169,7 @@ async function validateProposalProvenance(): Promise<void> {
     const state = new Map<string, unknown>([['proposals.json', [{ id: 'legacy', title: 'Legacy', rawPrompt: 'SECRET-PROMPT', unrelated: 'UNRELATED-FIELD' }]]]);
     const ok = { id: 'prov-ok', hill: 'fixture-hill', title: 'Ok', acceptance: 'Pass', nonGoals: [], dependsOn: [],
       whyNow: 'Needed now token=hunter2 ' + 'w'.repeat(400), editableFiles: ['file'], contextFiles: [], checks: [] };
-    const bad = { ...ok, id: 'prov-held', dependsOn: ['prereq'], whyNow: 'Waiting' };
+    const bad = { ...ok, id: 'prov-held', dependsOn: ['prov-ok'], whyNow: 'Waiting' };
     const landed = new Set<string>();
     let reply: unknown = { goals: [ok, bad] };
     const planner = (sink: typeof events) => ({

@@ -191,7 +191,9 @@ function readGoal(
       existingIds.has(id) || landed?.has(id) || id === earlier || !nonblank(title) || !nonblank(acceptance) ||
       !nonblank(whyNow) || !array(nonGoals) || !nonGoals.every(nonblank) ||
       !array(dependsOn) || !dependsOn.every((dep): dep is string =>
-        typeof dep === 'string' && (!requireEditable || existingIds.has(dep) || dep === earlier || landed?.has(dep) === true)) ||
+        typeof dep === 'string' && (!requireEditable || (target
+          ? dep === earlier || landed?.has(dep) === true
+          : existingIds.has(dep) || dep === earlier || landed?.has(dep) === true))) ||
       !array(editableFiles) || editableFiles.length < 1 || editableFiles.length > 4 ||
       !editableFiles.every((file): file is string =>
         typeof file === 'string' && (!requireEditable || (target
