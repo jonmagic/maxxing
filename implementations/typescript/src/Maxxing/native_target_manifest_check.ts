@@ -35,6 +35,9 @@ export function validateTargetManifestFixture(): void {
     assert.ok(Object.isFrozen(value));
   }
   assert.deepEqual(withGoal({ dependsOn: [goal.id] }).goals[1].dependsOn, [goal.id]);
+  const mixed = goal.id === goal.id.toUpperCase() ? goal.id.toLowerCase() : goal.id.toUpperCase();
+  assert.deepEqual(withGoal({ dependsOn: [mixed, goal.id] }).goals[1].dependsOn, [goal.id]);
+  assert.throws(() => withGoal({ id: 'Next', dependsOn: ['nEXT'] }), /depends on itself/);
   assert.equal(parse({ retryFailedCandidate: true, openAiCallsPerDay: 10 }).retryFailedCandidate, true);
   const atLimit = 'a'.repeat(128);
   const longPath = 'src/' + 'a'.repeat(252);

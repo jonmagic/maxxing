@@ -118,7 +118,7 @@ export function parseTargetQueue(raw: Buffer, settings: TargetSettings, allowEmp
   const pathRules = { ...settings, editable: ['**'], protected: [] };
   const ids = new Set<string>();
   const spellings = new Map<string, string>();
-  const goals = Object.freeze(array(fields.goals, allowEmpty ? 0 : 1, 128, 'goal').map(input => {
+  const parsedGoals = array(fields.goals, allowEmpty ? 0 : 1, 128, 'goal').map(input => {
     const goal = parseTargetGoal(input, settings, pathRules);
     const id = goal.id.toLowerCase();
     if (ids.has(id)) invalid(`duplicate goal ${goal.id}`);
@@ -130,14 +130,18 @@ export function parseTargetQueue(raw: Buffer, settings: TargetSettings, allowEmp
       else if (first !== value) invalid(`case-aliased path ${value}; first spelling was ${first}`);
     }
     return goal;
+  });
+  const declared = new Map(parsedGoals.map(goal => [goal.id.toLowerCase(), goal.id]));
+  const goals = Object.freeze(parsedGoals.map(goal => {
+    if (!goal.dependsOn) return goal;
+    const resolved = goal.dependsOn.map(dependency => {
+      const canonical = declared.get(dependency.toLowerCase());
+      if (canonical === undefined) invalid(`goal ${goal.id} depends on unknown goal ${dependency}`);
+      if (canonical === goal.id) invalid(`goal ${goal.id} depends on itself`);
+      return canonical;
+    });
+    return Object.freeze({ ...goal, dependsOn: Object.freeze([...new Set(resolved)]) });
   }));
-  const known = new Set(goals.map(goal => goal.id));
-  for (const goal of goals) {
-    for (const dependency of goal.dependsOn ?? []) {
-      if (dependency === goal.id) invalid(`goal ${goal.id} depends on itself`);
-      if (!known.has(dependency)) invalid(`goal ${goal.id} depends on unknown goal ${dependency}`);
-    }
-  }
   return Object.freeze({ openAiCallsPerDay, retryFailedCandidate, openAiBuilder, copilotBuilder, copilotReviewer, goals,
     ...(claudeBuilder && { claudeBuilder }) });
 }
