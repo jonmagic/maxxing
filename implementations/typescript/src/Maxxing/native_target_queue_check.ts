@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { goalAttempts } from './native_failures.ts';
 import { parseTargetSettings } from './native_target.ts';
+import { parseTargetGoal } from './native_target_manifest.ts';
 import type { TargetGoal } from './native_target_manifest.ts';
 import { checkoutTargetTree, runTargetQueue, targetEdits } from './native_target_queue.ts';
 
@@ -556,6 +557,27 @@ export async function validateTargetQueueFixture(): Promise<void> {
       scratch: async (_store, _state, use) => use('/workspace-scratch'),
     }), /stop after malformed events/);
     assert.ok(reached);
+  }
+
+  {
+    const settings = parseTargetSettings(workspaceSettingsBytes);
+    const parsed = (id: string, dependsOn?: unknown) => parseTargetGoal({ ...goal, id, ...(dependsOn ? { dependsOn } : {}) }, settings);
+    assert.throws(() => parseTargetGoal({ ...goal, dependsOn: 'x' }, settings), /Invalid native contract/);
+    const queue = { goals: [parsed('dep-second', ['dep-first']), parsed('dep-first')], openAiCallsPerDay: 2,
+      retryFailedCandidate: false, openAiBuilder, copilotBuilder, copilotReviewer };
+    const order: string[] = [];
+    await runTargetQueue('bare', 'state', 'manifest', 'settings', {
+      read: () => workspaceSettingsBytes,
+      parseSettings: () => settings,
+      parseQueue: () => queue,
+      storage: () => ({ store: '/bare', stateDir: '/state' }),
+      async state(_directory, use) { await use({} as never); },
+      async pin() {
+        return { commit: base, tree: base, async regularPaths() { return []; },
+          async completed(trailers: { 'Goal-Id': string }) { order.push(trailers['Goal-Id']); return true; } } as never;
+      },
+    });
+    assert.deepEqual(order, ['dep-first', 'dep-second']);
   }
 
   const route = { provider: 'p', model: 'm' };

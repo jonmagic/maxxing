@@ -391,7 +391,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         if (execution) throw new EngineFailure('interrupted', 'Operator stopped goal dispatch');
         return;
       }
-      const index = pending.findIndex(goal => (markdown?.get(goal.id)?.dependsOn ?? []).every(id => landed.has(id)));
+      const index = pending.findIndex(goal => (goal.dependsOn ?? markdown?.get(goal.id)?.dependsOn ?? []).every(id => landed.has(id)));
       if (index < 0) throw new Error('Queue has goals blocked by unfinished prerequisites');
       const [goal] = pending.splice(index, 1);
       if (boundary?.dismissed.has(goal.id)) {

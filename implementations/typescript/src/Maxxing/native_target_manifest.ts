@@ -7,7 +7,7 @@ import type { Goal, Queue, Route } from './native_contracts.ts';
 import { pathAllowed } from './native_target.ts';
 import type { TargetSettings } from './native_target.ts';
 
-export type TargetGoal = Omit<Goal, 'language'>;
+export type TargetGoal = Omit<Goal, 'language'> & { readonly dependsOn?: readonly string[] };
 export type TargetQueue = Readonly<Omit<Queue, 'goals'> & { goals: readonly TargetGoal[] }>;
 
 type Fields = Record<string, unknown>;
@@ -65,8 +65,10 @@ function route<P extends 'openai' | 'copilot' | 'claude'>(input: unknown, provid
 
 export function parseTargetGoal(input: unknown, settings: TargetSettings,
   pathRules: TargetSettings = { ...settings, editable: ['**'], protected: [] }): TargetGoal {
-  const fields = object(input, ['id', 'ambitionId', 'title', 'body', 'editableFiles', 'contextFiles', 'checks'], ['approval']);
+  const fields = object(input, ['id', 'ambitionId', 'title', 'body', 'editableFiles', 'contextFiles', 'checks'], ['approval', 'dependsOn']);
   const approval = readGoalApproval(fields.approval);
+  const dependsOn = fields.dependsOn === undefined ? undefined :
+    Object.freeze([...new Set(array(fields.dependsOn, 0, 128, 'dependency').map(item => identifier(item, 'dependsOn')))]);
   const seen = new Set<string>();
 
   function paths(input: unknown, editable: boolean): readonly string[] {
@@ -87,6 +89,7 @@ export function parseTargetGoal(input: unknown, settings: TargetSettings,
     title: text(fields.title, 512, 'title'),
     body: text(fields.body, 64 * 1024, 'body'),
     ...(approval ? { approval } : {}),
+    ...(dependsOn ? { dependsOn } : {}),
     editableFiles: paths(fields.editableFiles, true),
     contextFiles: paths(fields.contextFiles, false),
     checks: Object.freeze(array(fields.checks, 1, 32, 'check').map(input => {
