@@ -362,6 +362,11 @@ export function targetTrailers(goal: TargetGoal, hash = targetGoalHash(goal)): T
   };
 }
 
+function usableEvents<T>(events: T | undefined): T | undefined {
+  const sink = events as { emit?: unknown; begin?: unknown } | null | undefined;
+  return typeof sink?.emit === 'function' && typeof sink.begin === 'function' ? events : undefined;
+}
+
 export async function runTargetQueue(repository: string, statePath: string, manifest: string, settingsPath: string,
   overrides: Partial<Steps> = {}, execution?: GoalExecution): Promise<void> {
   const steps = { ...defaults, ...overrides };
@@ -373,8 +378,9 @@ export async function runTargetQueue(repository: string, statePath: string, mani
   const queue = steps.parseQueue(source ? Buffer.from(JSON.stringify(splitLoopManifest(source.input).queue)) : steps.read(manifest), settings);
   const { store, stateDir } = steps.storage(repository, statePath);
   await steps.state(stateDir, async state => {
-    if (!execution) state.events?.emit({ kind: 'engine.started', summary: 'Native target queue started' });
-    const control = execution?.control ?? (state.events && openOperatorGate(stateDir, state.events));
+    const events = usableEvents(state.events);
+    if (!execution) events?.emit({ kind: 'engine.started', summary: 'Native target queue started' });
+    const control = execution?.control ?? (events && openOperatorGate(stateDir, events));
     const infer: typeof runInference = (route, prompt, observe) => state.connectivity
       ? state.connectivity.call(route, () => steps.infer(route, prompt, observe)) : steps.infer(route, prompt, observe);
     const pending = [...queue.goals];
@@ -451,14 +457,14 @@ export async function runTargetQueue(repository: string, statePath: string, mani
             checkLogExcerpt: 'check' in diagnostic ? JSON.stringify(diagnostic.check) : undefined });
           decision = parseTriageReply(await infer(queue.copilotReviewer, prompt));
         } catch (error) {
-          state.events?.emit({ ...context, kind: 'triage.failed', summary: 'Read-only triage failed; retaining the original failure' });
+          events?.emit({ ...context, kind: 'triage.failed', summary: 'Read-only triage failed; retaining the original failure' });
           steps.report(`Triage failed for ${goal.id}: ${error instanceof Error ? error.message : String(error)}`);
           return false;
         }
         assertCurrent();
         // Persist before dispatch so a crash or an operator retry cannot renew the allowance.
         writeAtomic(path, JSON.stringify({ ...context, ...decision }) + '\n');
-        state.events?.emit({ ...context, kind: `triage.${decision.action}`, summary: `Read-only triage: ${decision.action}` });
+        events?.emit({ ...context, kind: `triage.${decision.action}`, summary: `Read-only triage: ${decision.action}` });
         if (decision.action !== 'retry') return false;
         triageGuidance = decision.guidance;
         return true;

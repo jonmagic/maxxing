@@ -509,4 +509,29 @@ export async function validateTargetQueueFixture(): Promise<void> {
     assert.deepEqual(log.filter(entry => entry === 'reserve'), openAiDown ? [] : ['reserve'], name);
     assert.deepEqual(log.filter(entry => entry.startsWith('call:')), expected.map(provider => `call:${provider}`), name);
   }
+
+  for (const events of [{}, { emit() {} }, 'bad', 1]) {
+    const settings = parseTargetSettings(workspaceSettingsBytes);
+    const queue = { goals: [goal], openAiCallsPerDay: 2, retryFailedCandidate: false, openAiBuilder, copilotBuilder, copilotReviewer };
+    let reached = false;
+    await assert.rejects(() => runTargetQueue('bare', 'state', 'manifest', 'settings', {
+      read: () => workspaceSettingsBytes,
+      parseSettings: () => settings,
+      parseQueue: () => queue,
+      storage: () => ({ store: '/bare', stateDir: '/state' }),
+      async state(_directory, use) {
+        await use({
+          reserve() { reached = true; throw new Error('stop after malformed events'); },
+          newAttempt() { return { id: 'attempt-1', write() {} }; },
+          events,
+        } as never);
+      },
+      async pin() {
+        return { commit: base, tree: base, async completed() { return false; },
+          async regularPaths() { return ['src/file.txt', 'notes.txt']; } } as never;
+      },
+      scratch: async (_store, _state, use) => use('/workspace-scratch'),
+    }), /stop after malformed events/);
+    assert.ok(reached);
+  }
 }
