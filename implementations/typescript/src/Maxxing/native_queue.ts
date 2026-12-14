@@ -466,6 +466,17 @@ function checkStoragePaths(store: string, state: string, physical: (path: string
     'State path is not canonical');
 }
 
+function usableEvents<T>(events: T | undefined): T | undefined {
+  const sink = events as { emit?: unknown; begin?: unknown } | null | undefined;
+  return typeof sink?.emit === 'function' && typeof sink.begin === 'function' ? events : undefined;
+}
+
+function startQueueEvents(state: Pick<QueueState, 'events'>, announce: boolean): QueueState['events'] | undefined {
+  const events = usableEvents(state.events);
+  if (announce) events?.emit({ kind: 'engine.started', summary: 'Native queue started' });
+  return events;
+}
+
 export async function runQueue(bareRepo: string, statePath: string, manifest: string,
   token: object, lease?: QueueState, execution?: GoalExecution): Promise<void> {
   const claimed = claimQueueLaunch(token);
@@ -481,27 +492,27 @@ export async function runQueue(bareRepo: string, statePath: string, manifest: st
     const markdown = source?.markdown;
     const steering = execution?.steering ?? source?.steering ?? (!execution ? loadQueueSteering(manifest) : undefined);
     const queue = parseQueue(source ? Buffer.from(JSON.stringify(splitLoopManifest(source.input).queue)) : manifestBytes(manifest));
-    if (!lease) state.events.emit({ kind: 'engine.started', summary: 'Native queue started' });
-    const control = execution?.control ?? openOperatorGate(stateDirectory, state.events);
+    const events = startQueueEvents(state, !lease);
+    const control = execution?.control ?? (events && openOperatorGate(stateDirectory, events));
     const pending = [...queue.goals];
     const landed = new Set<string>();
     while (pending.length) {
-      const boundary = control.boundary();
-      if (boundary.stop) {
+      const boundary = control?.boundary();
+      if (boundary?.stop) {
         if (execution) throw new EngineFailure('interrupted', 'Operator stopped goal dispatch');
         return;
       }
       const index = pending.findIndex(goal => (markdown?.get(goal.id)?.dependsOn ?? []).every(id => landed.has(id)));
       if (index < 0) throw new Error('Queue has goals blocked by unfinished prerequisites');
       const [goal] = pending.splice(index, 1);
-      if (boundary.dismissed.has(goal.id)) {
+      if (boundary?.dismissed.has(goal.id)) {
         if (execution) throw new EngineFailure('interrupted', 'Operator dismissed the goal');
         continue;
       }
       const metadata = execution?.markdown ?? markdown?.get(goal.id);
       try {
         await runGoal(store, stateDirectory, state, queue, goal, launchedEntry, {
-          control, steering, markdown: metadata, guidance: execution ? execution.guidance : control.retry(goal.id),
+          control, steering, markdown: metadata, guidance: execution ? execution.guidance : control?.retry(goal.id),
         });
         landed.add(goal.id);
       } catch (error) {
@@ -562,6 +573,21 @@ export async function validateQueueFixture(): Promise<void> {
   checkStoragePaths('/store', '/state/queue', identity, () => false);
   assert.throws(() => checkStoragePaths('/store', '/state/queue', () => '/store', () => false), /not canonical/);
   assert.throws(() => checkStoragePaths('/store', '/state/queue', path => path === '/state' ? path : '/store', () => true), /not canonical/);
+  assert.equal(usableEvents(undefined), undefined);
+  assert.equal(usableEvents({ begin() {} }), undefined);
+  assert.equal(usableEvents({ emit: 'bad', begin() {} }), undefined);
+  assert.equal(usableEvents({ emit() {} }), undefined);
+  const sink = { emit() {}, begin() {} };
+  assert.equal(usableEvents(sink), sink);
+  for (const events of [undefined, null, {}, { begin() {} }, { begin() {}, emit: 'bad' }, { emit() { throw new Error('unused'); } }]) {
+    assert.equal(startQueueEvents({ events } as unknown as QueueState, true), undefined);
+  }
+  const started: unknown[] = [];
+  const working = { begin() {}, emit(event: unknown) { started.push(event); } };
+  assert.equal(startQueueEvents({ events: working } as unknown as QueueState, true), working as unknown);
+  assert.equal(started.length, 1);
+  assert.equal(startQueueEvents({ events: working } as unknown as QueueState, false), working as unknown);
+  assert.equal(started.length, 1);
   await assert.rejects(() => runQueue('/store', '/state/queue', '/queue.json', {
     path: executingEntry, bytes: Buffer.alloc(0),
   }), /direct main.ts launch/);
