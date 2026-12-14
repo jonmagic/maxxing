@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, read
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { goalHash, targetGoalHash } from './native_contracts.ts';
+import { boundInferenceUsage } from './native_events.ts';
 import { landedGoalIds, readLandings } from './native_landings.ts';
 import type { GitRunner, Landing, LandingHistory } from './native_landings.ts';
 import { loadMarkdownGoals } from './native_markdown_goals.ts';
@@ -198,11 +199,39 @@ const operatorCommands = Object.freeze({
   edit: (file: string) => `$EDITOR ${file}`,
 });
 
+export type InferenceUsageSummary = Readonly<{
+  calls: number; knownTokenCalls: number; unknownTokenCalls: number; fallbacks: number; malformed: number;
+  tokens: Readonly<{ input: number; cachedInput: number; output: number }>;
+}>;
+
+// Unknown (null) token counts add nothing to totals; a call with any unknown count is tallied as unknown.
+export function summarizeInferenceUsage(events: readonly EventRecord[]): InferenceUsageSummary {
+  let calls = 0, known = 0, fallbacks = 0, malformed = 0, input = 0, cachedInput = 0, output = 0;
+  const add = (total: number, value: number | null) => Math.min(Number.MAX_SAFE_INTEGER, total + (value ?? 0));
+  for (const event of events) {
+    if (event.kind !== 'inference.usage') continue;
+    try {
+      const { usage, fallback } = boundInferenceUsage((event as { inference?: unknown }).inference);
+      calls++;
+      if (fallback) fallbacks++;
+      if (usage.inputTokens !== null && usage.cachedInputTokens !== null && usage.outputTokens !== null) known++;
+      input = add(input, usage.inputTokens);
+      cachedInput = add(cachedInput, usage.cachedInputTokens);
+      output = add(output, usage.outputTokens);
+    } catch {
+      malformed++;
+    }
+  }
+  return Object.freeze({ calls, knownTokenCalls: known, unknownTokenCalls: calls - known, fallbacks, malformed,
+    tokens: Object.freeze({ input, cachedInput, output }) });
+}
+
 export type OperatorStatus = Readonly<{
   version: 1;
   generatedAt: string;
   git: Readonly<{ branch?: string; tip?: string; error?: string }>;
   landed: Readonly<{ count: number; firstTry: number; firstTryRate: number | null }>;
+  inferenceUsage: InferenceUsageSummary;
   active?: ActiveAttempt;
   goals: Readonly<{
     total: number; landed: number; queued: number; ready: number; blocked: number; running: number; parked: number;
@@ -335,6 +364,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     generatedAt: now.toISOString(),
     git: Object.freeze({ ...(history.branch ? { branch: history.branch } : {}), ...(history.tip ? { tip: history.tip } : {}), ...(history.error ? { error: history.error } : {}) }),
     landed: Object.freeze({ count: first.count, firstTry: first.firstTry, firstTryRate: first.known ? Math.round(1000 * first.firstTry / first.known) / 10 : null }),
+    inferenceUsage: summarizeInferenceUsage(events),
     ...(active ? { active } : {}),
     goals: Object.freeze({ ...tally, queued: tally.ready + tally.blocked + tally.running + tally.parked }),
     goalStates: Object.freeze(states),

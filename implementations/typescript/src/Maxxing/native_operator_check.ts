@@ -88,6 +88,36 @@ function checkFreshState(root: string): void {
   assert.equal(missing.engine.paused, false, 'a missing state directory reads as empty');
 }
 
+function checkInferenceUsage(root: string): void {
+  const stateDir = join(root, 'usage-state');
+  mkdirSync(stateDir);
+  const now = new Date('2026-01-01T00:00:00Z');
+  const build = () => buildOperatorStatus({ target: root, stateDir, now, landings: { landings: [], rolledBack: [], truncated: false } });
+  assert.deepEqual(build().inferenceUsage, { calls: 0, knownTokenCalls: 0, unknownTokenCalls: 0, fallbacks: 0, malformed: 0,
+    tokens: { input: 0, cachedInput: 0, output: 0 } });
+  const row = (inference: unknown, kind = 'inference.usage') =>
+    JSON.stringify({ version: 1, ts: now.toISOString(), kind, summary: 'Inference call', inference }) + '\n';
+  const usage = (inputTokens: unknown, cachedInputTokens: unknown, outputTokens: unknown) => ({ inputTokens, cachedInputTokens, outputTokens });
+  appendFileSync(join(stateDir, stateFiles.events), [
+    row({ provider: 'codex', model: 'sol', latencyMs: 10, usage: usage(100, 20, 30) }),
+    row({ provider: 'claude', model: 'opus', latencyMs: 12, usage: usage(null, null, 7),
+      fallback: { fromProvider: 'codex', fromModel: 'sol', toProvider: 'claude', toModel: 'opus', reason: 'quota' } }),
+    row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: usage(-5, 0, 0) }),
+    row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: usage('9', 0, 0) }),
+    row({ provider: 'codex', model: 'sol', latencyMs: 'slow', usage: usage(1, 1, 1) }),
+    row(undefined),
+    row(null),
+    row('garbage'),
+    row({ provider: 'codex', model: 'sol', latencyMs: 1, usage: usage(1, 1, 1) }, 'check.finished'),
+    '{"version":1,"kind":"inference.usage"\n',
+    row({ provider: 'codex', model: 'sol', latencyMs: 5, usage: usage(1, 2, 3) }),
+  ].join(''));
+  const status = build();
+  assert.deepEqual(status.inferenceUsage, { calls: 3, knownTokenCalls: 2, unknownTokenCalls: 1, fallbacks: 1, malformed: 6,
+    tokens: { input: 101, cachedInput: 22, output: 40 } });
+  assert.deepEqual(JSON.parse(formatOperatorStatusJson(status)).inferenceUsage, status.inferenceUsage);
+}
+
 function checkScenario(root: string): void {
   const repo = join(root, 'repo');
   const goals = join(repo, 'maxxing', 'goals');
@@ -699,6 +729,7 @@ export async function validateOperatorFixture(): Promise<void> {
     checkPrettyEvents();
     checkLandedMatching();
     checkFreshState(root);
+    checkInferenceUsage(root);
     checkScenario(root);
     await checkFollow(root);
     checkStory(root);
