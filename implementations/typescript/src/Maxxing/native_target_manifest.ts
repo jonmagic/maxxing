@@ -131,6 +131,13 @@ export function parseTargetQueue(raw: Buffer, settings: TargetSettings, allowEmp
     }
     return goal;
   }));
+  const known = new Set(goals.map(goal => goal.id));
+  for (const goal of goals) {
+    for (const dependency of goal.dependsOn ?? []) {
+      if (dependency === goal.id) invalid(`goal ${goal.id} depends on itself`);
+      if (!known.has(dependency)) invalid(`goal ${goal.id} depends on unknown goal ${dependency}`);
+    }
+  }
   return Object.freeze({ openAiCallsPerDay, retryFailedCandidate, openAiBuilder, copilotBuilder, copilotReviewer, goals,
     ...(claudeBuilder && { claudeBuilder }) });
 }

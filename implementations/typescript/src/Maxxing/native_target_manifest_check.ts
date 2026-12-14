@@ -34,6 +34,7 @@ export function validateTargetManifestFixture(): void {
     queue.goals, first, first.editableFiles, first.contextFiles, first.checks, first.checks[0], first.checks[0].args]) {
     assert.ok(Object.isFrozen(value));
   }
+  assert.deepEqual(withGoal({ dependsOn: [goal.id] }).goals[1].dependsOn, [goal.id]);
   assert.equal(parse({ retryFailedCandidate: true, openAiCallsPerDay: 10 }).retryFailedCandidate, true);
   const atLimit = 'a'.repeat(128);
   const longPath = 'src/' + 'a'.repeat(252);
@@ -67,6 +68,8 @@ export function validateTargetManifestFixture(): void {
     [{ language: 'typescript' }, /unexpected field language/],
     [{ checks: undefined }, /missing field checks/],
     [{ id: goal.id.toLowerCase() }, /duplicate goal/],
+    [{ dependsOn: ['next'] }, /depends on itself/],
+    [{ dependsOn: ['missing'] }, /depends on unknown goal missing/],
     [{ id: atLimit + 'a' }, /id.*byte limit/],
     [{ ambitionId: atLimit + 'a' }, /ambitionId.*byte limit/],
     [{ title: ' ' }, /expected title text/],
