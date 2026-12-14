@@ -314,9 +314,14 @@ export function plannerTreeRequest(landingTip: string): Readonly<{ tree: string;
   return { tree: landingTip, prefix: sourceProfiles.typescript.root };
 }
 
+function usableEvents<T>(events: T | undefined): T | undefined {
+  const sink = events as { emit?: unknown; begin?: unknown } | null | undefined;
+  return typeof sink?.emit === 'function' && typeof sink.begin === 'function' ? events : undefined;
+}
+
 function skippedPlan(reason: 'cooldown' | 'empty-pass-limit' | 'escalations-pending' | 'retry-pending', events?: EngineEvents) {
   const line = `plan skipped: ${reason}`;
-  events?.emit({ kind: 'plan.skipped', category: reason, outcome: 'skipped', summary: line });
+  usableEvents(events)?.emit({ kind: 'plan.skipped', category: reason, outcome: 'skipped', summary: line });
   return { line };
 }
 
@@ -420,7 +425,7 @@ export async function runLoop(
     for (const item of decisions) {
       const key = `${item.disposition}:${item.proposalId}:${item.identity}`;
       if (recorded.has(key)) continue;
-      resilience?.events.emit({
+      usableEvents(resilience?.events)?.emit({
         kind, goalId: item.proposalId, ...(item.disposition === 'admitted' && { contractHash: item.identity }),
         outcome: item.disposition, summary: `Proposal ${item.disposition}`, provenance: item,
       });
@@ -557,7 +562,7 @@ export async function runLoop(
         const friction = parkedFriction(failures).filter(({ id }) =>
           known.has(id) && !landed.has(id) && !boundary?.dismissed.has(id));
         plan = await runPlan({ ...planner, infer(route, prompt) {
-          activity = resilience?.events.begin({ goalId: 'planner', contractHash: before.ambitionHash,
+          activity = usableEvents(resilience?.events)?.begin({ goalId: 'planner', contractHash: before.ambitionHash,
             attemptId: randomUUID(), attemptNumber: 1, strategy: 'direct', phase: 'planning',
             provider: route.provider, model: route.model, baseCommit: before.landingTip });
           return planner.planInWorkspace ? planner.planInWorkspace(landingTip, prompt) : planner.infer(route, prompt);
@@ -567,7 +572,7 @@ export async function runLoop(
       } catch (error) {
         const failure = { outcome: 'failed', category: classifyFailure(error), summary: 'Planner pass failed' };
         if (activity) activity.emit({ kind: 'plan.finished', ...failure });
-        else resilience?.events.emit({ kind: 'plan.failed', ...failure });
+        else usableEvents(resilience?.events)?.emit({ kind: 'plan.failed', ...failure });
         throw new PlannerPassError(failureReason(error), { cause: error });
       } finally {
         activity?.close();

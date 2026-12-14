@@ -13,6 +13,7 @@ import {
 } from './native_status.ts';
 import { buildStory, detectStagnation, failureSignature, formatStory, formatStoryMarkdown, loadStory, writeStory } from './native_story.ts';
 import { targetTrailers } from './native_target_queue.ts';
+import { runLoop } from './native_loop.ts';
 import { formatDoctor, formatDoctorJson, runDoctor } from './native_doctor.ts';
 import { formatGuardrails, formatGuardrailsJson, runGuardrails } from './native_guardrails.ts';
 import type { DoctorProbes } from './native_doctor.ts';
@@ -724,9 +725,33 @@ function checkExperiments(): void {
   }
 }
 
+async function checkMalformedLoopEventSink(): Promise<void> {
+  const tip = 'c'.repeat(40);
+  const sink = { emit() { throw new TypeError('malformed sink used'); }, begin: 'bad' } as never;
+  const planner = (fail: boolean) => ({
+    objective: 'Fixture', reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'low' } as const,
+    manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: true, hillIds: ['fixture-hill'] },
+    readTip: () => tip, readObjective: () => 'Fixture', readTree: () => ({ paths: ['file'], sizes: new Map([['file', 1]]) }),
+    async infer(): Promise<string> { return assert.fail('Used patch inference'); },
+    async planInWorkspace(): Promise<string> {
+      if (fail) throw new Error('planner offline');
+      return JSON.stringify({ goals: [], reason: 'Nothing further' });
+    },
+    now: () => Date.UTC(2026, 0, 1), readFailures: () => '{}',
+    readState: () => undefined, writeState: () => {},
+  });
+  const run = (fail: boolean) => runLoop([], {
+    readLanded: () => new Set(), runGoal: () => assert.fail('Unexpected dispatch'), reportFailure: () => assert.fail('Not a goal'),
+  }, planner(fail) as never, undefined, { events: sink, history: undefined as never });
+  assert.equal((await run(false)).status ?? 0, 0);
+  // The planner's own error surfaces, not a TypeError from event emission.
+  await assert.rejects(run(true), error => !(error instanceof TypeError) && /planner offline/.test(String((error as Error).cause ?? error)));
+}
+
 export async function validateOperatorFixture(): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), 'maxxing-operator-'));
   try {
+    await checkMalformedLoopEventSink();
     checkLogParsing();
     checkPrettyEvents();
     checkLandedMatching();
