@@ -489,7 +489,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
     ['reserved', true, false, false, ['openai', 'copilot'], false, ['first-attempt-openai-reservation', 'retry-copilot-route']],
     ['fallback', false, false, false, ['copilot', 'copilot'], false, ['first-attempt-copilot-route', 'retry-copilot-route']],
     ['reserved-claude-retry', true, true, false, ['openai', 'claude'], false, ['first-attempt-openai-reservation', 'retry-claude-route']],
-    ['outage', true, false, true, ['copilot', 'copilot'], false, ['fallback-after-cooldown', 'retry-copilot-route']],
+    ['outage', true, false, true, ['copilot', 'copilot'], false, ['fallback-after-outage', 'retry-copilot-route']],
     ['inference-failure', true, false, false, ['openai', 'copilot'], true, ['first-attempt-openai-reservation', 'fallback-after-inference-failure']],
   ] as const) {
     const log: string[] = [];
@@ -552,12 +552,12 @@ export async function validateTargetQueueFixture(): Promise<void> {
     for (const { inference } of workspaceUsage) {
       assert.deepEqual(boundInferenceUsage(inference), { ...inference, latencyMs: Math.round(inference.latencyMs) }, name);
     }
-    // Cooldown on the first attempt and a Copilot retry after an inference failure carry metadata; other runs omit it.
+    // An OpenAI outage on the first attempt and a Copilot retry after an inference failure carry metadata; other runs omit it.
     const receiptTo = (reason: string) => ({
       fromProvider: 'openai', fromModel: openAiBuilder.model, toProvider: 'copilot', toModel: copilotBuilder.model, reason,
     });
     assert.deepEqual(workspaceUsage.map(event => (event.inference as { fallback?: object }).fallback),
-      expected.map((_, index) => openAiDown && index === 0 ? receiptTo('cooldown')
+      expected.map((_, index) => openAiDown && index === 0 ? receiptTo('outage')
         : inferenceFails && index === 1 ? receiptTo('inference-failure') : undefined), name);
     assert.deepEqual(log.filter(entry => entry === 'reserve'), openAiDown ? [] : ['reserve'], name);
     assert.deepEqual(log.filter(entry => entry.startsWith('call:')), expected.map(provider => `call:${provider}`), name);

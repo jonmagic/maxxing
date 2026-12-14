@@ -224,7 +224,7 @@ async function executeGoal<Context, Candidate>(retry: boolean, steps: {
   throw finalError ?? new Error('Candidate rejected: No accepted candidate');
 }
 
-export type FallbackReason = 'cooldown' | 'inference-failure' | 'rejected-reply';
+export type FallbackReason = 'cooldown' | 'outage' | 'inference-failure' | 'rejected-reply';
 
 export function fallbackReceipt(from: { provider: string; model: string }, to: { provider: string; model: string }, reason: FallbackReason) {
   return { fromProvider: from.provider, fromModel: from.model, toProvider: to.provider, toModel: to.model, reason };

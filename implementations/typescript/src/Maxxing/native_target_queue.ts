@@ -524,7 +524,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
           };
           if (route !== queue.openAiBuilder) {
             return launch(route, route === queue.copilotBuilder && !openAiAvailable
-              ? fallbackReceipt(queue.openAiBuilder, route, 'cooldown') : undefined);
+              ? fallbackReceipt(queue.openAiBuilder, route, 'outage') : undefined);
           }
           try { return await launch(route, undefined); } catch (error) {
             // Mirror the proposal path: a failed OpenAI build falls back to a fresh Copilot attempt.
