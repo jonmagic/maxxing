@@ -15,7 +15,8 @@ import { isSourceGuidePath, isSourcePath, sourceProfiles } from './native_profil
 import type { SourceLanguage } from './native_profile.ts';
 import { pinGit } from './native_git.ts';
 import { loadQueueSteering, readGoalSource } from './native_goal_source.ts';
-import { runInference } from './native_inference.ts';
+import { boundInferenceUsage, type EngineEvent } from './native_events.ts';
+import { runInference, type TokenUsage } from './native_inference.ts';
 import { splitLoopManifest } from './native_loop.ts';
 import { needsApproval, openOperatorGate, workerSteering, type GoalExecution } from './native_operator_gate.ts';
 import { guardRepair } from './native_repair.ts';
@@ -258,9 +259,14 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
     state.connectivity?.assertAvailable(route);
     const attempt = await begin(route);
     const request = typeof prompt === 'string' ? prompt : prompt();
+    const emitted = fallback && route === queue.copilotBuilder ? fallbackReceipt(fallback.from, route, fallback.reason) : undefined;
+    const observe = ({ latencyMs, usage }: { latencyMs: number; usage: TokenUsage }) => {
+      attempts?.current()?.emit({ kind: 'inference.usage', summary: `Inference call: ${route.provider}/${route.model}`,
+        inference: { provider: route.provider, model: route.model, latencyMs, usage, ...(emitted && { fallback: emitted }) } });
+    };
     let raw: string;
     try {
-      raw = await (state.connectivity ? state.connectivity.call(route, () => infer(route, request)) : infer(route, request));
+      raw = await (state.connectivity ? state.connectivity.call(route, () => infer(route, request, observe)) : infer(route, request, observe));
     } catch (error) {
       if (!label) throw error;
       attempts?.fail(error);
@@ -320,8 +326,8 @@ async function runGoal(store: string, stateDirectory: string, state: State, queu
   const steering = workerSteering(execution);
   const repair = guardRepair(state.repair, git.commit, trailers['Contract-Hash']);
   const attempts = goalAttempts(state, goal.id, trailers['Contract-Hash'], git.commit);
-  const infer: typeof runInference = (route, prompt) => state.connectivity
-    ? state.connectivity.call(route, () => runInference(route, prompt)) : runInference(route, prompt);
+  const infer: typeof runInference = (route, prompt, observe) => state.connectivity
+    ? state.connectivity.call(route, () => runInference(route, prompt, observe)) : runInference(route, prompt, observe);
   const revalidateReplay = async () => {
     const current = await pinGit(store, language);
     requireThat(current.commit === git.commit && (await current.readBlob(entry)).equals(trustedEntry) && await current.completed(trailers), 'Replay pin changed');
@@ -682,6 +688,34 @@ export async function validateQueueFixture(): Promise<void> {
       assert.deepEqual(saved, expectedBytes);
       assert.equal(decoder.decode(saved), expectedBytes.toString('utf8'));
     }
+  }
+
+  const usageEvents: EngineEvent[] = [];
+  const usageAttempts = { current: () => ({ emit: (event: EngineEvent) => { usageEvents.push(event); } }), begin() {},
+    fail() {}, strategy: () => 'direct' } as unknown as ReturnType<typeof goalAttempts>;
+  const usage = { inputTokens: 5, cachedInputTokens: 2, outputTokens: 3 };
+  await chooseProposal({ reserve: () => true, newAttempt: () => ({ id: 'attempt-usage', write() {} }) }, {
+    openAiCallsPerDay: 1, openAiBuilder: builders.openai, copilotBuilder: builders.copilot,
+  }, false, 'contract', () => {}, raw => raw, async (route, _prompt, observe) => {
+    if (route.provider === 'openai') {
+      observe?.({ latencyMs: 7, usage: { inputTokens: null, cachedInputTokens: null, outputTokens: null } });
+      throw new Error('timeout');
+    }
+    observe?.({ latencyMs: 12, usage });
+    return 'copilot';
+  }, () => {}, usageAttempts);
+  assert.equal(usageEvents.length, 2);
+  assert.deepEqual(usageEvents[0].inference, { provider: 'openai', model: builders.openai.model, latencyMs: 7,
+    usage: { inputTokens: null, cachedInputTokens: null, outputTokens: null } });
+  assert.equal(usageEvents[1].kind, 'inference.usage');
+  assert.deepEqual(usageEvents[1].inference, { provider: 'copilot', model: builders.copilot.model, latencyMs: 12, usage,
+    fallback: { fromProvider: 'openai', fromModel: builders.openai.model, toProvider: 'copilot', toModel: builders.copilot.model, reason: 'inference-failure' } });
+  const validUsage = usageEvents[1].inference;
+  assert.deepEqual(boundInferenceUsage(validUsage), validUsage);
+  for (const bad of [undefined, { ...validUsage, usage: undefined }, { ...validUsage, usage: { inputTokens: 1, cachedInputTokens: 0 } },
+    { ...validUsage, usage: { ...usage, outputTokens: -1 } }, { ...validUsage, usage: { ...usage, inputTokens: 1.5 } },
+    { ...validUsage, latencyMs: Number.NaN }, { ...validUsage, model: 'bad model' }]) {
+    assert.throws(() => boundInferenceUsage(bad), /Invalid inference usage event/);
   }
 
   const binary = Buffer.from([0, 255]);

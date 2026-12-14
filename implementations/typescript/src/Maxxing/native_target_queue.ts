@@ -375,8 +375,8 @@ export async function runTargetQueue(repository: string, statePath: string, mani
   await steps.state(stateDir, async state => {
     if (!execution) state.events?.emit({ kind: 'engine.started', summary: 'Native target queue started' });
     const control = execution?.control ?? (state.events && openOperatorGate(stateDir, state.events));
-    const infer: typeof runInference = (route, prompt) => state.connectivity
-      ? state.connectivity.call(route, () => steps.infer(route, prompt)) : steps.infer(route, prompt);
+    const infer: typeof runInference = (route, prompt, observe) => state.connectivity
+      ? state.connectivity.call(route, () => steps.infer(route, prompt, observe)) : steps.infer(route, prompt, observe);
     const pending = [...queue.goals];
     const landed = new Set<string>();
     while (pending.length) {

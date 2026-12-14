@@ -17,6 +17,19 @@ export class NativeInferenceError extends Error {
   }
 }
 type RecordValue = Record<string, unknown>;
+export type TokenUsage = { inputTokens: number | null; cachedInputTokens: number | null; outputTokens: number | null };
+export type InferenceReport = { latencyMs: number; usage: TokenUsage };
+
+function claudeUsage(stdout: string): TokenUsage {
+  const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+  try {
+    const usage = (JSON.parse(stdout) as { usage?: Record<string, unknown> | null }).usage;
+    return { inputTokens: count(usage?.input_tokens), cachedInputTokens: count(usage?.cache_read_input_tokens),
+      outputTokens: count(usage?.output_tokens) };
+  } catch {
+    return { inputTokens: null, cachedInputTokens: null, outputTokens: null };
+  }
+}
 const outputCap = 1024 * 1024;
 const timeoutSeconds = 600;
 const timeoutMs = timeoutSeconds * 1000;
@@ -200,7 +213,8 @@ export function workspacePlanAnswer(bytes: Buffer, model: string): string {
   return answer;
 }
 
-function copilotAnswer(bytes: Buffer, model: string): string {
+function copilotAnswer(bytes: Buffer, model: string, report?: (usage: TokenUsage) => void): string {
+  let outputTokens: number | null = null;
   const inexactIntegers = new WeakSet<object>();
   // Check the original decimal before rounding can hide a fractional part.
   const log = eventLines(bytes).map(line => record(JSON.parse(line,
@@ -299,6 +313,7 @@ function copilotAnswer(bytes: Buffer, model: string): string {
         if (Object.hasOwn(data, 'outputTokens')) {
           requireReply(!inexactIntegers.has(data) && typeof data.outputTokens === 'number' &&
             Number.isSafeInteger(data.outputTokens) && data.outputTokens >= 0);
+          outputTokens = (outputTokens ?? 0) + data.outputTokens;
         }
         if (Object.hasOwn(data, 'chunkIndex') || Object.hasOwn(data, 'chunkCount')) {
           const { chunkIndex, chunkCount } = data;
@@ -329,10 +344,11 @@ function copilotAnswer(bytes: Buffer, model: string): string {
     }
   }
   requireReply(terminal && answer !== undefined);
+  report?.({ inputTokens: null, cachedInputTokens: null, outputTokens });
   return answer;
 }
 
-function codexAnswer(bytes: Buffer, last: Buffer, model: string): string {
+function codexAnswer(bytes: Buffer, last: Buffer, model: string, report?: (usage: TokenUsage) => void): string {
   const log = events(bytes);
   requireReply(log.length >= 4 && last.length <= outputCap);
   const [thread, turn] = log;
@@ -350,6 +366,8 @@ function codexAnswer(bytes: Buffer, last: Buffer, model: string): string {
   for (const count of Object.values(usage)) {
     requireReply(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0);
   }
+  report?.({ inputTokens: usage.input_tokens as number, cachedInputTokens: usage.cached_input_tokens as number,
+    outputTokens: usage.output_tokens as number });
   let answer: string | undefined;
   const ids = new Set<string>();
   for (let index = 2; index < log.length - 1; index++) {
@@ -417,7 +435,7 @@ function commandFailure({ termination, code, signal }: CommandResult): string | 
 }
 
 function inferenceWith(seams: InferenceSeams) {
-  return async function runInference(route: Route, prompt: string): Promise<string> {
+  return async function runInference(route: Route, prompt: string, observe?: (report: InferenceReport) => void): Promise<string> {
     const { provider, model, effort } = route;
     if ((provider !== 'openai' && provider !== 'copilot' && provider !== 'claude') ||
         typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/.test(model) ||
@@ -429,6 +447,8 @@ function inferenceWith(seams: InferenceSeams) {
     let workspace: string | undefined;
     let failure: string | null = null;
     let category: FailureCategory = 'provider-outage';
+    let reported = false;
+    const begun = performance.now();
     try {
       workspace = await seams.createWorkspace();
       const last = join(workspace, 'answer');
@@ -462,7 +482,11 @@ function inferenceWith(seams: InferenceSeams) {
             '--disallow-temp-dir', '--max-ai-credits', '30'];
         }
       }
+      const started = performance.now();
       const result = await seams.command(argv, options);
+      const latencyMs = Math.round(performance.now() - started);
+      let usage: TokenUsage = { inputTokens: null, cachedInputTokens: null, outputTokens: null };
+      const capture = (value: TokenUsage) => { usage = value; };
       failure = commandFailure(result);
       if (result.termination === 'hung' || result.termination === 'livelock' || result.termination === 'timeout') {
         category = result.termination;
@@ -473,16 +497,27 @@ function inferenceWith(seams: InferenceSeams) {
       }
       requireReply(failure === null);
       const answer = provider === 'claude' ? parseClaudeReply(decoder.decode(result.stdout))
-        : provider === 'openai' ? codexAnswer(result.stdout, await seams.readAnswer(last), model)
-        : copilotAnswer(result.stdout, model);
+        : provider === 'openai' ? codexAnswer(result.stdout, await seams.readAnswer(last), model, capture)
+        : copilotAnswer(result.stdout, model, capture);
       requireReply(answer !== null);
+      if (provider === 'claude') usage = claudeUsage(decoder.decode(result.stdout));
       for (const name of credentialNames[provider]) {
         const credential = options.env?.[name];
         if (credential && answer.includes(credential)) failure = 'reply contained a credential';
         requireReply(failure === null);
       }
+      reported = true;
+      observe?.({ latencyMs, usage });
       return answer;
     } catch {
+      if (!reported) {
+        reported = true;
+        // Failed calls still spent a call; usage was not reported.
+        try {
+          observe?.({ latencyMs: Math.round(performance.now() - begun),
+            usage: { inputTokens: null, cachedInputTokens: null, outputTokens: null } });
+        } catch { /* observers must not mask the inference failure */ }
+      }
       throw new NativeInferenceError(`Native inference failed: ${provider} ${failure ?? 'invalid reply'}`, category);
     } finally {
       if (workspace !== undefined) {

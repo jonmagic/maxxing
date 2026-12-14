@@ -16,7 +16,12 @@ export type EventKind = 'engine.started' | 'engine.paused' | 'engine.resumed' | 
   'check.finished' | 'review.finished' | 'health.finished' | 'goal.queued' | 'goal.landed' | 'goal.parked' |
   'goal.escalated' | 'goal.improved' | 'rollback.applied' | 'plan.finished' | 'plan.skipped' | 'plan.failed' |
   'provider.outage' | 'action.applied' | 'proposal.held' | 'proposal.admitted' |
-  'triage.retry' | 'triage.escalate' | 'triage.failed';
+  'triage.retry' | 'triage.escalate' | 'triage.failed' | 'inference.usage';
+export type InferenceUsageEvent = Readonly<{
+  provider: string; model: string; latencyMs: number;
+  usage: Readonly<{ inputTokens: number | null; cachedInputTokens: number | null; outputTokens: number | null }>;
+  fallback?: Readonly<{ fromProvider: string; fromModel: string; toProvider: string; toModel: string; reason: string }>;
+}>;
 export type ProposalProvenance = Readonly<{
   proposalId: string; identity: string; disposition: 'held' | 'admitted'; decidedAt: string;
   plannerPass?: string; hill?: string; whyNow?: string;
@@ -24,7 +29,7 @@ export type ProposalProvenance = Readonly<{
 export type EngineEvent = Readonly<{
   kind: EventKind; goalId?: string; contractHash?: string; attemptId?: string; strategy?: Strategy;
   outcome?: string; category?: string; firstTry?: boolean; commit?: string; summary: string;
-  provenance?: ProposalProvenance;
+  provenance?: ProposalProvenance; inference?: InferenceUsageEvent;
 }>;
 
 export function sanitizeSummary(value: string, end: 'head' | 'tail' = 'head'): string {
@@ -59,6 +64,33 @@ function boundProvenance(value: ProposalProvenance | undefined) {
     hill: value.hill === undefined ? undefined : identifier(value.hill),
     whyNow: text(value.whyNow, 160),
   };
+}
+
+// A null token count means the provider did not report it; any other malformed value is rejected.
+export function boundInferenceUsage(value: unknown): InferenceUsageEvent {
+  const object = (item: unknown): Record<string, unknown> => {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) throw new Error('Invalid inference usage event');
+    return item as Record<string, unknown>;
+  };
+  const text = (item: unknown) => {
+    if (typeof item !== 'string' || identifier(item) !== item) throw new Error('Invalid inference usage event');
+    return item;
+  };
+  const count = (item: unknown) => {
+    if (item !== null && !(typeof item === 'number' && Number.isSafeInteger(item) && item >= 0)) throw new Error('Invalid inference usage event');
+    return item as number | null;
+  };
+  const input = object(value);
+  const usage = object(input.usage);
+  if (typeof input.latencyMs !== 'number' || !Number.isFinite(input.latencyMs) || input.latencyMs < 0) throw new Error('Invalid inference usage event');
+  const result = {
+    provider: text(input.provider), model: text(input.model), latencyMs: Math.round(input.latencyMs),
+    usage: { inputTokens: count(usage.inputTokens), cachedInputTokens: count(usage.cachedInputTokens), outputTokens: count(usage.outputTokens) },
+  };
+  if (input.fallback === undefined) return result;
+  const fallback = object(input.fallback);
+  return { ...result, fallback: { fromProvider: text(fallback.fromProvider), fromModel: text(fallback.fromModel),
+    toProvider: text(fallback.toProvider), toModel: text(fallback.toModel), reason: text(fallback.reason) } };
 }
 
 export function readLocalState(path: string): string | undefined {
@@ -96,9 +128,10 @@ export function openEngineEvents(stateDir: string) {
   const journal = join(stateDir, 'events.jsonl');
 
   function emit(event: EngineEvent) {
-    const { kind, strategy, firstTry, summary, goalId, contractHash, attemptId, category, outcome, commit, provenance } = event;
+    const { kind, strategy, firstTry, summary, goalId, contractHash, attemptId, category, outcome, commit, provenance, inference } = event;
     const row = { version: 1, ts: timestamp(), kind, strategy, firstTry, summary: sanitizeSummary(summary),
       provenance: boundProvenance(provenance),
+      inference: kind === 'inference.usage' || inference !== undefined ? boundInferenceUsage(inference) : undefined,
       goalId: goalId && identifier(goalId), contractHash: digest(contractHash), attemptId: attemptId && identifier(attemptId),
       category: category && identifier(category), outcome: outcome && identifier(outcome), commit: digest(commit) };
     const fd = openSync(journal, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY |
