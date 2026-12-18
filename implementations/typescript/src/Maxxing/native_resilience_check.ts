@@ -169,15 +169,15 @@ async function validateProposalProvenance(): Promise<void> {
     const state = new Map<string, unknown>([['proposals.json', [{ id: 'legacy', title: 'Legacy', rawPrompt: 'SECRET-PROMPT', unrelated: 'UNRELATED-FIELD' }]]]);
     const ok = { id: 'prov-ok', hill: 'fixture-hill', title: 'Ok', acceptance: 'Pass', nonGoals: [], dependsOn: [],
       whyNow: 'Needed now token=hunter2 ' + 'w'.repeat(400), editableFiles: ['file'], contextFiles: [], checks: [] };
-    const bad = { ...ok, id: 'prov-held', dependsOn: ['prov-ok'], whyNow: 'Waiting' };
+    const bad = { ...ok, id: 'prov-held', editableFiles: ['big'], whyNow: 'Waiting' };
     const landed = new Set<string>();
     let reply: unknown = { goals: [ok, bad] };
     const planner = (sink: typeof events) => ({
       objective: 'Fixture', reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'low' } as const,
-      manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: true, hillIds: ['fixture-hill'] },
-      readTip: () => tip, readObjective: () => 'Fixture', readTree: () => ({ paths: ['file'], sizes: new Map([['file', 1]]) }),
-      async infer(): Promise<string> { return assert.fail('Used patch inference'); },
-      async planInWorkspace() {
+      manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: false, hillIds: ['fixture-hill'] },
+      readTip: () => tip, readObjective: () => 'Fixture',
+      readTree: () => ({ paths: ['file', 'big'], sizes: new Map([['file', 1], ['big', 180_000]]) }),
+      async infer(): Promise<string> {
         const out = JSON.stringify(reply);
         reply = { goals: [], reason: 'Nothing further' };
         return out;

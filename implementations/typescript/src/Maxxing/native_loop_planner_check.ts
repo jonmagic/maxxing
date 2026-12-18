@@ -230,13 +230,14 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.equal(landed.size, workspace ? 4 : 0);
     assert.equal((state.get('proposals.json') as unknown[]).length, workspace ? 0 : 3);
   }
-  {
+  const treeCase = (reply: () => string) => {
     const state = new Map<string, unknown>();
     const landed = new Set<string>();
+    const order: string[] = [];
     let treeReads = 0;
-    await runLoop([], {
+    const run = () => runLoop([], {
       readLanded: () => landed,
-      runGoal(id) { landed.add(id); },
+      runGoal(id) { order.push(id); landed.add(id); },
       reportFailure(_id, error) { throw error; },
     }, {
       objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
@@ -245,13 +246,25 @@ export async function validateLoopPlannerFixture(): Promise<void> {
         treeReads++;
         return { paths: [readOnly], sizes: new Map([[readOnly, 100]]) };
       },
-      infer: async () => JSON.stringify({ goals: ['batch-a', 'batch-b', 'batch-c'].map(id =>
-        ({ ...first, id, dependsOn: [], editableFiles: [readOnly], contextFiles: [], checks: [] })) }),
+      infer: async () => reply(),
       now: () => wake, readFailures: () => null, readState: file => state.get(file),
       writeState(file, value) { state.set(file, value); },
     });
-    assert.deepEqual([...landed].sort(), ['batch-a', 'batch-b', 'batch-c']);
-    assert.equal(treeReads, 1, 'target proposal admission reads the planner tree once for the batch');
+    return { run, order, state, reads: () => treeReads };
+  };
+  const batch = (ids: string[]) => JSON.stringify({ goals: ids.map((id, index) =>
+    ({ ...first, id, dependsOn: index === 0 ? [] : [ids[index - 1]], editableFiles: [readOnly], contextFiles: [], checks: [] })) });
+  {
+    const { run, order, reads } = treeCase(() => batch(['batch-a', 'batch-b']));
+    await run();
+    assert.deepEqual(order, ['batch-a', 'batch-b']);
+    assert.equal(reads(), 1, 'target proposal admission reads the planner tree once for the batch');
+  }
+  {
+    const { run, order, state } = treeCase(() => batch(['batch-a', 'batch-b', 'batch-c']));
+    await assert.rejects(run(), /Invalid planner reply/);
+    assert.deepEqual(order, []);
+    assert.equal(state.has('admitted.json'), false);
   }
   const cases: {
     name: string;

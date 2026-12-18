@@ -33,7 +33,7 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     const record = new Map<string, unknown>();
     let calls = 0;
     for (let i = 0; i < 4; i++) {
-      await runLoop([goal('broken')], {
+      const pass = runLoop([goal('broken')], {
         readLanded: () => new Set(),
         runGoal() { assert.fail('Should not dispatch a blocked proposal'); },
         reportFailure(_id, error) { throw error; },
@@ -58,13 +58,40 @@ export async function validateLoopFailuresFixture(): Promise<void> {
         now: () => i * 600_000, readFailures: () => '{"broken":{"count":2,"reason":"token=private-key"}}',
         readState: file => record.get(file), writeState: (file, value) => { record.set(file, value); },
       }, undefined, { events, history });
+      // A known but unlanded dependency is not a valid target proposal.
+      if (i < 3) await assert.rejects(pass, /Invalid planner reply/);
+      else await pass;
     }
     assert.equal(calls, 3);
     assert.equal(readEvents(state, { kind: 'plan.finished' }).length, 3);
     assert.equal(readEvents(state, { kind: 'plan.skipped' })[0]?.category, 'empty-pass-limit');
     assert.equal(record.has('admitted.json'), false);
-    const held = record.get('proposals.json');
-    assert.ok(Array.isArray(held) && held.length === 3 && held.every(entry => entry.reason === 'needs-human'));
+    assert.equal(record.has('proposals.json'), false);
+
+    // Stale saved proposals (no current pass record) are held for a human, not admitted.
+    const staleIds = ['stale-one', 'stale-two', 'stale-three'];
+    const stale = new Map<string, unknown>([['proposals.json', staleIds.map(id => ({
+      id, dependsOn: [], title: id, whyNow: 'Fixture', acceptance: 'Pass', nonGoals: [], editableFiles: ['file'], contextFiles: [], checks: [],
+    }))]]);
+    let staleReplies = 0;
+    await runLoop([goal('broken')], {
+      readLanded: () => new Set(),
+      runGoal() { assert.fail('Should not dispatch held proposals'); },
+      reportFailure(_id, error) { throw error; },
+    }, {
+      objective: 'Hold stale steering', reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'low' },
+      manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: true },
+      readTip: () => 'd'.repeat(40), readObjective: () => 'Hold stale steering',
+      readTree: () => ({ paths: ['file'], sizes: new Map([['file', 42]]) }),
+      async infer() { staleReplies++; return JSON.stringify({ goals: [], reason: 'Waiting for a human' }); },
+      now: () => 0, readFailures: () => '{"broken":{"count":2,"reason":"blocked"}}',
+      readState: file => stale.get(file), writeState: (file, value) => { stale.set(file, value); },
+    });
+    assert.equal(staleReplies, 1);
+    assert.equal(stale.has('admitted.json'), false);
+    const heldSaved = stale.get('proposals.json') as Array<{ id: string; reason: string }>;
+    assert.deepEqual(heldSaved.map(item => item.id), staleIds);
+    assert.ok(heldSaved.every(item => item.reason === 'needs-human'));
 
     const landed = new Set(['done']);
     const dispatches: string[] = [];
@@ -94,8 +121,9 @@ export async function validateLoopFailuresFixture(): Promise<void> {
       boundary: () => ({ stop: undefined, dismissed: new Set(['dismissed']), retries: new Set<string>() }),
       retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
     });
-    await plan(true);
+    await assert.rejects(plan(true), /Invalid planner reply/);
     assert.equal(record.has('admitted.json'), false);
+    assert.deepEqual(dispatches, []);
     await plan(false);
     assert.deepEqual(dispatches, ['first', 'next']);
 

@@ -549,8 +549,12 @@ export function validatePlannerFixture(): void {
     assert.deepEqual(proposalsForHumanReview(raw, ids, inventory), { goals: [goal] });
     assert.deepEqual(boundedProposal(goal, ids, inventory), goal);
   }
-  const withContext = { ...second, contextFiles: orderedContext };
+  const withContext = { ...second, contextFiles: ['z.ts', 'main.ts', 'b-longer-than-z.ts'].map(name => root + name) };
   assert.deepEqual(planProposals(encode([first, withContext]), ids, inventory), { goals: [first, withContext] });
+  // A context path that differs from an editable path only by case is rejected.
+  const aliased = { ...second, contextFiles: [root + 'A.ts'] };
+  assert.throws(() => planProposals(encode([first, aliased]), ids, inventory), invalidReply);
+  assert.equal(boundedProposal(aliased, ids, inventory), undefined);
   // Without an inventory no path can match: an explicit empty array passes, any nonempty array fails.
   assert.deepEqual(proposalsForHumanReview(one, ids), { goals: [first] });
   assert.deepEqual(boundedProposal(first, ids), first);
