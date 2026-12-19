@@ -114,7 +114,7 @@ export function readLandings(target: string, options: ReadLandingsOptions = {}):
     } catch {
       branch = ref === 'HEAD' ? undefined : ref;
     }
-    const parsed = parseLandingLog(git(landingLogArgs(ref, limit)));
+    const parsed = parseLandingLog(git(landingLogArgs(tip, limit)));
     return Object.freeze({
       ...(branch ? { branch } : {}), tip, landings: Object.freeze(parsed.landings), rolledBack: Object.freeze(parsed.rolledBack),
       truncated: parsed.scanned >= limit,
