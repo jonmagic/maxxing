@@ -227,6 +227,40 @@ export function summarizeInferenceUsage(events: readonly EventRecord[]): Inferen
     tokens: Object.freeze({ input, cachedInput, output, reasoning }) });
 }
 
+export type LastProviderFailure = Readonly<{
+  goalId: string;
+  category: 'provider-outage' | 'network' | 'rate-limit';
+  phase: 'building' | 'reviewing' | 'unknown';
+}>;
+
+const providerFailureCategories: ReadonlySet<string> = new Set(['provider-outage', 'network', 'rate-limit']);
+const attemptPhases: Readonly<Record<string, 'building' | 'reviewing'>> = {
+  'Attempt phase: building': 'building',
+  'Attempt phase: reviewing': 'reviewing',
+};
+
+// Historical only: the last terminal attempt event decides, and the phase is the latest one recorded for that attempt.
+export function lastProviderFailure(events: readonly EventRecord[]): LastProviderFailure | undefined {
+  let index = events.length - 1;
+  while (index >= 0 && events[index].kind !== 'attempt.failed' && events[index].kind !== 'attempt.succeeded') index--;
+  if (index < 0) return undefined;
+  const failure = events[index];
+  const { goalId, attemptId, category } = failure;
+  if (failure.kind !== 'attempt.failed' || !goalId || !attemptId || !category || !providerFailureCategories.has(category)) return undefined;
+  let phase: LastProviderFailure['phase'] = 'unknown';
+  for (let i = index - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.kind === 'attempt.failed' || event.kind === 'attempt.succeeded') break;
+    if (event.goalId !== goalId || event.attemptId !== attemptId) continue;
+    if (event.kind === 'attempt.started') break;
+    if (event.kind === 'attempt.phase') {
+      phase = Object.hasOwn(attemptPhases, event.summary) ? attemptPhases[event.summary] : 'unknown';
+      break;
+    }
+  }
+  return Object.freeze({ goalId, category: category as LastProviderFailure['category'], phase });
+}
+
 export type OperatorStatus = Readonly<{
   version: 1;
   generatedAt: string;
@@ -241,6 +275,7 @@ export type OperatorStatus = Readonly<{
   goalStates: Readonly<Record<string, GoalState>>;
   engine: Readonly<{ paused: boolean; pausedAt?: string; pauseReason?: string; draining: boolean }>;
   providers: readonly ProviderStatus[];
+  lastProviderFailure?: LastProviderFailure;
   needsYou: readonly NeedsYouItem[];
   needsYouOverflow: number;
   warnings: readonly string[];
@@ -360,6 +395,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const items = needsYouItems({ awaiting, goals, states, failures, humanProposals, invalid: goalSet.invalid, active, paused, events });
   const limit = input.needsYouLimit ?? 5;
   const first = firstTryCounts(history.landings, events);
+  const providerFailure = lastProviderFailure(events);
   return Object.freeze({
     version: 1,
     generatedAt: now.toISOString(),
@@ -376,6 +412,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
       draining,
     }),
     providers: Object.freeze(providers),
+    ...(providerFailure ? { lastProviderFailure: providerFailure } : {}),
     needsYou: Object.freeze(items.slice(0, limit)),
     needsYouOverflow: Math.max(0, items.length - limit),
     warnings: Object.freeze(warnings),
@@ -453,6 +490,10 @@ export function formatOperatorStatus(status: OperatorStatus): string {
   for (const provider of troubled) {
     lines.push(`Provider: ${provider.name} ${provider.status}${provider.backingOff && provider.backoffUntil ? ` until ${provider.backoffUntil}` : ''}` +
       `${provider.lastCategory ? ` (${provider.lastCategory})` : ''}`);
+  }
+  if (status.lastProviderFailure) {
+    const failure = status.lastProviderFailure;
+    lines.push(`Last provider failure: ${failure.goalId} ${failure.category} during ${failure.phase}`);
   }
   if (status.needsYou.length) {
     lines.push('', 'Needs you:');
