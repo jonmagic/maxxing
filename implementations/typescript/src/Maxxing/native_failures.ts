@@ -212,7 +212,12 @@ export function goalAttempts(state: AttemptState, goalId: string, contractHash: 
   return {
     strategy: () => nextStrategy(history),
     previous: () => history.at(-1),
-    diagnostic: () => diagnostic,
+    diagnostic: () => {
+      const latest = history.at(-1);
+      return latest?.outcome === 'failed' && latest.category === 'patch-failed' && diagnostic === 'Invalid target edit path'
+        ? 'Invalid target edit path. Every edit needs its own string path, even for repeated edits to the same file.'
+        : diagnostic;
+    },
     begin(id: string, strategy: Strategy, route: { provider: string; model: string }) {
       if (active) throw new Error('Previous attempt is still active');
       const sink = state.events as { begin?: unknown; emit?: unknown } | null | undefined;
