@@ -274,6 +274,7 @@ export type OperatorStatus = Readonly<{
     escalated: number; dismissed: number; awaitingApproval: number; needsHuman: number; invalid: number;
   }>;
   goalStates: Readonly<Record<string, GoalState>>;
+  readyFailures?: Readonly<Record<string, number>>;
   engine: Readonly<{ paused: boolean; pausedAt?: string; pauseReason?: string; draining: boolean }>;
   providers: readonly ProviderStatus[];
   lastProviderFailure?: LastProviderFailure;
@@ -383,6 +384,11 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
               : parked ? 'parked'
                 : blocked ? 'blocked' : 'ready';
   }
+  const readyFailures: Record<string, number> = {};
+  for (const [id, state] of Object.entries(states)) {
+    const counted = failures.get(id)?.count;
+    if (state === 'ready' && counted !== undefined && Number.isSafeInteger(counted) && counted > 0) readyFailures[id] = counted;
+  }
   const count = (state: GoalState): number => Object.values(states).filter(value => value === state).length;
   const awaiting = [...approvals.values()].filter(approval => !decisions.has(approval.goalId) &&
     states[approval.goalId] !== 'landed' && states[approval.goalId] !== 'dismissed');
@@ -406,6 +412,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     ...(active ? { active } : {}),
     goals: Object.freeze({ ...tally, queued: tally.ready + tally.blocked + tally.running + tally.parked }),
     goalStates: Object.freeze(states),
+    ...(Object.keys(readyFailures).length ? { readyFailures: Object.freeze(readyFailures) } : {}),
     engine: Object.freeze({
       paused: paused !== undefined,
       ...(isRecord(paused) && typeof paused.pausedAt === 'string' ? { pausedAt: paused.pausedAt } : {}),
@@ -496,6 +503,10 @@ export function formatOperatorStatus(status: OperatorStatus): string {
   if (status.lastProviderFailure) {
     const failure = status.lastProviderFailure;
     lines.push(`Last provider failure: ${failure.goalId} ${failure.category} during ${failure.phase}`);
+  }
+  if (status.readyFailures) {
+    const entries = Object.entries(status.readyFailures).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    if (entries.length) lines.push(`Ready with counted failures: ${entries.map(([id, count]) => `${id}=${count}`).join(', ')}`);
   }
   if (status.needsYou.length) {
     lines.push('', 'Needs you:');
