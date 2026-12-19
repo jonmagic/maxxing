@@ -403,7 +403,12 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     const info = lstatSync(approvalsDirectory, { throwIfNoEntry: false });
     if (info) {
       if (!info.isDirectory()) throw new Error('not a directory');
-      for (const id of listGoalFiles(approvalsDirectory, '.json')) decisions.add(id);
+      const suffix = '.json';
+      for (const name of readdirSync(approvalsDirectory)) {
+        if (!name.endsWith(suffix)) continue;
+        const id = name.slice(0, -suffix.length);
+        if (isGoalId(id)) decisions.add(id);
+      }
     }
   } catch {
     approvalsReadable = false;
