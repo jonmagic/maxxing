@@ -218,8 +218,12 @@ export function goalAttempts(state: AttemptState, goalId: string, contractHash: 
     previous: () => history.at(-1),
     diagnostic: () => {
       const latest = history.at(-1);
-      return latest?.outcome === 'failed' && latest.category === 'patch-failed' && diagnostic === 'Invalid target edit path'
-        ? 'Invalid target edit path. Every edit needs its own string path, even for repeated edits to the same file.'
+      if (latest?.outcome !== 'failed' || latest.category !== 'patch-failed') return diagnostic;
+      if (diagnostic === 'Invalid target edit path') {
+        return 'Invalid target edit path. Every edit needs its own string path, even for repeated edits to the same file.';
+      }
+      return diagnostic === 'Builder reply rejected before checks: Invalid native contract: trailing JSON data'
+        ? `${diagnostic}. Return one JSON object with one edits array. Stop at the closing brace. Do not append explanations or a corrected patch.`
         : diagnostic;
     },
     begin(id: string, strategy: Strategy, route: { provider: string; model: string }) {
