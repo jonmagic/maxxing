@@ -355,10 +355,28 @@ function readFailureCounts(value: unknown): Map<string, Readonly<{ count: number
   return failures;
 }
 
-function needsHumanProposals(value: unknown): Readonly<{ id: string; title: string }>[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap(entry => isRecord(entry) && entry.reason === 'needs-human' && typeof entry.id === 'string'
-    ? [{ id: entry.id, title: typeof entry.title === 'string' ? entry.title : entry.id }] : []);
+function needsHumanProposals(value: unknown, warnings: string[]): Readonly<{ id: string; title: string }>[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    warnings.push('Invalid proposals.json');
+    return [];
+  }
+  let invalid = false;
+  const result: { id: string; title: string }[] = [];
+  for (const entry of value) {
+    if (!isRecord(entry)) {
+      invalid = true;
+      continue;
+    }
+    if (entry.reason !== 'needs-human') continue;
+    if (!isGoalId(entry.id)) {
+      invalid = true;
+      continue;
+    }
+    result.push({ id: entry.id, title: typeof entry.title === 'string' ? entry.title : entry.id });
+  }
+  if (invalid) warnings.push('Invalid proposals.json');
+  return result;
 }
 
 // The default park threshold matches the existing engine, which parks a goal after two failed attempts.
@@ -440,7 +458,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   } catch {
     warnings.push('Invalid failures.json');
   }
-  const proposals = safeRead(warnings, 'proposals.json', () => needsHumanProposals(readJsonFile(join(stateDir, stateFiles.proposals))), []);
+  const proposals = safeRead(warnings, 'proposals.json', () => needsHumanProposals(readJsonFile(join(stateDir, stateFiles.proposals)), warnings), []);
   const retries = validRetryIds(stateDir, warnings);
   const dismissed = listGoalFiles(join(stateDir, stateFiles.dismissed), '.json', warnings, 'Invalid dismissed directory');
   const escalated = listGoalFiles(join(stateDir, stateFiles.escalations), '.json', warnings, 'Invalid escalations directory');
