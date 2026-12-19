@@ -402,7 +402,18 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   }
   const paused = safeRead(warnings, 'paused.json', () => readJsonFile(join(stateDir, stateFiles.paused)), { pausedAt: 'unknown' });
   const draining = safeRead(warnings, 'drain.json', () => readJsonFile(join(stateDir, stateFiles.drain)) !== undefined, false);
-  const providers = safeRead(warnings, 'provider-health.json', () => parseProviderHealth(readJsonFile(join(stateDir, stateFiles.providerHealth)), now), []);
+  let providers: ProviderStatus[] = [];
+  try {
+    const healthRoot = readJsonFile(join(stateDir, stateFiles.providerHealth));
+    if (healthRoot !== undefined) {
+      providers = parseProviderHealth(healthRoot, now);
+      if (!isRecord(healthRoot) || !isRecord(healthRoot.providers) || providers.length < Object.keys(healthRoot.providers).length) {
+        warnings.push('Invalid provider-health.json');
+      }
+    }
+  } catch {
+    warnings.push('Invalid provider-health.json');
+  }
   let failures = new Map<string, Readonly<{ count: number; reason: string }>>();
   try {
     const failureRoot = readJsonFile(join(stateDir, stateFiles.failures));
