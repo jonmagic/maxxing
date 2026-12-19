@@ -267,7 +267,7 @@ export function lastProviderFailure(events: readonly EventRecord[]): LastProvide
 export type OperatorStatus = Readonly<{
   version: 1;
   generatedAt: string;
-  git: Readonly<{ branch?: string; tip?: string; error?: string }>;
+  git: Readonly<{ branch?: string; tip?: string; error?: string; rollbackTargets?: number }>;
   landed: Readonly<{ count: number; firstTry: number; firstTryRate: number | null; firstTryKnown?: number }>;
   inferenceUsage: InferenceUsageSummary;
   active?: ActiveAttempt;
@@ -477,11 +477,12 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const items = needsYouItems({ awaiting, goals, states, failures, humanProposals, invalid: goalSet.invalid, active, paused, events });
   const limit = input.needsYouLimit ?? 5;
   const first = firstTryCounts(history.landings, events);
+  const rollbackTargets = new Set(history.rolledBack).size;
   const providerFailure = lastProviderFailure(events);
   return Object.freeze({
     version: 1,
     generatedAt: now.toISOString(),
-    git: Object.freeze({ ...(history.branch ? { branch: history.branch } : {}), ...(history.tip ? { tip: history.tip } : {}), ...(history.error ? { error: history.error } : {}) }),
+    git: Object.freeze({ ...(history.branch ? { branch: history.branch } : {}), ...(history.tip ? { tip: history.tip } : {}), ...(history.error ? { error: history.error } : {}), ...(rollbackTargets > 0 ? { rollbackTargets } : {}) }),
     landed: Object.freeze({ count: first.count, firstTry: first.firstTry, firstTryRate: first.known ? Math.round(1000 * first.firstTry / first.known) / 10 : null, ...(first.known > 0 && first.known < first.count ? { firstTryKnown: first.known } : {}) }),
     inferenceUsage: summarizeInferenceUsage(events),
     ...(active ? { active } : {}),
@@ -574,6 +575,7 @@ export function formatOperatorStatus(status: OperatorStatus): string {
     `parked ${goals.parked}, needs you ${status.needsYou.length + status.needsYouOverflow}.`);
   const branch = status.git.branch ?? 'detached';
   lines.push(status.git.tip ? `Target: ${branch} at ${status.git.tip.slice(0, 12)}` : `Target: ${status.git.error ?? 'unknown'}`);
+  if (status.git.rollbackTargets) lines.push(`Rollback targets in scanned history: ${status.git.rollbackTargets}`);
   const engine = status.engine.draining ? 'draining'
     : status.engine.paused ? `paused${status.engine.pauseReason ? ` (${status.engine.pauseReason})` : ''}`
       : status.active?.state === 'running' ? 'active'
