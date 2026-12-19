@@ -125,17 +125,25 @@ export function readLandings(target: string, options: ReadLandingsOptions = {}):
   }
 }
 
-// A goal counts as landed when a landing carries one of its current contract hashes, so editing a goal's contract
-// makes it runnable again. Landings without a Contract-Hash trailer, and goals with no known hash, match by Goal-Id.
+// A goal counts as landed when one landing has the goal's own ID and one of its current contract hashes, so editing a
+// goal's contract makes it runnable again. Landings without a Contract-Hash trailer, and goals with no known hash,
+// match by Goal-Id alone.
 export function landedGoalIds(landings: readonly Landing[], goals: readonly Readonly<{ id: string; contractHashes: readonly string[] }>[]): Set<string> {
-  const byHash = new Set(landings.flatMap(landing => landing.contractHash ? [landing.contractHash] : []));
-  const byId = new Set(landings.map(landing => landing.goalId));
-  const hashlessById = new Set(landings.flatMap(landing => landing.contractHash ? [] : [landing.goalId]));
+  const hashesById = new Map<string, Set<string>>();
+  const hashlessById = new Set<string>();
+  for (const landing of landings) {
+    if (landing.contractHash) {
+      const hashes = hashesById.get(landing.goalId);
+      if (hashes) hashes.add(landing.contractHash);
+      else hashesById.set(landing.goalId, new Set([landing.contractHash]));
+    } else hashlessById.add(landing.goalId);
+  }
   const landed = new Set<string>();
   for (const goal of goals) {
+    const hashes = hashesById.get(goal.id);
     const matched = goal.contractHashes.length
-      ? goal.contractHashes.some(hash => byHash.has(hash)) || hashlessById.has(goal.id)
-      : byId.has(goal.id);
+      ? goal.contractHashes.some(hash => hashes?.has(hash) === true) || hashlessById.has(goal.id)
+      : hashesById.has(goal.id) || hashlessById.has(goal.id);
     if (matched) landed.add(goal.id);
   }
   return landed;
