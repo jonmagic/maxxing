@@ -398,8 +398,10 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   try {
     const failureRoot = readJsonFile(join(stateDir, stateFiles.failures));
     if (failureRoot !== undefined) {
-      if (isRecord(failureRoot)) failures = readFailureCounts(failureRoot);
-      else warnings.push('Invalid failures.json');
+      if (isRecord(failureRoot)) {
+        failures = readFailureCounts(failureRoot);
+        if (failures.size < Object.keys(failureRoot).length) warnings.push('Invalid failures.json');
+      } else warnings.push('Invalid failures.json');
     }
   } catch {
     warnings.push('Invalid failures.json');
