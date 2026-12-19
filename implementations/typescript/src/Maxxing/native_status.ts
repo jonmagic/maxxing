@@ -545,7 +545,9 @@ function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
   }
   for (const goal of byPriority.filter(goal => input.states[goal.id] === 'parked')) {
     const reason = input.failures.get(goal.id)?.reason;
-    items.push({ kind: 'parked', goalId: goal.id, summary: `${goal.id} parked${reason ? `: ${reason.split('\n')[0].slice(0, 160)}` : ''}`, command: operatorCommands.retry(goal.id), retryResetsFailures: true, ...countedFailures(input, goal.id) });
+    const preview = reason ? reason.split('\n')[0].slice(0, 160) : '';
+    const unsafe = /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u2028-\u202E\u2066-\u2069]/.test(preview);
+    items.push({ kind: 'parked', goalId: goal.id, summary: `${goal.id} parked${reason && !unsafe ? `: ${preview}` : ''}`, command: operatorCommands.retry(goal.id), retryResetsFailures: true, ...countedFailures(input, goal.id) });
   }
   for (const entry of input.invalid) {
     items.push({ kind: 'invalid-goal', goalId: entry.id, summary: `Fix ${entry.file}: ${entry.error}`, command: operatorCommands.edit(entry.file) });
