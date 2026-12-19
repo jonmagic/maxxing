@@ -394,7 +394,16 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const paused = safeRead(warnings, 'paused.json', () => readJsonFile(join(stateDir, stateFiles.paused)), { pausedAt: 'unknown' });
   const draining = safeRead(warnings, 'drain.json', () => readJsonFile(join(stateDir, stateFiles.drain)) !== undefined, false);
   const providers = safeRead(warnings, 'provider-health.json', () => parseProviderHealth(readJsonFile(join(stateDir, stateFiles.providerHealth)), now), []);
-  const failures = safeRead(warnings, 'failures.json', () => readFailureCounts(readJsonFile(join(stateDir, stateFiles.failures))), new Map());
+  let failures = new Map<string, Readonly<{ count: number; reason: string }>>();
+  try {
+    const failureRoot = readJsonFile(join(stateDir, stateFiles.failures));
+    if (failureRoot !== undefined) {
+      if (isRecord(failureRoot)) failures = readFailureCounts(failureRoot);
+      else warnings.push('Invalid failures.json');
+    }
+  } catch {
+    warnings.push('Invalid failures.json');
+  }
   const proposals = safeRead(warnings, 'proposals.json', () => needsHumanProposals(readJsonFile(join(stateDir, stateFiles.proposals))), []);
   const retries = validRetryIds(stateDir, warnings);
   const dismissed = listGoalFiles(join(stateDir, stateFiles.dismissed), '.json', warnings, 'Invalid dismissed directory');
