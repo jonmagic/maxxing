@@ -40,11 +40,11 @@ export function classifyFailure(error: unknown): FailureCategory {
   return 'patch-failed';
 }
 
-export function boundDiagnostic(text: string, limit = 1000): string {
+export function boundDiagnostic(text: string, limit = 1000, head = Math.min(256, Math.floor(limit / 3))): string {
   const bytes = Buffer.from(text);
   if (bytes.length <= limit) return text;
   const marker = '[truncated]';
-  let end = Math.min(256, Math.floor(limit / 3));
+  let end = head;
   while ((bytes[end] & 0xc0) === 0x80) end--;
   let start = bytes.length - (limit - end - marker.length);
   while ((bytes[start] & 0xc0) === 0x80) start++;
@@ -236,9 +236,12 @@ export function goalAttempts(state: AttemptState, goalId: string, contractHash: 
       if (!active) return;
       const { id, strategy, events } = active;
       const category = classifyFailure(error);
-      const message = boundDiagnostic(failureMessage(error));
+      const raw = failureMessage(error);
+      const bounded = boundDiagnostic(raw);
+      const message = category === 'check-failed' && raw.startsWith('Target checks rejected the candidate: {"args":')
+        ? boundDiagnostic(raw, 1000, 600) : bounded;
       const row: AttemptRecord = { attempt: id, strategy, outcome: 'failed', category, tree,
-        timestamp: new Date().toISOString(), signature: failureSignature(category, message) };
+        timestamp: new Date().toISOString(), signature: failureSignature(category, bounded) };
       try {
         events?.emit({ kind: 'attempt.failed', outcome: 'failed', category, summary: `Attempt failed: ${category}` });
         state.history?.record(goalId, contractHash, row, message);
