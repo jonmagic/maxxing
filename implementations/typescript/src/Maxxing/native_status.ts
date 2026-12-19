@@ -266,7 +266,7 @@ export type OperatorStatus = Readonly<{
   version: 1;
   generatedAt: string;
   git: Readonly<{ branch?: string; tip?: string; error?: string }>;
-  landed: Readonly<{ count: number; firstTry: number; firstTryRate: number | null }>;
+  landed: Readonly<{ count: number; firstTry: number; firstTryRate: number | null; firstTryKnown?: number }>;
   inferenceUsage: InferenceUsageSummary;
   active?: ActiveAttempt;
   goals: Readonly<{
@@ -401,7 +401,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     version: 1,
     generatedAt: now.toISOString(),
     git: Object.freeze({ ...(history.branch ? { branch: history.branch } : {}), ...(history.tip ? { tip: history.tip } : {}), ...(history.error ? { error: history.error } : {}) }),
-    landed: Object.freeze({ count: first.count, firstTry: first.firstTry, firstTryRate: first.known ? Math.round(1000 * first.firstTry / first.known) / 10 : null }),
+    landed: Object.freeze({ count: first.count, firstTry: first.firstTry, firstTryRate: first.known ? Math.round(1000 * first.firstTry / first.known) / 10 : null, ...(first.known > 0 && first.known < first.count ? { firstTryKnown: first.known } : {}) }),
     inferenceUsage: summarizeInferenceUsage(events),
     ...(active ? { active } : {}),
     goals: Object.freeze({ ...tally, queued: tally.ready + tally.blocked + tally.running + tally.parked }),
@@ -471,7 +471,7 @@ function plural(count: number, word: string): string {
 
 export function formatOperatorStatus(status: OperatorStatus): string {
   const lines: string[] = [];
-  const rate = status.landed.firstTryRate === null ? '' : ` (${status.landed.firstTryRate}% first-try)`;
+  const rate = status.landed.firstTryRate === null ? '' : ` (${status.landed.firstTryRate}% first-try${status.landed.firstTryKnown === undefined ? '' : `, ${status.landed.firstTry} of ${status.landed.firstTryKnown} known`})`;
   const goals = status.goals;
   lines.push(`Landed ${status.landed.count}${rate}. Running ${goals.running}, ready ${goals.ready}, blocked ${goals.blocked}, ` +
     `parked ${goals.parked}, needs you ${status.needsYou.length + status.needsYouOverflow}.`);
