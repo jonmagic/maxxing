@@ -40,7 +40,11 @@ export function classifyFailure(error: unknown): FailureCategory {
   return 'patch-failed';
 }
 
-export function boundDiagnostic(text: string, limit = 1000, head = Math.min(256, Math.floor(limit / 3))): string {
+export function boundDiagnostic(text: string, limit = 1000): string {
+  return boundDiagnosticWithPrefix(text, limit, Math.min(256, Math.floor(limit / 3)));
+}
+
+function boundDiagnosticWithPrefix(text: string, limit: number, head: number): string {
   const bytes = Buffer.from(text);
   if (bytes.length <= limit) return text;
   const marker = '[truncated]';
@@ -239,7 +243,7 @@ export function goalAttempts(state: AttemptState, goalId: string, contractHash: 
       const raw = failureMessage(error);
       const bounded = boundDiagnostic(raw);
       const message = category === 'check-failed' && raw.startsWith('Target checks rejected the candidate: {"args":')
-        ? boundDiagnostic(raw, 1000, 600) : bounded;
+        ? boundDiagnosticWithPrefix(raw, 1000, 600) : bounded;
       const row: AttemptRecord = { attempt: id, strategy, outcome: 'failed', category, tree,
         timestamp: new Date().toISOString(), signature: failureSignature(category, bounded) };
       try {
