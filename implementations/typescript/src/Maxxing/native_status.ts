@@ -13,7 +13,7 @@ import {
 } from './native_operator_state.ts';
 import type { EventRecord, PendingApproval } from './native_operator_state.ts';
 
-import { parseApprovalRecord, parseRetryRequest } from './native_actions.ts';
+import { parseApprovalRecord, parseRetryRequest, readDrain } from './native_actions.ts';
 
 export { readEvents } from './native_operator_state.ts';
 
@@ -401,7 +401,14 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     warnings.push('active-attempt.json: invalid heartbeat');
   }
   const paused = safeRead(warnings, 'paused.json', () => readJsonFile(join(stateDir, stateFiles.paused)), { pausedAt: 'unknown' });
-  const draining = safeRead(warnings, 'drain.json', () => readJsonFile(join(stateDir, stateFiles.drain)) !== undefined, false);
+  const draining = (() => {
+    try {
+      return readDrain(stateDir) !== undefined;
+    } catch {
+      warnings.push('Invalid drain.json');
+      return true;
+    }
+  })();
   let providers: ProviderStatus[] = [];
   try {
     const healthRoot = readJsonFile(join(stateDir, stateFiles.providerHealth));
