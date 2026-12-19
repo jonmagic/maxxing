@@ -601,6 +601,7 @@ export function formatOperatorStatus(status: OperatorStatus): string {
   const goals = status.goals;
   lines.push(`Landed ${status.landed.count}${rate}. Running ${goals.running}, ready ${goals.ready}, blocked ${goals.blocked}, ` +
     `parked ${goals.parked}, needs you ${status.needsYou.length + status.needsYouOverflow}.`);
+  if (goals.total > 0) lines.push(`Current goals · ${goals.landed} of ${goals.total} landed, ${goals.escalated} escalated.`);
   const branch = status.git.branch ?? 'detached';
   lines.push(status.git.tip ? `Target: ${branch} at ${status.git.tip.slice(0, 12)}` : `Target: ${status.git.error ?? 'unknown'}`);
   if (status.git.rollbackTargets) lines.push(`Rollback targets in scanned history: ${status.git.rollbackTargets}`);
