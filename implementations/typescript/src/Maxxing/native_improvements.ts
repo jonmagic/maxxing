@@ -30,6 +30,11 @@ function replayRetries(events: readonly EventRecord[], failures: ReadonlyMap<str
       pending.clear();
       continue;
     }
+    if (kind === 'engine.started') {
+      pending.clear();
+      started.clear();
+      continue;
+    }
     if (!goalId) continue;
     if (kind === 'goal.parked' || kind === 'goal.escalated') pending.delete(goalId);
     if (kind === 'attempt.started') {
