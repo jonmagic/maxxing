@@ -297,10 +297,14 @@ export type OperatorStatusInput = Readonly<{
   needsYouLimit?: number;
 }>;
 
-function listGoalFiles(directory: string, suffix: string): Set<string> {
+function listGoalFiles(directory: string, suffix: string, warnings: string[], warning: string): Set<string> {
   try {
+    const info = lstatSync(directory, { throwIfNoEntry: false });
+    if (!info) return new Set();
+    if (!info.isDirectory()) throw new Error('not a directory');
     return new Set(readdirSync(directory).filter(name => name.endsWith(suffix)).map(name => name.slice(0, -suffix.length)).filter(isGoalId));
   } catch {
+    warnings.push(warning);
     return new Set();
   }
 }
@@ -393,8 +397,8 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const failures = safeRead(warnings, 'failures.json', () => readFailureCounts(readJsonFile(join(stateDir, stateFiles.failures))), new Map());
   const proposals = safeRead(warnings, 'proposals.json', () => needsHumanProposals(readJsonFile(join(stateDir, stateFiles.proposals))), []);
   const retries = validRetryIds(stateDir, warnings);
-  const dismissed = listGoalFiles(join(stateDir, stateFiles.dismissed), '.json');
-  const escalated = listGoalFiles(join(stateDir, stateFiles.escalations), '.json');
+  const dismissed = listGoalFiles(join(stateDir, stateFiles.dismissed), '.json', warnings, 'Invalid dismissed directory');
+  const escalated = listGoalFiles(join(stateDir, stateFiles.escalations), '.json', warnings, 'Invalid escalations directory');
   const approvals = pendingApprovals(events);
   const approvalsDirectory = join(stateDir, stateFiles.approvals);
   const decisions = new Set<string>();
