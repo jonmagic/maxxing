@@ -340,8 +340,8 @@ function validRetryIds(stateDir: string, warnings: string[]): Set<string> {
 function safeRead<T>(warnings: string[], label: string, read: () => T, fallback: T): T {
   try {
     return read();
-  } catch (error) {
-    warnings.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+  } catch {
+    warnings.push(`Invalid ${label}`);
     return fallback;
   }
 }
