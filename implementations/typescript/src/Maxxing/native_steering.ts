@@ -221,15 +221,23 @@ export function hillSection(hills: string | undefined, hill: string): string | u
 
 export function buildWorkerSteeringBlock(steering: Steering, options: Readonly<{ hill?: string; maxBytes?: number }> = {}): string {
   const limit = options.maxBytes ?? 8 * 1024;
-  const sections: string[] = [];
-  if (steering.ambition?.text) sections.push(`## Ambition\n\n${clip(steering.ambition.text, Math.floor(limit * 0.2))}`);
-  if (steering.constraints?.text) sections.push(`## Constraints\n\n${clip(steering.constraints.text, Math.floor(limit * 0.4))}`);
-  if (options.hill) {
-    const section = hillSection(steering.hills?.text, options.hill);
-    sections.push(section ? `## Active hill\n\n${clip(section, Math.floor(limit * 0.3))}` : `## Active hill\n\n${clip(options.hill, 256)}`);
-  } else if (steering.hills?.text) sections.push(`## Hills\n\n${clip(steering.hills.text, Math.floor(limit * 0.3))}`);
-  sections.push(`## Protected paths\n\nDo not edit outside your authorized paths. Changes to these paths require operator approval: ${steering.protectedPaths.join(', ')}`);
-  return clip(`# Repository steering\n\n${sections.join('\n\n')}`, limit);
+  const render = (constraints: string | undefined): string => {
+    const sections: string[] = [];
+    if (steering.ambition?.text) sections.push(`## Ambition\n\n${clip(steering.ambition.text, Math.floor(limit * 0.2))}`);
+    if (constraints !== undefined) sections.push(`## Constraints\n\n${constraints}`);
+    if (options.hill) {
+      const section = hillSection(steering.hills?.text, options.hill);
+      sections.push(section ? `## Active hill\n\n${clip(section, Math.floor(limit * 0.3))}` : `## Active hill\n\n${clip(options.hill, 256)}`);
+    } else if (steering.hills?.text) sections.push(`## Hills\n\n${clip(steering.hills.text, Math.floor(limit * 0.3))}`);
+    sections.push(`## Protected paths\n\nDo not edit outside your authorized paths. Changes to these paths require operator approval: ${steering.protectedPaths.join(', ')}`);
+    return `# Repository steering\n\n${sections.join('\n\n')}`;
+  };
+  const constraintsText = steering.constraints?.text || undefined;
+  if (constraintsText !== undefined) {
+    const full = render(constraintsText);
+    if (Buffer.byteLength(full, 'utf8') <= limit) return full;
+  }
+  return clip(render(constraintsText === undefined ? undefined : clip(constraintsText, Math.floor(limit * 0.4))), limit);
 }
 
 export type PlannerSteeringInput = Readonly<{
