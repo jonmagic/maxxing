@@ -221,6 +221,8 @@ export class CommandStalledError extends Error {
   }
 }
 
+const fingerprintFailures = new WeakMap<Error, string>();
+
 export function workspaceProgress(cwd: string, git: string, env: Record<string, string>,
   windowMs: number, intervalMs = Math.min(windowMs, 5000)): WorkspaceProgress {
   return {
@@ -235,7 +237,14 @@ export function workspaceProgress(cwd: string, git: string, env: Record<string, 
         const result = await runCommand([git, '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...args], {
           cwd, env, timeoutMs: 5000, maxOutputBytes: 8 * 1024 * 1024,
         });
-        if (result.termination !== 'exit' || result.code !== 0) throw new Error('Could not fingerprint workspace Git state');
+        if (result.termination !== 'exit' || result.code !== 0) {
+          const failed = new Error('Could not fingerprint workspace Git state');
+          const operation = args[0] === 'rev-parse' || args[0] === 'status' || args[0] === 'diff' ? args[0] : undefined;
+          const termination = result.termination === 'exit' || result.termination === 'signal'
+            || result.termination === 'timeout' || result.termination === 'output_limit' ? result.termination : undefined;
+          if (operation && termination) fingerprintFailures.set(failed, `${operation}: ${termination}`);
+          throw failed;
+        }
         hash.update(result.stdout).update('\0');
       }
       return hash.digest('hex');
@@ -324,7 +333,10 @@ export async function runCommand(argv: readonly string[], options: CommandOption
         previousFingerprint = next;
         progressTimer = setTimeout(() => { void sampleProgress(); }, progress.intervalMs);
       } catch (error) {
-        if (!exited && !reason) fail(new Error('Workspace progress observation failed', { cause: error }));
+        if (!exited && !reason) {
+          const detail = error instanceof Error ? fingerprintFailures.get(error) : undefined;
+          fail(new Error(detail ? `Workspace progress observation failed (git ${detail})` : 'Workspace progress observation failed', { cause: error }));
+        }
       }
     }
 
