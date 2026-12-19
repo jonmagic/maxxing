@@ -13,6 +13,8 @@ import {
 } from './native_operator_state.ts';
 import type { EventRecord, PendingApproval } from './native_operator_state.ts';
 
+import { parseRetryRequest } from './native_actions.ts';
+
 export { readEvents } from './native_operator_state.ts';
 
 // A goal as the operator sees it, whether it came from a Markdown goal file or a JSON manifest entry.
@@ -303,6 +305,34 @@ function listGoalFiles(directory: string, suffix: string): Set<string> {
   }
 }
 
+// Read-only: only well-formed requests count, and warnings never carry file contents, paths or error text.
+function validRetryIds(stateDir: string, warnings: string[]): Set<string> {
+  const directory = join(stateDir, stateFiles.retryRequests);
+  const valid = new Set<string>();
+  let names: string[];
+  try {
+    const info = lstatSync(directory, { throwIfNoEntry: false });
+    if (!info) return valid;
+    if (!info.isDirectory()) throw new Error('not a directory');
+    names = readdirSync(directory);
+  } catch {
+    warnings.push('Invalid retry directory');
+    return valid;
+  }
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const id = name.slice(0, -'.json'.length);
+    if (!isGoalId(id)) continue;
+    try {
+      parseRetryRequest(readJsonFile(join(directory, name)), id);
+      valid.add(id);
+    } catch {
+      warnings.push(`Invalid retry request for ${id}`);
+    }
+  }
+  return valid;
+}
+
 function safeRead<T>(warnings: string[], label: string, read: () => T, fallback: T): T {
   try {
     return read();
@@ -362,7 +392,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const providers = safeRead(warnings, 'provider-health.json', () => parseProviderHealth(readJsonFile(join(stateDir, stateFiles.providerHealth)), now), []);
   const failures = safeRead(warnings, 'failures.json', () => readFailureCounts(readJsonFile(join(stateDir, stateFiles.failures))), new Map());
   const proposals = safeRead(warnings, 'proposals.json', () => needsHumanProposals(readJsonFile(join(stateDir, stateFiles.proposals))), []);
-  const retries = listGoalFiles(join(stateDir, stateFiles.retryRequests), '.json');
+  const retries = validRetryIds(stateDir, warnings);
   const dismissed = listGoalFiles(join(stateDir, stateFiles.dismissed), '.json');
   const escalated = listGoalFiles(join(stateDir, stateFiles.escalations), '.json');
   const decisions = listGoalFiles(join(stateDir, stateFiles.approvals), '.json');
