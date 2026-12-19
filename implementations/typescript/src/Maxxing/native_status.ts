@@ -13,7 +13,7 @@ import {
 } from './native_operator_state.ts';
 import type { EventRecord, PendingApproval } from './native_operator_state.ts';
 
-import { parseRetryRequest } from './native_actions.ts';
+import { parseApprovalRecord, parseRetryRequest } from './native_actions.ts';
 
 export { readEvents } from './native_operator_state.ts';
 
@@ -395,8 +395,20 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const retries = validRetryIds(stateDir, warnings);
   const dismissed = listGoalFiles(join(stateDir, stateFiles.dismissed), '.json');
   const escalated = listGoalFiles(join(stateDir, stateFiles.escalations), '.json');
-  const decisions = listGoalFiles(join(stateDir, stateFiles.approvals), '.json');
   const approvals = pendingApprovals(events);
+  const approvalsDirectory = join(stateDir, stateFiles.approvals);
+  const decisions = new Set<string>();
+  let approvalsReadable = true;
+  try {
+    const info = lstatSync(approvalsDirectory, { throwIfNoEntry: false });
+    if (info) {
+      if (!info.isDirectory()) throw new Error('not a directory');
+      for (const id of listGoalFiles(approvalsDirectory, '.json')) decisions.add(id);
+    }
+  } catch {
+    approvalsReadable = false;
+    warnings.push('Invalid approvals directory');
+  }
 
   const goals = goalSet.goals;
   const landedIds = landedGoalIds(history.landings, goals);
@@ -420,8 +432,21 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     if (state === 'ready' && counted !== undefined && Number.isSafeInteger(counted) && counted > 0) readyFailures[id] = counted;
   }
   const count = (state: GoalState): number => Object.values(states).filter(value => value === state).length;
-  const awaiting = [...approvals.values()].filter(approval => !decisions.has(approval.goalId) &&
-    states[approval.goalId] !== 'landed' && states[approval.goalId] !== 'dismissed');
+  const open = [...approvals.values()].filter(approval => states[approval.goalId] !== 'landed' && states[approval.goalId] !== 'dismissed');
+  if (approvalsReadable) {
+    for (const approval of open) {
+      if (!decisions.has(approval.goalId)) continue;
+      try {
+        const record = parseApprovalRecord(readJsonFile(join(approvalsDirectory, `${approval.goalId}.json`)), approval.goalId);
+        if (record.expectedAttemptId !== approval.attemptId || record.expectedCommit !== approval.commit) {
+          warnings.push(`Stale approval decision for ${approval.goalId}`);
+        }
+      } catch {
+        warnings.push(`Invalid approval decision for ${approval.goalId}`);
+      }
+    }
+  }
+  const awaiting = approvalsReadable ? open.filter(approval => !decisions.has(approval.goalId)) : [];
   const humanProposals = proposals.filter(proposal => !known.has(proposal.id) && !dismissed.has(proposal.id));
   const tally = {
     total: goals.length, landed: count('landed'), ready: count('ready'), blocked: count('blocked'), running: count('running'),
