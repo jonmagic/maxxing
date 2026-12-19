@@ -389,8 +389,17 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   if (history.error) warnings.push(history.error);
   if (history.truncated) warnings.push('landing history was truncated; older landings are not counted');
   const events = safeRead(warnings, 'events.jsonl', () => readEvents(stateDir), []);
-  const active = safeRead(warnings, 'active-attempt.json',
-    () => parseActiveAttempt(readJsonFile(join(stateDir, stateFiles.activeAttempt)), input.isAlive ?? processAlive), undefined);
+  let active: ActiveAttempt | undefined;
+  try {
+    const heartbeat = readJsonFile(join(stateDir, stateFiles.activeAttempt));
+    if (heartbeat !== undefined) {
+      active = parseActiveAttempt(heartbeat, input.isAlive ?? processAlive);
+      if (active === undefined) warnings.push('active-attempt.json: invalid heartbeat');
+    }
+  } catch {
+    active = undefined;
+    warnings.push('active-attempt.json: invalid heartbeat');
+  }
   const paused = safeRead(warnings, 'paused.json', () => readJsonFile(join(stateDir, stateFiles.paused)), { pausedAt: 'unknown' });
   const draining = safeRead(warnings, 'drain.json', () => readJsonFile(join(stateDir, stateFiles.drain)) !== undefined, false);
   const providers = safeRead(warnings, 'provider-health.json', () => parseProviderHealth(readJsonFile(join(stateDir, stateFiles.providerHealth)), now), []);
