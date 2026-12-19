@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isCounted, type FailureCategory } from './native_failures.ts';
 import { goalHash, targetGoalHash } from './native_contracts.ts';
 import { boundInferenceUsage } from './native_events.ts';
 import { landedGoalIds, readLandings } from './native_landings.ts';
@@ -439,7 +440,8 @@ function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
       command: operatorCommands.approve(approval.goalId, approval.attemptId, approval.commit) });
   }
   const byPriority = [...input.goals].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
-  const lastEscalation = new Map(input.events.filter(event => event.kind === 'goal.escalated' && event.goalId).map(event => [event.goalId, event.summary]));
+  const lastEscalation = new Map(input.events.filter(event => event.kind === 'goal.escalated' && event.goalId).map(event => [event.goalId,
+    typeof event.category === 'string' && isCounted(event.category as FailureCategory) ? `${event.summary} (${event.category})` : event.summary]));
   for (const goal of byPriority.filter(goal => input.states[goal.id] === 'escalated')) {
     items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id) });
   }
