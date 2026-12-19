@@ -13,6 +13,8 @@ export type DoctorProbes = Readonly<{
 }>;
 
 const providers = ['copilot', 'codex', 'claude'];
+const rootRequired = ['HEAD', 'config', 'objects', 'refs'];
+const rootAllowed = new Set([...rootRequired, 'description', 'packed-refs', 'hooks', 'info', 'remotes', 'branches']);
 const shimDirectories = ['/mise/shims/', '/.asdf/shims/'];
 
 export function defaultProbes(): DoctorProbes {
@@ -78,6 +80,25 @@ export function runDoctor(bareRepo?: string, probes: DoctorProbes = defaultProbe
       const missing = ['HEAD', 'refs/heads/main'].filter(part => !probes.exists(join(bareRepo, part)));
       if (missing.length) add('bare-repo', 'fail', `missing ${missing.join(', ')}`);
       else add('bare-repo', 'pass', 'bare layout with HEAD and refs/heads/main');
+      const root = probes.list(bareRepo);
+      if (!root) add('bare-repo-root', 'fail', 'top-level entries of the repository could not be listed');
+      else {
+        const names = new Set(root);
+        const strays = root.filter(name => !rootAllowed.has(name));
+        const absent = rootRequired.filter(name => !names.has(name));
+        const problems: string[] = [];
+        if (strays.length) {
+          const unsafe = strays.filter(name => name !== 'FETCH_HEAD').length;
+          const parts: string[] = [];
+          if (strays.includes('FETCH_HEAD')) parts.push('FETCH_HEAD');
+          if (unsafe) parts.push(`${unsafe} other entr${unsafe === 1 ? 'y' : 'ies'} (names withheld)`);
+          problems.push(`unexpected top-level ${strays.length === 1 ? 'entry' : 'entries'}: ${parts.join(', ')}`);
+        }
+        if (absent.length) problems.push(`missing required entries: ${absent.join(', ')}`);
+        if (problems.length) {
+          add('bare-repo-root', 'fail', `${problems.join('; ')}. Inspect the repository and remove or restore these entries manually, or use a fresh dedicated bare repository; the native Git pin refuses this layout`);
+        } else add('bare-repo-root', 'pass', 'top-level entries match the native Git layout');
+      }
       const hooks = probes.list(join(bareRepo, 'hooks'));
       if (hooks?.length) add('bare-repo-hooks', 'fail', `hooks/ is not empty (${hooks.length} entries)`);
       const info = probes.list(join(bareRepo, 'objects', 'info'));
