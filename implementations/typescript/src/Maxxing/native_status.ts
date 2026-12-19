@@ -189,7 +189,7 @@ export function parseProviderHealth(value: unknown, now: Date): ProviderStatus[]
 
 export type GoalState = 'landed' | 'dismissed' | 'awaiting-approval' | 'escalated' | 'running' | 'parked' | 'blocked' | 'ready';
 export type NeedsYouKind = 'approval' | 'escalated' | 'needs-human' | 'parked' | 'invalid-goal' | 'stale-attempt' | 'paused';
-export type NeedsYouItem = Readonly<{ kind: NeedsYouKind; goalId?: string; summary: string; command: string }>;
+export type NeedsYouItem = Readonly<{ kind: NeedsYouKind; goalId?: string; summary: string; command: string; retryResetsFailures?: true }>;
 
 const operatorCommands = Object.freeze({
   approve: (goalId: string, attemptId: string, commit: string) => `maxxing approve STATE ${goalId} --attempt ${attemptId} --commit ${commit}`,
@@ -450,14 +450,14 @@ function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
   const lastEscalation = new Map(input.events.filter(event => event.kind === 'goal.escalated' && event.goalId).map(event => [event.goalId,
     typeof event.category === 'string' && isCounted(event.category as FailureCategory) ? `${event.summary} (${event.category})` : event.summary]));
   for (const goal of byPriority.filter(goal => input.states[goal.id] === 'escalated')) {
-    items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id) });
+    items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id), retryResetsFailures: true });
   }
   for (const proposal of input.humanProposals) {
     items.push({ kind: 'needs-human', goalId: proposal.id, summary: `Planner proposal needs review: ${proposal.title}`, command: operatorCommands.dismiss(proposal.id) });
   }
   for (const goal of byPriority.filter(goal => input.states[goal.id] === 'parked')) {
     const reason = input.failures.get(goal.id)?.reason;
-    items.push({ kind: 'parked', goalId: goal.id, summary: `${goal.id} parked${reason ? `: ${reason.split('\n')[0].slice(0, 160)}` : ''}`, command: operatorCommands.retry(goal.id) });
+    items.push({ kind: 'parked', goalId: goal.id, summary: `${goal.id} parked${reason ? `: ${reason.split('\n')[0].slice(0, 160)}` : ''}`, command: operatorCommands.retry(goal.id), retryResetsFailures: true });
   }
   for (const entry of input.invalid) {
     items.push({ kind: 'invalid-goal', goalId: entry.id, summary: `Fix ${entry.file}: ${entry.error}`, command: operatorCommands.edit(entry.file) });
@@ -510,7 +510,11 @@ export function formatOperatorStatus(status: OperatorStatus): string {
   }
   if (status.needsYou.length) {
     lines.push('', 'Needs you:');
-    for (const item of status.needsYou) lines.push(`  - ${item.summary}`, `    ${item.command}`);
+    for (const item of status.needsYou) {
+      lines.push(`  - ${item.summary}`);
+      if (item.retryResetsFailures) lines.push("    Retry requests a reset of this goal's failure count.");
+      lines.push(`    ${item.command}`);
+    }
     if (status.needsYouOverflow) lines.push(`  ...and ${plural(status.needsYouOverflow, 'more')}. Use --json to list them all.`);
   }
   if (status.warnings.length) {
