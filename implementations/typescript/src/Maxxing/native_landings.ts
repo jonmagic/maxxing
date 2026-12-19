@@ -77,6 +77,14 @@ export function parseLandingLog(output: string): Readonly<{ landings: Landing[];
       rolledBack.add(rollback);
       continue;
     }
+    let goalIdLines = 0;
+    let contractHashLines = 0;
+    for (const line of (trailerText ?? '').split('\n')) {
+      const name = /^([A-Za-z][A-Za-z0-9-]*):\s*(.*?)\s*$/.exec(line)?.[1].toLowerCase();
+      if (name === 'goal-id') goalIdLines++;
+      else if (name === 'contract-hash') contractHashLines++;
+    }
+    if (goalIdLines > 1 || contractHashLines > 1) continue;
     const goalId = trailers['Goal-Id'];
     if (!goalId || rolledBack.has(commit)) continue;
     landings.push(Object.freeze({
