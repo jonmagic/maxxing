@@ -191,7 +191,7 @@ export function parseProviderHealth(value: unknown, now: Date): ProviderStatus[]
 
 export type GoalState = 'landed' | 'dismissed' | 'awaiting-approval' | 'escalated' | 'running' | 'parked' | 'blocked' | 'ready';
 export type NeedsYouKind = 'approval' | 'escalated' | 'needs-human' | 'parked' | 'invalid-goal' | 'stale-attempt' | 'paused';
-export type NeedsYouItem = Readonly<{ kind: NeedsYouKind; goalId?: string; summary: string; command: string; retryResetsFailures?: true; countedFailures?: number; gitTimeout?: true }>;
+export type NeedsYouItem = Readonly<{ kind: NeedsYouKind; goalId?: string; summary: string; command: string; retryResetsFailures?: true; countedFailures?: number; gitTimeout?: true; workspaceObservation?: string }>;
 
 const operatorCommands = Object.freeze({
   approve: (goalId: string, attemptId: string, commit: string) => `maxxing approve STATE ${goalId} --attempt ${attemptId} --commit ${commit}`,
@@ -528,6 +528,14 @@ function gitTimeout(input: NeedsYouInput, goalId: string): Readonly<{ gitTimeout
   return typeof failure.reason === 'string' && gitTimeoutReason.test(failure.reason) && !failure.reason.includes('\n') ? { gitTimeout: true } : {};
 }
 
+function workspaceObservation(input: NeedsYouInput, goalId: string): Readonly<{ workspaceObservation?: string }> {
+  const failure = input.failures.get(goalId);
+  if (!failure || !Number.isSafeInteger(failure.count) || failure.count <= 0 || typeof failure.reason !== 'string') return {};
+  const match = /^Workspace progress observation failed(?: \(git (rev-parse|status|diff): (exit|signal|timeout|output_limit)\))?$/.exec(failure.reason);
+  if (!match) return {};
+  return { workspaceObservation: match[1] ? `${match[1]}: ${match[2]}` : 'unknown' };
+}
+
 // Ordered by what unblocks the most work soonest: reviews first, then stuck goals, then housekeeping.
 function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
   const items: NeedsYouItem[] = [];
@@ -539,7 +547,7 @@ function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
   const lastEscalation = new Map(input.events.filter(event => event.kind === 'goal.escalated' && event.goalId).map(event => [event.goalId,
     typeof event.category === 'string' && isCounted(event.category as FailureCategory) ? `${event.summary} (${event.category})` : event.summary]));
   for (const goal of byPriority.filter(goal => input.states[goal.id] === 'escalated')) {
-    items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id), retryResetsFailures: true, ...countedFailures(input, goal.id), ...gitTimeout(input, goal.id) });
+    items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id), retryResetsFailures: true, ...countedFailures(input, goal.id), ...gitTimeout(input, goal.id), ...workspaceObservation(input, goal.id) });
   }
   for (const proposal of input.humanProposals) {
     items.push({ kind: 'needs-human', goalId: proposal.id, summary: `Planner proposal needs review: ${proposal.title}`, command: operatorCommands.dismiss(proposal.id) });
@@ -604,6 +612,9 @@ export function formatOperatorStatus(status: OperatorStatus): string {
     lines.push('', 'Needs you:');
     for (const item of status.needsYou) {
       if (item.gitTimeout) lines.push(`  Failure ledger for ${item.goalId} reports a Git timeout.`);
+      if (item.workspaceObservation !== undefined && item.countedFailures !== undefined) {
+        lines.push(`  Workspace observation failed for ${item.goalId}${item.workspaceObservation === 'unknown' ? '' : ` (git ${item.workspaceObservation})`}.`);
+      }
       if (item.countedFailures !== undefined) lines.push(`  Counted failures for ${item.goalId}: ${item.countedFailures}`);
       lines.push(`  - ${item.summary}`);
       if (item.retryResetsFailures) lines.push("    Retry requests a reset of this goal's failure count.");
