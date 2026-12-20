@@ -266,6 +266,32 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.deepEqual(order, []);
     assert.equal(state.has('admitted.json'), false);
   }
+  {
+    const state = new Map<string, unknown>();
+    let seen: { dismissedGoalIds?: unknown; friction?: unknown; held?: unknown } | undefined;
+    await assert.rejects(runLoop([], {
+      readLanded: () => new Set(),
+      runGoal() { assert.fail('Dispatched a dismissed goal'); },
+      reportFailure(_id, error) { throw error; },
+    }, {
+      objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
+      readTip: () => view.landingTip, readObjective: () => objective,
+      readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
+      async infer(_route, prompt) {
+        seen = JSON.parse(prompt);
+        return batch(['dismissed-old']);
+      },
+      now: () => wake, readFailures: () => null, readState: file => state.get(file),
+      writeState(file, value) { state.set(file, value); },
+    }, undefined, undefined, {
+      boundary: () => ({ stop: undefined, dismissed: new Set(['dismissed-old']), retries: new Set<string>() }),
+      retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+    }), /Invalid planner reply/);
+    assert.deepEqual(seen?.dismissedGoalIds, ['dismissed-old']);
+    assert.deepEqual(seen?.friction, []);
+    assert.equal(seen?.held, undefined);
+    assert.equal(state.has('admitted.json'), false);
+  }
   const cases: {
     name: string;
     last?: PassRecord;

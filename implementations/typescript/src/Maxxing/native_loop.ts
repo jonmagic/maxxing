@@ -271,6 +271,7 @@ function hashObjective(objective: string, steering?: Steering): string {
 }
 
 const plannerCooldownMs = 10 * 60 * 1000;
+const maxDismissedGoalIds = 20;
 
 export async function watchRepository(run: (signal: AbortSignal) => Promise<number>, state?: string): Promise<number> {
   const stop = new AbortController();
@@ -329,6 +330,7 @@ async function runPlan(
   planner: PlannerIO, before: PassView, last: PassRecord | null, known: ReadonlySet<string>,
   landed: ReadonlySet<string>, friction: ReturnType<typeof parkedFriction>, pending: readonly unknown[],
   readTree: () => Promise<PlannerTree>, admitted: ReadonlyMap<string, Fields>, events?: EngineEvents,
+  dismissed: ReadonlySet<string> = new Set(),
 ): Promise<{ line: string; batch?: { proposals: readonly unknown[]; record: PassRecord } }> {
   if (friction.length >= 3) return skippedPlan('escalations-pending', events);
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: plannerCooldownMs, emptyPassLimit: 3 });
@@ -351,6 +353,7 @@ async function runPlan(
     ...(target ? { targetChecks: target.checks, workspace: target.workspace, hillIds: target.hillIds,
       held: pending.slice(-6).flatMap(item => isRecord(item) && typeof item.id === 'string'
         ? [{ id: sanitizeSummary(item.id), reason: typeof item.detail === 'string' ? sanitizeSummary(item.detail) : 'needs-human' }] : []),
+      dismissedGoalIds: [...dismissed].slice(-maxDismissedGoalIds).map(sanitizeSummary),
     } : regressionChecks.length
       ? { exampleChecks: [...plannerPromptData(paths, planner.manifestGoals).exampleChecks, ...regressionChecks] } : {}),
   }, sizes));
@@ -359,7 +362,7 @@ async function runPlan(
     ambitionHash: hashObjective(planner.readObjective() ?? '', planner.steering),
   };
   let outcome = settlePass(before, after, raw, known, target
-    ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope, target.hillIds, landed) : undefined);
+    ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope, target.hillIds, landed, dismissed) : undefined);
   if (!target && outcome.kind === 'invalid') {
     const reviewable = proposalsForHumanReview(raw, known) ?? proposalsForHumanReview(raw, known, paths);
     if (reviewable && reviewable.goals.length !== 0) outcome = { kind: 'proposed', goals: reviewable.goals };
@@ -434,7 +437,7 @@ export async function runLoop(
   }
   async function admitProposals(
     planner: PlannerIO, proposals: readonly unknown[], record: PassRecord | null, readTree: () => Promise<PlannerTree>,
-    landed: ReadonlySet<string>, parked: ReadonlySet<string>, passId?: string,
+    landed: ReadonlySet<string>, parked: ReadonlySet<string>, passId?: string, dismissed?: ReadonlySet<string>,
   ) {
     const pending: Fields[] = [];
     const held: ProposalProvenance[] = [];
@@ -465,7 +468,7 @@ export async function runLoop(
       let bounded: ProposedGoal | undefined;
       if (record && !(typeof entryId === 'string' && reserved.has(entryId))) {
         bounded = planner.target
-          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope, planner.target.hillIds, available)
+          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope, planner.target.hillIds, available, dismissed)
           : Object.hasOwn(entry, 'contextFiles') ? boundedProposal(entry, known, (await readTree()).paths) : boundedProposal(entry, known);
       }
       const proposal = bounded && !hasInvalidExpectedOutput(bounded.checks) ? bounded : undefined;
@@ -546,7 +549,7 @@ export async function runLoop(
           if (result.length === 0) return { paths: result, sizes: new Map<string, number>() };
           throw new Error('Planner tree requires landing-tip byte counts');
         });
-      const { pending, added, reserved } = await admitProposals(planner, saved, current ? last : null, readTree, landed, parked);
+      const { pending, added, reserved } = await admitProposals(planner, saved, current ? last : null, readTree, landed, parked, undefined, boundary?.dismissed);
       if (added) continue;
       // New proposals can otherwise keep this pass alive indefinitely while
       // failedThisRun prevents an ordinary retry until the next pass.
@@ -566,7 +569,7 @@ export async function runLoop(
             attemptId: randomUUID(), attemptNumber: 1, strategy: 'direct', phase: 'planning',
             provider: route.provider, model: route.model, baseCommit: before.landingTip });
           return planner.planInWorkspace ? planner.planInWorkspace(landingTip, prompt) : planner.infer(route, prompt);
-        } }, before, last, existing, landed, friction, pending, readTree, admitted, resilience?.events);
+        } }, before, last, existing, landed, friction, pending, readTree, admitted, resilience?.events, boundary?.dismissed);
         activity?.emit({ kind: 'plan.finished', outcome: 'finished', category: plan.batch ? 'proposed' : 'empty',
           summary: plan.batch ? 'Planner returned proposals' : 'Planner returned no goals' });
       } catch (error) {
@@ -579,7 +582,7 @@ export async function runLoop(
       }
       const { line, batch } = plan;
       const passId = batch && 'pass-' + createHash('sha256').update(JSON.stringify([batch.record.ambitionHash, batch.record.landingTip, batch.record.finishedAt])).digest('hex').slice(0, 16);
-      if (batch && (await admitProposals(planner, batch.proposals, batch.record, readTree, landed, parked, passId)).added) continue;
+      if (batch && (await admitProposals(planner, batch.proposals, batch.record, readTree, landed, parked, passId, boundary?.dismissed)).added) continue;
       return { ...finishLoop(action, snapshot), line };
     }
     if (action.kind !== 'dispatch') return finishLoop(action, snapshot);
