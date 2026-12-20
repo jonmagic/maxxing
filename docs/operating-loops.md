@@ -1,8 +1,8 @@
-# How Maxxing keeps working
+# How MAXXING keeps working
 
 A goal can be ready while the machine is busy. A worker can be online while a project waits for a decision. A commit can land locally while GitHub still has yesterday's version. To tell those cases apart, follow the work across the loops below.
 
-The TypeScript engine and [dashboard](../dashboard/README.md) ship in this repository. **Maxine** is the operator interface for a running portfolio. Its scheduled supervisor, host worker, resource controls and private journal live outside the repository. The timings here describe that installation. Running the [first queue](first-queue.md) starts none of those services.
+The TypeScript engine and [dashboard](../dashboard/README.md) ship in this repository. The **MAXXING machine view** is the operator interface for a running portfolio. Its scheduled supervisor, host worker, resource controls and private journal live outside the repository. The timings here describe that installation. Running the [first queue](first-queue.md) starts none of those services.
 
 ![Three connected operating loops and the read-only viewer](diagrams/loops.svg)
 
@@ -46,13 +46,13 @@ Feedback has a separate lifecycle. The agent records guidance in the relevant pr
 
 ## Reading the machine
 
-Open the [portfolio view](../dashboard/README.md#maxine-machine-view) to see each project's queue, build, checks, review, health, local landing and GitHub report. A local operator job can run outside those engine stages, even while new worker launches are held.
+Open the [portfolio view](../dashboard/README.md#maxxing-machine-view) to see each project's queue, build, checks, review, health, local landing and GitHub report. A local operator job can run outside those engine stages, even while new worker launches are held.
 
 | Signal | What to do |
 | --- | --- |
 | Running | Follow the highlighted stage. A baseline health check can precede a build. Local work uses the separate return track. |
 | Waiting | Inspect the project for queue position, selection or provider cooldown. Give automatic waits time to clear. |
-| Attention | Ask the agent about a hold, missing worker, stale attempt, approval, parked goal or divergent branch. Other goals may still be moving. |
+| Attention | Follow the [T3 conversation link](../dashboard/README.md#link-a-blocker-to-t3) beside the blocker. Project operators handle their own holds and decisions. The portfolio supervisor handles worker problems. Other goals may still be moving. |
 | Idle | Check the last outcome and open opportunities. Add an idea through the agent if a useful direction is missing. |
 | Offline or unavailable | Treat the last snapshot as historical. Check the service, process and current receipts before intervening. |
 

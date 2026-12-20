@@ -1,7 +1,7 @@
 import type { Portfolio } from './portfolio.ts';
 
 type Lane = Portfolio['lanes'][number];
-const names = { maxxing: 'Maxxing', 'beach-walk': 'Beach Walk', japan: 'Japan' };
+const names = { maxxing: 'MAXXING', 'beach-walk': 'Beach Walk', japan: 'Japan' };
 const stages = ['Queue', 'Build', 'Check', 'Review', 'Health', 'Land', 'GitHub'];
 const phases: Record<string, number> = { planning: 0, preparing: 0, 'rolling-back': 5, building: 1, repairing: 1, checking: 2, reviewing: 3, 'health-checking': 4, health: 4, landing: 5 };
 const labels: Record<string,string> = { 'goal.landed':'Landed', 'goal.escalated':'Escalated', 'attempt.started':'Started',
@@ -68,32 +68,44 @@ function describe(lane: Lane): [string,number,string,string] {
   return ['',-1,'Idle',lane.worker === 'operator-owned' ? 'Operator managed' : readyForIdeas(lane) ? 'Ready for new ideas' : 'No ready goals'];
 }
 
+function threadLink(thread: NonNullable<Lane['thread']>) {
+  const link = el('a','thread','T3 · '+thread.title+' ↗');
+  link.setAttribute('href',thread.href);
+  link.setAttribute('target','_blank');
+  link.setAttribute('rel','noopener noreferrer');
+  return link;
+}
+
 function alerts(data: Portfolio) {
-  const notes: string[] = [];
-  const decisions: string[] = [];
-  const holds: string[] = [];
-  const ideas: string[] = [];
-  if (data.visits.started && data.time - data.visits.started > 3600000) notes.push('No supervisor visit in the last hour.');
-  if (!data.visits.started) notes.push('Supervisor timing unavailable.');
-  if (!data.online) notes.push('Worker signal missing. Check the agent before restarting.');
+  type Notice = { text: string; thread: Lane['thread'] };
+  const notes: Notice[] = [];
+  const decisions: Notice[] = [];
+  const holds: Notice[] = [];
+  const ideas: Notice[] = [];
+  const supervisor = data.lanes.find(l=>l.project==='maxxing')?.thread ?? null;
+  const system = (text: string) => notes.push({text,thread:supervisor});
+  if (data.visits.started && data.time - data.visits.started > 3600000) system('No supervisor visit in the last hour.');
+  if (!data.visits.started) system('Supervisor timing unavailable.');
+  if (!data.online) system('Worker signal missing. Check the agent before restarting.');
   for (const lane of data.lanes) {
     const name = names[lane.project];
-    if (lane.error) { notes.push(name+' status is unavailable.'); continue; }
-    if (lane.worker === 'PROVIDER-HOLD') notes.push(name+' has a provider hold.');
-    if (lane.hold) holds.push(name+' · worker on hold');
-    else if (lane.paused || lane.draining) holds.push(name+(lane.paused ? ' · paused' : ' · draining'));
-    if (readyForIdeas(lane)) ideas.push(name);
-    if (lane.attempt && !lane.attempt.live) notes.push(name+' has a stale attempt.');
+    const notice = (text: string) => ({text,thread:lane.thread ?? supervisor});
+    if (lane.error) { notes.push(notice(name+' status is unavailable.')); continue; }
+    if (lane.worker === 'PROVIDER-HOLD') notes.push(notice(name+' has a provider hold.'));
+    if (lane.hold) holds.push(notice(name+' · worker on hold'));
+    else if (lane.paused || lane.draining) holds.push(notice(name+(lane.paused ? ' · paused' : ' · draining')));
+    if (readyForIdeas(lane)) ideas.push(notice('Suggest the next goal for '+name+' in the agent.'));
+    if (lane.attempt && !lane.attempt.live) notes.push(notice(name+' has a stale attempt.'));
     if (lane.attempt?.live && lane.attempt.phase === 'awaiting-approval' && !lane.attention.some(n=>n.kind==='approval')) {
-      decisions.push(name+' is waiting for approval.');
+      decisions.push(notice(name+' is waiting for approval.'));
     }
     for (const task of lane.attention) {
       const goal = task.goal ?? 'goal';
-      if (task.kind === 'approval') decisions.push(name+' needs a decision on '+goal+'.');
-      else if (!lane.hold) notes.push(name+' has a stopped goal · '+goal+'.');
+      if (task.kind === 'approval') decisions.push(notice(name+' needs a decision on '+goal+'.'));
+      else if (!lane.hold) notes.push(notice(name+' · '+goal+' is blocked.'));
     }
-    if (data.visits.github[lane.project] === 'diverged') notes.push(name+' has diverged from GitHub.');
-    if (lane.worker && /^(inspect|changed|await-review)/.test(lane.worker)) notes.push(name+' needs a worker review.');
+    if (data.visits.github[lane.project] === 'diverged') notes.push(notice(name+' has diverged from GitHub.'));
+    if (lane.worker && /^(inspect|changed|await-review)/.test(lane.worker)) notes.push(notice(name+' needs a worker review.'));
   }
   return { decisions, notes, holds, ideas };
 }
@@ -130,7 +142,12 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
     }
     rail.append(station);
   }
-  rail.append(el('span','return'+(tone === 'run' && position < 0 ? ' local' : '')));
+  const track = el('span','return'+(tone === 'run' && position < 0 ? ' local' : ''));
+  const arrow = svg('svg',{viewBox:'0 0 20 12','aria-hidden':'true'});
+  arrow.append(svg('path',{d:'M9 2 5 6l4 4M5 6h11',fill:'none',stroke:'currentColor',
+    'stroke-width':1.6,'stroke-linecap':'round','stroke-linejoin':'round'}));
+  track.append(arrow);
+  rail.append(track);
   head.replaceChildren(title,rail,el('span','chev'));
   if (!existing) row.append(head);
   const detail = el('div','detail');
@@ -148,6 +165,11 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
     const pending = data.visits.pending[lane.project];
     field('Follow-up', [lane.attention.map(n=>n.kind+' · '+(n.goal ?? 'goal')).join(', '), pending === undefined ? 'Discovery unavailable' : pending+' open '+(pending===1 ? 'opportunity' : 'opportunities')].filter(Boolean).join(' · '));
     field('GitHub · '+(lane.project==='maxxing'?'maxxing/landings':'main'), github==='unknown'?'No confirmed report':github+' at last visit · '+age(now,data.visits.finished));
+  }
+  if (lane.thread) {
+    const owner = el('p');
+    owner.append(el('span','eyebrow','Conversation'),threadLink(lane.thread));
+    detail.append(owner);
   }
   row.querySelector('.detail')?.remove();
   row.append(detail);
@@ -185,11 +207,18 @@ function render(data: Portfolio, now: number) {
   box.className = decisions.length || notes.length ? '' : 'clear';
   const heading = decisions.length ? 'Decision needed in the agent' : notes.length ? 'Check in with the agent'
     : ideas.length ? 'Ready for new ideas' : running ? 'Work is moving' : 'No decisions waiting';
-  const lines = [el('h2','',heading)];
-  if (decisions.length || notes.length) lines.push(el('p','',[...decisions,...notes].join(' ')));
-  if (ideas.length) lines.push(el('p','','Suggest the next goal for '+ideas.join(' and ')+' in the agent.'));
-  if (holds.length) lines.push(el('p','holds',holds.join('  /  ')));
-  if (box.textContent !== lines.map(line=>line.textContent).join('')) box.replaceChildren(...lines);
+  const fingerprint = JSON.stringify([heading,decisions,notes,ideas,holds]);
+  if (box.getAttribute('data-alerts') !== fingerprint || document.body.classList.contains('stale')) {
+    const lines = [el('h2','',heading)];
+    for (const entry of [...decisions,...notes,...ideas,...holds]) {
+      const row = el('p',holds.includes(entry) ? 'notice holds' : 'notice');
+      row.append(el('span','',entry.text));
+      if (entry.thread) row.append(threadLink(entry.thread));
+      lines.push(row);
+    }
+    box.replaceChildren(...lines);
+    box.setAttribute('data-alerts',fingerprint);
+  }
   byId('hub').replaceChildren(
     instrument('Supervisor',visiting ? 'Visit open' : 'Every 30 min', (visiting ? 'Started ' : 'Last ')+age(now,visiting ? v.started : v.finished),since,'var(--blue)'),
     instrument('Worker',data.online ? 'Online' : 'Unconfirmed',load+' · '+data.queueSize+' queued',engines/3,data.online?'var(--mint)':'var(--amber)',data.online && engines>0),

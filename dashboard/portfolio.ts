@@ -16,6 +16,16 @@ async function signal(path: string) {
   try { return JSON.parse(await readBounded(path, 32768, false) ?? '') ?? {}; } catch { return {}; }
 }
 
+// Only explicit operator mappings may leave the machine. Never follow a URL from a goal.
+function viewerThread(value: unknown) {
+  if (!value || typeof value !== 'object') return null;
+  const { title, environmentId, threadId } = value as Record<string, unknown>;
+  if (typeof title !== 'string' || !/^[^\p{Cc}\p{Cf}<>]{1,100}$/u.test(title) || !title.trim() ||
+      typeof environmentId !== 'string' || !/^[\w-]{1,80}$/.test(environmentId) ||
+      typeof threadId !== 'string' || !/^[\w:%-]{1,240}$/.test(threadId)) return null;
+  return { title: title.trim(), href: `https://app.t3.codes/threads/${environmentId}/${encodeURIComponent(threadId)}` };
+}
+
 // Use only short executable names in the admitted process group. Never read arguments.
 const tools = new Map([
   ['xcodebuild','Xcode build or tests'], ['swift-driver','Swift driver'], ['swiftc','Swift compiler'], ['swift-frontend','Swift compiler'],
@@ -83,10 +93,10 @@ async function waiting(root: string) {
 
 export async function collectPortfolio(root: string) {
   if (!await directory(root)) throw new Error('Portfolio unavailable');
-  const [dispatch, visits, queue, slots, stopped] = await Promise.all([
+  const [dispatch, visits, queue, slots, stopped, threads] = await Promise.all([
     directory(join(root,'dispatch')).then(ok => ok ? signal(join(root,'dispatch/status.json')) : {}),
     supervision(root), waiting(root), Promise.all([1,2,3].map(n => signal(join(root, 'slot-' + n + '.json')))),
-    present(join(root,'PAUSE')),
+    present(join(root,'PAUSE')), signal(join(root,'viewer-threads.json')),
   ]);
   const time = Date.now();
   const workerAt = stamp(dispatch.at);
@@ -102,7 +112,8 @@ export async function collectPortfolio(root: string) {
     const tickets = queue.flatMap((t,i) => t?.project === project ? [{ kind:t.kind, position:i+1 }] : []);
     const worker = online ? fixed(dispatch.projects?.[project], ['operator-owned','provider-cooldown','changed-base',
       'changed-inputs','inspect-status','inspect-attempt','await-review','retry-wait','PROVIDER-HOLD','no-ready-goal']) : null;
-    const common = { project, worker, tools: slot ? await processLabels(slot.pid) : [], tickets, queued: tickets[0]?.position ?? null,
+    const common = { project, worker, thread: viewerThread(threads[project]),
+      tools: slot ? await processLabels(slot.pid) : [], tickets, queued: tickets[0]?.position ?? null,
       selected: online && Array.isArray(dispatch.selected) && dispatch.selected.includes(project),
       job: fixed(slot?.kind, ['local','live']), throttled: slot?.throttled === true };
     for (const path of [base, state, store, join(base,'steering'), join(base,'steering/.maxxing'), manifest]) {

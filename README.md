@@ -1,4 +1,4 @@
-# Maxxing
+# MAXXING
 
 **A local-first autonomous software engine that lands verified commits, not unreviewed AI output.** Deterministic code owns execution, isolation, verification, and Git history. AI models only propose changes and independently review them.
 
@@ -16,7 +16,7 @@ Maxxing is also a set of reference implementations that complement the [Build a 
 
 ## What keeps it moving?
 
-[Follow the operating loops](docs/operating-loops.md) from feedback and opportunity discovery through scheduling, repair, verification and GitHub. In the running portfolio, the worker checks for ready work continuously. A separate supervisor revisits every project every 30 minutes. The [Maxine machine view](dashboard/README.md#maxine-machine-view) shows where work is moving, what is waiting and when to ask the agent for help.
+[Follow the operating loops](docs/operating-loops.md) from feedback and opportunity discovery through scheduling, repair, verification and GitHub. In the running portfolio, the worker checks for ready work continuously. A separate supervisor revisits every project every 30 minutes. The [MAXXING machine view](dashboard/README.md#maxxing-machine-view) shows where work is moving, what is waiting and when to ask the agent for help.
 
 ## Quickstart (TypeScript)
 

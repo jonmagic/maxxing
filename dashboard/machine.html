@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-title" content="Maxine">
+<meta name="apple-mobile-web-app-title" content="MAXXING">
 <meta name="theme-color" content="#101619">
-<title>Maxine · Machine</title>
+<title>MAXXING · Machine</title>
 <style>
 :root{color-scheme:dark;--ink:#f1f3ee;--muted:#a4b2b6;--line:#334047;--mint:#62eac2;--amber:#ffc278;--blue:#91c7ff;--steel:#8a9da6;--surface:#192226;--mono:ui-monospace,'SF Mono',Menlo,monospace}
 *{box-sizing:border-box}
@@ -31,6 +31,11 @@ button:hover,summary:hover{background:#ffffff08}
 #message.clear{background:#192822;border-color:#284c40;color:var(--mint)}
 #message p{font-size:14px;color:var(--ink);margin-top:4px;overflow-wrap:anywhere}
 #message p.holds{font:12px/1.5 var(--mono);color:var(--muted);margin-top:7px}
+.thread{color:var(--blue);text-decoration:underline;text-decoration-color:color-mix(in srgb,currentColor 42%,transparent);text-underline-offset:3px;padding:3px 0;overflow-wrap:anywhere}
+.thread:hover{text-decoration-color:currentColor}
+#message .notice{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:0 16px}
+#message .notice a{font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+#message .holds a{color:#bdcace}
 .board{margin:20px 0 24px;border:1px solid #405058;border-radius:17px;background:radial-gradient(#61788022 .9px,transparent 1px) 0 0/15px 15px,linear-gradient(125deg,#1c272b,#141c20 80%);box-shadow:inset 0 1px #ffffff0a,0 10px 30px #0002;overflow:hidden}
 .hub{display:grid;grid-template-columns:repeat(3,1fr);background:#1c262a;border-bottom:1px solid #3a484d;padding:19px 0}
 .instrument{padding:0 clamp(12px,2vw,28px);display:flex;align-items:center;gap:15px;min-width:0}
@@ -63,13 +68,13 @@ details[open] .chev{transform:rotate(225deg)}
 .station.hot{--paint:var(--tone)}
 .station.hot .disc{background:color-mix(in srgb,var(--tone) 10%,#10181b);box-shadow:0 0 0 4px #162125,0 0 0 5px currentColor,0 0 22px color-mix(in srgb,currentColor 20%,transparent)}
 .station.hot b{color:var(--tone);font-weight:650}
-.return{position:absolute;border:1px solid #485a62;inset:34px 7.14% 4px;border-top:0;border-radius:0 0 16px 16px;z-index:-2;mask:linear-gradient(to bottom,#000 12%,transparent 12%,transparent 76%,#000 76%)}
-.return:after{content:"";position:absolute;left:50%;bottom:0;width:6px;height:6px;border-left:2px solid #83969d;border-bottom:2px solid #83969d;transform:rotate(45deg)}
+.return{position:absolute;bottom:6px;left:7.14%;right:7.14%;height:12px;border:1px solid #485a62;border-top:0;border-radius:0 0 14px 14px;z-index:-2;color:#92a5ab}
+.return svg{position:absolute;left:50%;bottom:-.5px;transform:translate(-50%,50%);width:20px;height:12px}
 .motion .run .hot .disc{animation:breathe 2s ease-in-out infinite}
 .motion .run .hot .wheel,.motion .rotor{animation:spin 6s linear infinite;transform-box:fill-box;transform-origin:center}
 .motion .run .hot:not(:first-child):before{content:"";height:4px;width:10px;position:absolute;top:calc(clamp(39px,4.7vw,54px) / 2 - 2px);border-radius:2px;background:var(--mint);box-shadow:0 0 7px var(--mint);z-index:-1;animation:travel 1.9s linear infinite}
-.return.local{border-color:var(--mint)}
-.motion .return.local:before{content:"";position:absolute;bottom:0;width:40px;height:4px;border-radius:5px;background:linear-gradient(to right,var(--mint),transparent);animation:loop 3s linear infinite}
+.return.local{color:var(--mint);border-color:currentColor}
+.motion .return.local:before{content:"";position:absolute;bottom:-2px;width:40px;height:4px;border-radius:5px;background:linear-gradient(to right,var(--mint),transparent);animation:loop 3s linear infinite}
 .motion .run .lamp{animation:lamp 2s ease-in-out infinite}
 @keyframes lamp{50%{box-shadow:0 0 0 5px #62eac225,0 0 10px var(--mint)}}
 @keyframes loop{from{left:90%;opacity:0}15%,85%{opacity:1}to{left:2%;opacity:0}}
@@ -90,16 +95,18 @@ details[open] .chev{transform:rotate(225deg)}
 .stale .board{filter:grayscale(1);opacity:.65}
 @media(max-width:905px){.instrument{gap:8px}.dial{width:36px;height:36px}.instrument strong{font-size:14px}summary{padding:18px 15px;gap:8px;grid-template-columns:150px 1fr 16px}.lane .sub{font-size:12px}.lower{gap:22px}.row{font-size:13px}.station b{font-size:11px}}
 @media(max-width:740px){
+#message .notice{align-items:flex-start;flex-direction:column}
 main{padding-inline:max(13px,env(safe-area-inset-left)) max(13px,env(safe-area-inset-right))}.controls{gap:12px}
 header .stamp,.foot>span{display:none}.hub{padding:12px 0}.instrument{flex-direction:column;text-align:center;gap:4px;padding:0 5px}
 .instrument strong{font-size:13px}.instrument small{font-size:11px}.eyebrow{font-size:10px;letter-spacing:.7px}
 summary{grid-template-columns:1fr 20px;gap:14px;padding:15px 12px}.identity{display:flex;flex-wrap:wrap;gap:3px 12px;align-items:center}.identity .sub{flex-basis:100%}
-h1{font-size:22px}h3{font-size:18px}.track{grid-row:2;grid-column:1/-1;padding-bottom:16px}.chev{grid-row:1;grid-column:2}
+h1{font-size:22px}h3{font-size:18px}.track{grid-row:2;grid-column:1/-1;padding-bottom:21px}.chev{grid-row:1;grid-column:2}
 summary:before{top:17px;bottom:auto;height:38px}.station b{font-size:clamp(9px,2.6vw,12px)}.disc{height:clamp(27px,8vw,39px);width:clamp(27px,8vw,39px);box-shadow:0 0 0 2px #152025}
 .station:not(:last-of-type):after,.motion .run .hot:not(:first-child):before{top:calc(clamp(27px,8vw,39px) / 2 - 2px)}
-.return{top:18px}.foot{justify-content:center;padding:11px 8px}.key{gap:12px}.lower,.detail{grid-template-columns:1fr}.detail{padding:0 14px 14px;gap:7px}
+.return{height:9px}.foot{justify-content:center;padding:11px 8px}.key{gap:12px}.lower,.detail{grid-template-columns:1fr}.detail{padding:0 14px 14px;gap:7px}
 #message{margin-top:14px;padding:11px 13px}#message p{font-size:13px}.board{margin:14px 0 20px}.mark{width:29px}.brand{gap:7px}button{padding:0 10px}
 }
+@media(max-width:380px){.controls{gap:8px}.brand{gap:4px}.mark{width:22px}h1{font-size:18px}header{gap:4px;flex-wrap:wrap}#motion{font-size:12px;padding:0 7px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
@@ -115,7 +122,7 @@ summary:before{top:17px;bottom:auto;height:38px}.station b{font-size:clamp(9px,2
 <symbol id="github" viewBox="0 0 24 24"><path d="M6 8v8M18 8c0 6-12 2-12 8"/><circle cx="6" cy="5" r="3"/><circle cx="6" cy="19" r="3"/><circle cx="18" cy="5" r="3"/></symbol>
 </defs></svg>
 <main>
-<header><div class="brand"><svg class="mark" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" aria-hidden="true"><path d="M4 30V12a3 3 0 0 1 5-2l11 14 11-14a3 3 0 0 1 5 2v18M12 24v6m16-6v6"/></svg><h1>Maxine</h1><span class="stamp">/ Machine</span></div>
+<header><div class="brand"><svg class="mark" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="round" aria-hidden="true"><path d="M4 30V12a3 3 0 0 1 5-2l11 14 11-14a3 3 0 0 1 5 2v18M12 24v6m16-6v6"/></svg><h1>MAXXING</h1><span class="stamp">/ Machine</span></div>
 <div class="controls"><div class="badge mono" id="connection"><i class="dot"></i><span>Connecting</span></div><button id="motion" type="button">Pause motion</button></div></header>
 <section id="message" role="status"><h2>Reading the portfolio…</h2></section>
 <section class="board" aria-label="Live project flows" hidden>
@@ -126,7 +133,7 @@ summary:before{top:17px;bottom:auto;height:38px}.station b{font-size:clamp(9px,2
 <section><div class="spread"><h2>Recent activity</h2><time id="updated"></time></div><div id="events"></div></section>
 <section><h2>How it runs</h2><p><b>Discovery · every 30 minutes</b><br>The supervisor checks feedback, tests earlier ideas and looks for the next useful change.</p>
 <p><b>Worker · continuous</b><br>Checks roughly every 10–25 seconds. Ready goals wait for capacity. A failed check or review can send work back for repair. A moving lower track means a separate local job is running.</p>
-<p><b>GitHub · each visit</b><br>Health checks precede local landing. The operator checks eligible pushes separately. Use the agent for decisions and new ideas.</p></section>
+<p><b>GitHub · each visit</b><br>Health checks precede local landing. The operator checks eligible pushes separately. Open the linked T3 conversation for decisions and new ideas. If the link won’t open, search T3 for the displayed title.</p></section>
 </div>
 </main>
 <script type="module" src="/app.js"></script>

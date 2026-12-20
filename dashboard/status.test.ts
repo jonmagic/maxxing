@@ -1651,6 +1651,11 @@ test('portfolio: separate live work, queue, holds and completed visit signals wi
     mkdirSync(join(dir, 'state'));
     f.git('clone','--bare','--quiet','--template=',f.repo,join(dir,'target.git'));
     const privateText = 'private text in diary and process data';
+    writeFileSync(join(f.root,'viewer-threads.json'),JSON.stringify({
+      maxxing:{environmentId:'example',threadId:'thread:project:test%3A1',title:'Supervisor',extra:privateText},
+      japan:{environmentId:'example',threadId:'../other',title:privateText},
+      'beach-walk':{href:'javascript:alert(1)',title:privateText},
+    }));
     writeFileSync(join(dir,'WORKER-HOLD'), privateText);
     const slot = { project:'maxxing', owner:process.pid, pid:process.pid, kind:'local', at:Date.now()/1000, text:privateText };
     writeFileSync(join(f.root,'slot-1.json'), JSON.stringify(slot));
@@ -1671,6 +1676,9 @@ test('portfolio: separate live work, queue, holds and completed visit signals wi
     writeFileSync(join(dir,'state/active-attempt.json'),JSON.stringify({pid:process.pid,goalId:'example',phase:'building',updatedAt:'2020-01-01T00:00:00Z'}));
     const data = await collectPortfolio(f.root);
     assert.equal(data.queueSize,2);
+    assert.deepEqual(data.lanes[0].thread,{title:'Supervisor',href:'https://app.t3.codes/threads/example/thread%3Aproject%3Atest%253A1'});
+    assert.equal(data.lanes[1].thread,null);
+    assert.equal(data.lanes[2].thread,null);
     assert.deepEqual(data.lanes[2].tickets,[{kind:'local',position:1},{kind:'live',position:2}]);
     assert.ok(!data.lanes[0].error && data.lanes[0].attempt?.live === false);
     assert.equal(data.online,true);
@@ -1764,6 +1772,15 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,hold:true,attention:[{kind:'approval',goal:'demo'}]}]});
   assert.match(message(),/Decision needed in the agent.*demo/);
   stream.emit('snapshot',{...data,time:++now.time,lanes:[done]});
-  assert.match(message(),/Ready for new ideas.*Maxxing/);
+  assert.match(message(),/Ready for new ideas.*MAXXING/);
+  const thread = {title:'Supervisor',href:'https://app.t3.codes/threads/example/supervisor'};
+  const blocked = {...lane,thread,attention:[{kind:'escalation',goal:'demo'}]};
+  const held = {...done,project:'japan',hold:true,thread:{title:'Project owner',href:'https://app.t3.codes/threads/example/owner'}};
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[blocked,held]});
+  assert.match(message(),/MAXXING · demo is blocked.*Supervisor.*Japan.*worker on hold.*Project owner/);
+  const link = elements.get('message')!.children[1].children[1];
+  assert.equal(link.getAttribute('href'),thread.href);
+  assert.equal(link.getAttribute('rel'),'noopener noreferrer');
+  assert.equal(elements.get('message')!.children[2].children[1].getAttribute('href'),held.thread.href);
   assert.doesNotMatch(source,/api\/actions|innerHTML|localStorage/);
 });

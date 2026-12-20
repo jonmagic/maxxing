@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 510" width="900" height="510" role="img" aria-labelledby="title desc">
   <title id="title">From feedback to a verified change and back</title>
-  <desc id="desc">The supervisor examines evidence every thirty minutes. The worker selects eligible goals as capacity allows. A local change passes checks, independent review and health. Failure returns to repair or a human decision. The operator checks GitHub separately. Maxine observes all three loops.</desc>
+  <desc id="desc">The supervisor examines evidence every thirty minutes. The worker selects eligible goals as capacity allows. A local change passes checks, independent review and health. Failure returns to repair or a human decision. The operator checks GitHub separately. The MAXXING dashboard observes all three loops.</desc>
   <defs>
     <pattern id="grid" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r=".8" fill="#3a494e"/></pattern>
     <marker id="arrow" orient="auto" refX="5" refY="4" markerWidth="7" markerHeight="8"><path d="M0 0 6 4 0 8z" fill="#84b9df"/></marker>
@@ -60,5 +60,5 @@
   <rect x="567" y="11" width="181" height="22" fill="#111b1f"/>
   <text x="658" y="27" class="small" text-anchor="middle">Revisit the outcome</text>
   <path stroke="#435057" d="M36 460H863"/>
-  <text x="36" y="490" class="label">MAXINE  /  READ ONLY</text><text x="249" y="490" class="small">Observe every five seconds while open. Return to the agent to steer.</text>
+  <text x="36" y="490" class="label">MAXXING  /  READ ONLY</text><text x="249" y="490" class="small">Observe every five seconds while open. Return to the agent to steer.</text>
 </svg>
