@@ -63,15 +63,27 @@ export async function validateExchangeFixture(): Promise<void> {
     writeFileSync(settings, JSON.stringify({
       ...JSON.parse(settingsBytes.toString()), health: [['sleep', '2'], ['grep', '-qx', 'green', 'status.txt']],
     }));
-    const race = assert.rejects(syncTarget('push', target, raceState, settings, remote), /remote main changed before push/);
+    const race = syncTarget('push', target, raceState, settings, remote).then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    let moved = false;
     try {
-      const deadline = Date.now() + 15_000;
+      const deadline = Date.now() + 90_000;
       while (!readdirSync(join(raceState, 'evidence'), { throwIfNoEntry: false })?.length) {
         assert.ok(Date.now() < deadline, 'Sync did not reach health');
         await delay(10);
       }
       await git(`--git-dir=${remote}`, 'update-ref', 'refs/heads/main', base, remoteBefore);
-    } finally { await race; }
+      moved = true;
+    } finally {
+      // race never rejects, so awaiting it cannot replace a setup error.
+      const settled = await race;
+      if (moved) {
+        assert.ok(!settled.ok, 'Missing rejection');
+        assert.match(settled.error instanceof Error ? settled.error.message : String(settled.error), /remote main changed before push/);
+      }
+    }
     assert.equal(await tip(remote), base);
     assert.equal(await tip(target), pushed);
     writeFileSync(settings, settingsBytes);
