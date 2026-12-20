@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { parseQueue } from './native_contracts.ts';
 import {
-  decodeSavedProposals, hasInvalidExpectedOutput, loopSnapshot, mergeRegressionChecks, readLandedTrailers, runLoop,
+  decodeSavedProposals, hasInvalidExpectedOutput, loopSnapshot, mergeRegressionChecks, readLandedTrailers, resetDismissedWindow, runLoop,
   singleGoalManifest, splitLoopManifest,
 } from './native_loop.ts';
 import { planPrompt, type ProposedGoal } from './native_planner.ts';
@@ -291,6 +291,44 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.deepEqual(seen?.friction, []);
     assert.equal(seen?.held, undefined);
     assert.equal(state.has('admitted.json'), false);
+  }
+  {
+    resetDismissedWindow();
+    const tick = async (dismissed: Set<string>) => {
+      const state = new Map<string, unknown>();
+      let seen: { dismissedGoalIds?: string[] } | undefined;
+      await assert.rejects(runLoop([], {
+        readLanded: () => new Set(),
+        runGoal() { assert.fail('Dispatched a dismissed goal'); },
+        reportFailure(_id, error) { throw error; },
+      }, {
+        objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
+        readTip: () => view.landingTip, readObjective: () => objective,
+        readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
+        async infer(_route, prompt) {
+          seen = JSON.parse(prompt);
+          return batch(['dismissed-none']);
+        },
+        now: () => wake, readFailures: () => null, readState: file => state.get(file),
+        writeState(file, value) { state.set(file, value); },
+      }, undefined, undefined, {
+        boundary: () => ({ stop: undefined, dismissed, retries: new Set<string>() }),
+        retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+      }), /Invalid planner reply/);
+      return seen?.dismissedGoalIds;
+    };
+    const ids = Array.from({ length: 25 }, (_, index) => `d${String(index + 1).padStart(2, '0')}`);
+    const dismissed = new Set(ids);
+    assert.deepEqual(await tick(dismissed), ids.slice(-20));
+    dismissed.add('a-newest');
+    const second = await tick(dismissed);
+    assert.deepEqual(second, [...ids.slice(-19), 'a-newest']);
+    assert.notDeepEqual(second, [...dismissed].sort().slice(-20), 'window is recency, not lexicographic tail');
+    dismissed.add('b-newer');
+    dismissed.add('c-newer');
+    const third = await tick(dismissed);
+    assert.deepEqual(third, [...ids.slice(-17), 'a-newest', 'b-newer', 'c-newer']);
+    resetDismissedWindow();
   }
   const cases: {
     name: string;

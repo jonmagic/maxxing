@@ -272,6 +272,19 @@ function hashObjective(objective: string, steering?: Steering): string {
 
 const plannerCooldownMs = 10 * 60 * 1000;
 const maxDismissedGoalIds = 20;
+// Oldest-first window of dismissed IDs, kept across loop ticks in this process.
+let recentDismissed: string[] = [];
+
+export function resetDismissedWindow(): void {
+  recentDismissed = [];
+}
+
+function observeDismissed(current: ReadonlySet<string>): readonly string[] {
+  const seen = new Set(recentDismissed);
+  recentDismissed = [...recentDismissed.filter(id => current.has(id)),
+    ...[...current].filter(id => !seen.has(id)).sort()].slice(-maxDismissedGoalIds);
+  return recentDismissed;
+}
 
 export async function watchRepository(run: (signal: AbortSignal) => Promise<number>, state?: string): Promise<number> {
   const stop = new AbortController();
@@ -330,7 +343,7 @@ async function runPlan(
   planner: PlannerIO, before: PassView, last: PassRecord | null, known: ReadonlySet<string>,
   landed: ReadonlySet<string>, friction: ReturnType<typeof parkedFriction>, pending: readonly unknown[],
   readTree: () => Promise<PlannerTree>, admitted: ReadonlyMap<string, Fields>, events?: EngineEvents,
-  dismissed: ReadonlySet<string> = new Set(),
+  dismissed: ReadonlySet<string> = new Set(), recentDismissals: readonly string[] = [],
 ): Promise<{ line: string; batch?: { proposals: readonly unknown[]; record: PassRecord } }> {
   if (friction.length >= 3) return skippedPlan('escalations-pending', events);
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: plannerCooldownMs, emptyPassLimit: 3 });
@@ -353,7 +366,7 @@ async function runPlan(
     ...(target ? { targetChecks: target.checks, workspace: target.workspace, hillIds: target.hillIds,
       held: pending.slice(-6).flatMap(item => isRecord(item) && typeof item.id === 'string'
         ? [{ id: sanitizeSummary(item.id), reason: typeof item.detail === 'string' ? sanitizeSummary(item.detail) : 'needs-human' }] : []),
-      dismissedGoalIds: [...dismissed].slice(-maxDismissedGoalIds).map(sanitizeSummary),
+      dismissedGoalIds: recentDismissals.map(sanitizeSummary),
     } : regressionChecks.length
       ? { exampleChecks: [...plannerPromptData(paths, planner.manifestGoals).exampleChecks, ...regressionChecks] } : {}),
   }, sizes));
@@ -532,6 +545,7 @@ export async function runLoop(
     const parked = new Set([...failedThisRun, ...Object.keys(failures).filter(id => failures[id].count >= maxAttempts(id))]);
     for (const id of boundary?.retries ?? []) parked.delete(id);
     for (const id of boundary?.dismissed ?? []) parked.add(id);
+    const recentDismissals = observeDismissed(boundary?.dismissed ?? new Set());
     const snapshot = loopSnapshot(scheduled, landed, parked, planner?.objective);
     const action = nextAction(snapshot);
     if (action.kind === 'plan') {
@@ -569,7 +583,7 @@ export async function runLoop(
             attemptId: randomUUID(), attemptNumber: 1, strategy: 'direct', phase: 'planning',
             provider: route.provider, model: route.model, baseCommit: before.landingTip });
           return planner.planInWorkspace ? planner.planInWorkspace(landingTip, prompt) : planner.infer(route, prompt);
-        } }, before, last, existing, landed, friction, pending, readTree, admitted, resilience?.events, boundary?.dismissed);
+        } }, before, last, existing, landed, friction, pending, readTree, admitted, resilience?.events, boundary?.dismissed, recentDismissals);
         activity?.emit({ kind: 'plan.finished', outcome: 'finished', category: plan.batch ? 'proposed' : 'empty',
           summary: plan.batch ? 'Planner returned proposals' : 'Planner returned no goals' });
       } catch (error) {
