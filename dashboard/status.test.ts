@@ -1683,6 +1683,9 @@ test('portfolio: rejects missing, malformed, redirected or nonprivate registries
     writeFileSync(file, ' '.repeat(32768)+'[]');
     await reject();
     writeFileSync(file,JSON.stringify([example]));
+    chmodSync(f.root,0o755);
+    await reject();
+    chmodSync(f.root,0o700);
     chmodSync(file,0o644);
     await reject();
     chmodSync(file,0o600);

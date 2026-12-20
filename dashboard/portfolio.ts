@@ -13,6 +13,8 @@ type Project = { slug: string; name: string };
 // Only the private operator registry can expose a project. Check the open descriptor so
 // replacing the registry between refreshes cannot bypass the size or permission checks.
 async function registry(root: string): Promise<Project[]> {
+  const dir = await lstat(root);
+  if (!dir.isDirectory() || dir.uid !== process.getuid?.() || (dir.mode & 0o077)) throw new Error('Unsafe portfolio');
   const cap = 16 * 1024;
   const file = await open(join(root,'projects.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
