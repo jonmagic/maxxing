@@ -1642,3 +1642,128 @@ test('browser: Today names each project and admits missing ambition', async () =
   await none.settle();
   assert.ok(none.text(none.main).includes('no ambition to show'));
 });
+test('portfolio: separate live work, queue, holds and completed visit signals without sharing private text', async () => {
+  const { collectPortfolio } = await import('./portfolio.ts');
+  const f = fixture();
+  const dir = join(f.root, 'maxxing');
+  try {
+    mkdirSync(join(dir, 'steering/.maxxing/goals'), { recursive: true });
+    mkdirSync(join(dir, 'state'));
+    f.git('clone','--bare','--quiet','--template=',f.repo,join(dir,'target.git'));
+    const privateText = 'private text in diary and process data';
+    writeFileSync(join(dir,'WORKER-HOLD'), privateText);
+    const slot = { project:'maxxing', owner:process.pid, pid:process.pid, kind:'local', at:Date.now()/1000, text:privateText };
+    writeFileSync(join(f.root,'slot-1.json'), JSON.stringify(slot));
+    mkdirSync(join(f.root,'dispatch'));
+    writeFileSync(join(f.root,'dispatch/status.json'), JSON.stringify({pid:process.pid,at:new Date().toISOString(),selected:['japan']}));
+    mkdirSync(join(f.root,'waiting'));
+    const ticket = 'd'.repeat(32);
+    writeFileSync(join(f.root,'waiting','01-'+ticket),'');
+    writeFileSync(join(f.root,'admissions.jsonl'), JSON.stringify({event:'queued',project:'japan',kind:'local',ticket}));
+    mkdirSync(join(f.root,'supervision'));
+    const visit = (hour: string) => join(f.root,'supervision','20261219T'+hour+'0000Z-'+ticket+'.md');
+    writeFileSync(visit('10'), ['# Started 2026-12-19T10:00:00Z','## Finished 2026-12-19T10:05:00Z · discovery v1',
+      'GitHub maxxing held - | '+privateText,'## Discovery index','Pending maxxing test deferred test.md','End discovery index'].join('\n'));
+    writeFileSync(visit('11'),'# Started 2026-12-19T11:00:00Z');
+    const second = 'f'.repeat(32);
+    writeFileSync(join(f.root,'waiting','02-'+second),'');
+    writeFileSync(join(f.root,'admissions.jsonl'),'\n'+JSON.stringify({event:'queued',project:'japan',kind:'live',ticket:second}),{flag:'a'});
+    writeFileSync(join(dir,'state/active-attempt.json'),JSON.stringify({pid:process.pid,goalId:'example',phase:'building',updatedAt:'2020-01-01T00:00:00Z'}));
+    const data = await collectPortfolio(f.root);
+    assert.equal(data.queueSize,2);
+    assert.deepEqual(data.lanes[2].tickets,[{kind:'local',position:1},{kind:'live',position:2}]);
+    assert.ok(!data.lanes[0].error && data.lanes[0].attempt?.live === false);
+    assert.equal(data.online,true);
+    assert.equal(data.lanes[0].job,'local');
+    assert.equal(data.lanes[0].error,false);
+    assert.ok(!data.lanes[0].error && data.lanes[0].hold);
+    assert.equal(data.lanes[2].selected,true);
+    assert.equal(data.lanes[2].queued,1);
+    assert.equal(data.lanes[2].job,null);
+    assert.equal(data.visits.pending.maxxing,1);
+    assert.equal(data.visits.github.maxxing,'held');
+    assert.ok(data.visits.started! > data.visits.finished!);
+    assert.ok(!JSON.stringify(data).includes(privateText));
+    writeFileSync(join(f.root,'slot-1.json'),JSON.stringify({...slot,at:0}));
+    assert.equal((await collectPortfolio(f.root)).lanes[0].job,null);
+    writeFileSync(join(f.root,'slot-1.json'),JSON.stringify({...slot,pid:0}));
+    assert.equal((await collectPortfolio(f.root)).lanes[0].job,null);
+  } finally { clean(f); }
+});
+
+test('portfolio: loopback only, no detail endpoint, steering or private data', async () => {
+  const options = { repo:'/', portfolio:'/no-such-portfolio', targets:[], base:'/maxxing', page:prefixedPage,
+    script:'', controls:{pause:false,task:false}, host:'127.0.0.1' };
+  assert.throws(()=>createDashboard({...options,host:'0.0.0.0'}));
+  assert.throws(()=>createDashboard({...options,controls:{pause:true,task:false}}));
+  const dashboard = createDashboard({...options,viewerHost:'private.example.invalid'});
+  try {
+    assert.equal((await handle(dashboard,'GET','/maxxing/status.json','wrong.example.invalid')).code,403);
+    assert.equal((await handle(dashboard,'GET','/maxxing/','private.example.invalid')).code,200);
+    assert.equal((await handle(dashboard,'POST','/maxxing/api/actions/retry')).code,403);
+    assert.equal((await handle(dashboard,'GET','/maxxing/api/detail')).code,404);
+    assert.equal((await handle(dashboard,'GET','/maxxing/status.json')).code,500);
+  } finally { dashboard.close(); }
+});
+
+test('browser: machine distinguishes selection, builds and stale data and has no steering route', () => {
+  class Part extends ShellNode {
+    prepend(node: ShellNode) { this.children.unshift(node); }
+    querySelector(selector: string) {
+      return this.children.find(n => n.tag === selector || '.' + n.className === selector) ?? null;
+    }
+    remove() {}
+  }
+  const node = (tag: string) => Object.assign(new Part(), {tag});
+  const classes = new Set<string>();
+  const elements = new Map(['connection','motion','message','hub','lanes','events','updated'].map(key=>[key,node(key)]));
+  elements.get('connection')!.append(node('span'));
+  const document = {
+    body:{classList:{toggle:(name:string,on:boolean)=>on ? classes.add(name) : classes.delete(name), contains:(name:string)=>classes.has(name)}},
+    getElementById:(key:string)=>elements.get(key) ?? elements.get('lanes')!.children.find(n=>n.id===key),
+    querySelectorAll:()=>[], createElement:node, createElementNS:(_:string,tag:string)=>node(tag), addEventListener() {},
+  };
+  const now = {time: Date.now()};
+  let tick = () => {};
+  FakeStream.all = [];
+  const source = stripTypeScriptTypes(readFileSync(join(here,'machine.ts'),'utf8'),{mode:'strip'})
+    .replaceAll('import.meta.url',JSON.stringify('https://private.example.invalid/maxxing/app.js'));
+  runInNewContext(source, { document, URL, EventSource:FakeStream, matchMedia:()=>({matches:false}),
+    Date:class extends Date { static now() { return now.time; } },
+    setInterval(fn:()=>void) { tick=fn; }, clearInterval() {} });
+  const stream = FakeStream.all[0];
+  assert.equal(stream.url,'https://private.example.invalid/maxxing/events');
+  const lane = {project:'maxxing', selected:true, events:[], attention:[], tools:[], tickets:[]};
+  const data = {online:true, visits:{started:now.time,finished:now.time,pending:{},github:{}},queueSize:0,lanes:[lane]};
+  const text = (el:ShellNode):string => [el.textContent,...el.children.map(text)].join(' ');
+  stream.emit('snapshot',{...data,time:now.time});
+  const row = elements.get('lanes')!.children[0];
+  assert.equal(row.className,'lane wait');
+  assert.match(text(row),/Selected/);
+  const active = {...lane,attempt:{phase:'reviewing',live:true,goal:'demo'}};
+  stream.emit('snapshot',{...data,lanes:[active],time:++now.time});
+  assert.equal(row.className,'lane run');
+  assert.match(text(row),/Reviewing/);
+  assert.ok(classes.has('motion'));
+  now.time+=19000;
+  stream.emit('beat',{time:now.time-19000});
+  tick();
+  assert.ok(classes.has('stale') && !classes.has('motion'));
+  stream.emit('snapshot',{...data,time:now.time,lanes:[{...active,attempt:{...active.attempt,live:false}}]});
+  assert.equal(row.className,'lane stop');
+  assert.match(text(row),/Heartbeat unconfirmed/);
+  assert.ok(!classes.has('stale'));
+  const done = {...lane,selected:false,total:2,landed:2};
+  const message = () => text(elements.get('message')!);
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,hold:true}]});
+  assert.match(message(),/No decisions waiting.*worker on hold/);
+  assert.doesNotMatch(message(),/new ideas/);
+  const tickets = [{kind:'live',position:3},{kind:'local',position:4}];
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,hold:true,queued:3,tickets}]});
+  assert.match(text(row),/Worker on hold.*Live #3 · Local #4/);
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,hold:true,attention:[{kind:'approval',goal:'demo'}]}]});
+  assert.match(message(),/Decision needed in the agent.*demo/);
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[done]});
+  assert.match(message(),/Ready for new ideas.*Maxxing/);
+  assert.doesNotMatch(source,/api\/actions|innerHTML|localStorage/);
+});

@@ -7,10 +7,11 @@ import { join } from 'node:path';
 import { actionKind, applyAction, newToken, tokenMatches } from './actions.ts';
 import type { Controls } from './actions.ts';
 import { collectDetail, collectStatus, targetIds } from './status.ts';
+import { collectPortfolio, type Portfolio } from './portfolio.ts';
 import type { Status, TargetRun } from './status.ts';
 
 export type DashboardOptions = {
-  repo: string; targets: readonly TargetRun[]; base: string; page: string; script: string;
+  portfolio?: string; viewerHost?: string; repo: string; targets: readonly TargetRun[]; base: string; page: string; script: string;
   controls: Controls; host: string;
 };
 export type Dashboard = { server: Server; serverId: string; close(): void };
@@ -45,7 +46,7 @@ function hostname(header: string | undefined): string {
 }
 
 // A moving target is whatever changes between two snapshots, so ignore the clock and load.
-function fingerprint(status: Status): string {
+function fingerprint(status: Status | Portfolio): string {
   return JSON.stringify(status, (key, value) => key === 'time' || key === 'generatedAt' || key === 'load' || key === 'serverId' ? 0 : value);
 }
 
@@ -62,6 +63,7 @@ async function readBody(request: IncomingMessage): Promise<string | undefined> {
 
 export function createDashboard(options: DashboardOptions): Dashboard {
   const { repo, targets, base, page, script, controls } = options;
+  if (options.portfolio && (controls.pause || controls.task || targets.length || options.host !== '127.0.0.1')) throw new Error('Invalid portfolio configuration');
   const serverId = randomBytes(8).toString('hex');
   const steering = controls.pause || controls.task;
   // Never logged or written anywhere except the page served to a local viewer.
@@ -72,10 +74,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   // A page loaded through a rebinding attack or an unknown proxy name must not receive the token.
   const localViewer = (host: string | undefined) => loopback.has(hostname(host)) || (bound !== '0.0.0.0' && bound !== '::' && hostname(host) === bound);
 
-  let cached: { time: number; body: Promise<Status> } | undefined;
-  function snapshot(): Promise<Status> {
+  let cached: { time: number; body: Promise<Status | Portfolio> } | undefined;
+  function snapshot(): Promise<Status | Portfolio> {
     const now = Date.now();
-    if (!cached || now - cached.time >= 1000) cached = { time: now, body: collectStatus(repo, targets) };
+    if (!cached || now - cached.time >= 1000) cached = { time: now, body: options.portfolio ? collectPortfolio(options.portfolio) : collectStatus(repo, targets) };
     return cached.body;
   }
 
@@ -191,6 +193,10 @@ export function createDashboard(options: DashboardOptions): Dashboard {
   }
 
   const server = createServer((request, response) => {
+    if (options.portfolio && !localViewer(request.headers.host) &&
+        (!options.viewerHost || hostname(request.headers.host) !== options.viewerHost)) {
+      return send(response, 403, 'text/plain; charset=utf-8', 'Forbidden\n');
+    }
     const url = new URL(request.url ?? '/', 'http://dashboard.invalid');
     let path = url.pathname;
     if (base !== '' && (path === base || path.startsWith(`${base}/`))) path = path.slice(base.length) || '/';
@@ -208,11 +214,11 @@ export function createDashboard(options: DashboardOptions): Dashboard {
       snapshot().then(status => json(response, 200, { ...status, serverId }), () => json(response, 500, { error: 'Status is unavailable' }));
     } else if (path === '/events' && request.method === 'GET') {
       events(request, response);
-    } else if (path === '/api/detail') {
+    } else if (path === '/api/detail' && !options.portfolio) {
       const target = url.searchParams.get('target') ?? '';
       const goal = url.searchParams.get('goal') ?? '';
       if (!ids.includes(target) || goal === '') return json(response, 400, { error: 'Unknown target or goal' });
-      snapshot().then(status => collectDetail(targets, status, target, goal)).then(
+      snapshot().then(status => 'runs' in status ? collectDetail(targets, status, target, goal) : undefined).then(
         detail => detail ? json(response, 200, detail) : json(response, 404, { error: 'Unknown goal' }),
         () => json(response, 500, { error: 'Detail is unavailable' }));
     } else {

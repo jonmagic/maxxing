@@ -268,7 +268,7 @@ async function openRegular(path: string, optional: boolean) {
   return file;
 }
 
-async function readBounded(path: string, cap: number, optional: boolean): Promise<string | undefined> {
+export async function readBounded(path: string, cap: number, optional: boolean): Promise<string | undefined> {
   const file = await openRegular(path, optional);
   if (!file) return undefined;
   try {
@@ -298,7 +298,7 @@ async function listJson(directory: string): Promise<string[]> {
     .map(entry => entry.name.slice(0, -5)).sort().slice(0, listCap);
 }
 
-async function readTail(path: string): Promise<{ lines: string[]; truncated: boolean }> {
+export async function readTail(path: string): Promise<{ lines: string[]; truncated: boolean }> {
   const file = await openRegular(path, true).catch(() => undefined);
   if (!file) return { lines: [], truncated: false };
   try {
@@ -395,7 +395,7 @@ async function readEventWindow(state: string): Promise<{ events: EngineEvent[]; 
 const isLanded = (event: EngineEvent) => event.commit !== null && event.kind === 'goal.landed' && event.outcome !== 'failed';
 const isFailure = (event: EngineEvent) => event.kind === 'attempt.failed';
 
-function alive(pid: number): boolean {
+export function alive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -1369,7 +1369,7 @@ function timeout<T>(work: Promise<T>): Promise<T> {
   return Promise.race([work, limit]).finally(() => clearTimeout(timer));
 }
 
-async function runStatus(target: TargetRun, id: string): Promise<RunStatus> {
+export async function runStatus(target: TargetRun, id: string): Promise<RunStatus> {
   const name = tidy(basename(target.store).replace(/\.git$/, ''));
   try {
     return await timeout(runStatusInner(target, id, name));

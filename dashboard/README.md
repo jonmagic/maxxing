@@ -2,6 +2,23 @@
 
 A live page showing what each configured Maxxing target is doing right now, what just landed, and what needs you. It reads engine state and Git directly. It is read-only unless you start it with a steering flag. The server and the page use only Node built-ins, so there is no install or build step.
 
+## Maxine machine view
+
+For the three-project operator installation, open the machine to see what is running, what is waiting and when to switch to the agent. The [operating loops](../docs/operating-loops.md) explain the cadence, permissions and checks.
+
+```sh
+node --disable-warning=ExperimentalWarning dashboard/server.ts --portfolio "$HOME/.local/state/maxxing/portfolio"
+```
+
+Open `http://127.0.0.1:6299/`. Add `--once` to print the same limited JSON projection. This mode requires an existing portfolio. It never enrolls a worker, starts an engine, contacts GitHub, or accepts steering. It requires IPv4 loopback and rejects `--target` and both steering flags. For an existing authenticated private reverse proxy use `--base /maxxing --viewer-host HOSTNAME` with the exact proxy hostname. Restrict the proxy itself to authorized viewers. A Host check alone does not authenticate a viewer.
+
+- **When to return to the agent.** The banner puts explicit approval requests first. Missing signals, stopped goals and diverged branches call for a check-in. A worker hold is shown separately and can stay in place. When a worker-managed project has landed its whole queue and has no pending work or stops, the banner invites a new idea.
+- **Top panel.** The supervisor clock shows elapsed time since the latest visit started, capped at the nominal 30-minute interval. An open visit may be interrupted. The worker needs a live PID and a dispatch report less than 90 seconds old. Its gauge tracks running engine work against the three-slot ceiling. Local work can occupy the machine exclusively. The queue counts individual waiting tickets, including multiple requests for one project. Discovery counts open predictions from the last completed visit.
+- **Project tracks.** Green indicates running work, blue indicates a wait, and amber flags a stop or a decision. The stage label names the current attempt. A health check can happen before building as well as after review. The return track lights up for local work outside the engine. A worker hold can coexist with local operator activity. Select a project for its last landing, ready work, process, queue positions, open questions and the supervisor's last GitHub report. The small dot on GitHub summarizes the last report. Green means current or pushed, amber means held or diverged, and gray means unknown. A reported push cannot establish that today's latest change is on the remote.
+- **Freshness.** An attempt needs a live PID and a heartbeat less than 35 seconds old. A local or live slot needs a recent sample and both owner and child processes. Worker selection alone never animates a build. The event stream checks every five seconds, falls back to polling and stops motion after 18 seconds without a fresh snapshot or confirmation. Reduced motion is honored on load. The motion switch affects only this page.
+
+The collector expects `maxxing`, `beach-walk` and `japan` directories with `target.git`, `state` and `steering/.maxxing/goals` under the supplied root. It reads hold markers, dispatch status, three slot samples, waiting filenames and the bounded tail of the admissions journal. On macOS it requests only process group IDs and short executable names for a confirmed slot and maps recognized tools to fixed labels. Missing tool names leave the job type visible. It inspects recent visit records for timestamps, pending counts and fixed GitHub dispositions. Visit text, paths, PIDs, prompts, media, command lines, model output and feedback stay off the wire. Project names, goal IDs, short landing IDs and timings remain visible. This view has no detail API. Keep it private.
+
 ## Run it
 
 From the repository root with Node 26:
@@ -28,7 +45,7 @@ node --disable-warning=ExperimentalWarning dashboard/server.ts --target BARE_REP
 
 The flag in the first command hides Node's notice that `stripTypeScriptTypes` is experimental. The server uses that function to serve [`app.ts`](app.ts) to the browser with its types erased.
 
-## What the page shows
+## What the standard target page shows
 
 - **Summary strip.** Active engines, landed goals, first-try rate, how many items need you, and the connection state.
 - **Needs you.** Escalated goals, parked goals, and candidates waiting for approval across every target. Five show at once, with a toggle for the rest. Inspect opens a drawer with the escalation's attempts, suggested actions, and recent events for that goal.
@@ -161,6 +178,7 @@ The server shortens your home directory to `~`, bounds and redacts displayed str
 
 ## Files
 
+- [`portfolio.ts`](portfolio.ts) collects the read-only machine snapshot for [`machine.html`](machine.html) and [`machine.ts`](machine.ts).
 - [`server.ts`](server.ts) parses the options and starts the server.
 - [`http.ts`](http.ts) serves the routes, the event stream, and the watchers.
 - [`actions.ts`](actions.ts) validates and applies the opt-in steering actions.

@@ -10,9 +10,13 @@ Maxxing is also a set of reference implementations that complement the [Build a 
 
 1. **Describe.** Write your ambition, hills, and goals as Markdown in `.maxxing/`.
 2. **Build.** Each goal is built in an isolated snapshot of a dedicated Git target, with watchdogs on every command and provider call.
-3. **Verify.** Network-denied sandboxed checks run first, then a fresh reviewer from a different provider judges the diff without seeing the builder's conversation.
+3. **Verify.** Network-denied sandboxed checks run first, then a fresh independent reviewer judges the diff without seeing the builder's conversation.
 4. **Land.** A fresh health check passes, then the ref advances atomically by compare-and-swap with `Goal-Id`, `Contract-Hash`, and `Attempt-Id` trailers and private evidence behind the commit.
 5. **Recover.** Failures get bounded repair, verified rollback, or a structured escalation, replay is idempotent, and the live local dashboard shows it all.
+
+## What keeps it moving?
+
+[Follow the operating loops](docs/operating-loops.md) from feedback and opportunity discovery through scheduling, repair, verification and GitHub. In the running portfolio, the worker checks for ready work continuously. A separate supervisor revisits every project every 30 minutes. The [Maxine machine view](dashboard/README.md#maxine-machine-view) shows where work is moving, what is waiting and when to ask the agent for help.
 
 ## Quickstart (TypeScript)
 

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 510" width="900" height="510" role="img" aria-labelledby="title desc">
+  <title id="title">From feedback to a verified change and back</title>
+  <desc id="desc">The supervisor examines evidence every thirty minutes. The worker selects eligible goals as capacity allows. A local change passes checks, independent review and health. Failure returns to repair or a human decision. The operator checks GitHub separately. Maxine observes all three loops.</desc>
+  <defs>
+    <pattern id="grid" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r=".8" fill="#3a494e"/></pattern>
+    <marker id="arrow" orient="auto" refX="5" refY="4" markerWidth="7" markerHeight="8"><path d="M0 0 6 4 0 8z" fill="#84b9df"/></marker>
+    <marker id="back" orient="auto" refX="5" refY="4" markerWidth="7" markerHeight="8"><path d="M0 0 6 4 0 8z" fill="#efb570"/></marker>
+    <style>
+      text{font:16px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;fill:#eff6f6}
+      .small{font-size:14px;fill:#b8cace}.label{font:bold 13px ui-monospace,monospace;letter-spacing:1.2px;fill:#96cdf0}
+      .station{fill:#1a292e;stroke:#5b7881;stroke-width:1.5}
+      .wire,.return{fill:none;stroke:#84b9df;stroke-width:2;marker-end:url(#arrow)}
+      .return{stroke:#efb570;marker-end:url(#back)}
+    </style>
+  </defs>
+  <rect width="900" height="510" rx="16" fill="#111b1f"/>
+  <rect width="900" height="510" rx="16" fill="url(#grid)"/>
+  <text x="36" y="38" class="label">01  SUPERVISOR  /  EVERY 30 MINUTES</text>
+  <g class="station">
+    <rect x="36" y="57" width="207" height="64" rx="12"/>
+    <rect x="302" y="57" width="253" height="64" rx="12"/>
+    <rect x="614" y="57" width="249" height="64" rx="12"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="139" y="84">Agent conversation</text><text x="139" y="105" class="small">Feedback and decisions</text>
+    <text x="428" y="84">Discover and compare</text><text x="428" y="105" class="small">What changed for someone?</text>
+    <text x="738" y="84">Select a bounded goal</text><text x="738" y="105" class="small">Or wait for better evidence</text>
+  </g>
+  <path class="wire" d="M243 89H294"/><path class="wire" d="M555 89H606"/>
+  <path class="wire" d="M738 121v20q0 15-15 15H110q-15 0-15 15v44"/>
+  <text x="135" y="193" class="label">02  WORKER  /  CHECK EVERY 10–25 SECONDS + INSPECTION</text>
+  <g stroke="#79d9bf" fill="#152629" stroke-width="2">
+    <path d="M95 248H805"/>
+    <circle cx="95" cy="248" r="27"/><circle cx="237" cy="248" r="27"/><circle cx="379" cy="248" r="27"/>
+    <circle cx="521" cy="248" r="27"/><circle cx="663" cy="248" r="27"/><circle cx="805" cy="248" r="27"/>
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5">
+      <path d="M84 241h22m-22 7h22m-22 7h12"/>
+      <path d="m233 239-9 9 9 9m8-18 9 9-9 9"/>
+      <path d="m368 248 8 8 14-17"/>
+      <path d="M507 248q14-20 28 0-14 20-28 0Z"/><circle cx="521" cy="248" r="4"/>
+      <path d="M649 248h8l4-10 5 20 4-10h7"/>
+      <path d="M791 248h8m12 0h8"/><circle cx="805" cy="248" r="6"/>
+    </g>
+  </g>
+  <g text-anchor="middle">
+    <text x="95" y="300">Admit</text><text x="237" y="300">Build</text><text x="379" y="300">Check</text>
+    <text x="521" y="300">Review</text><text x="663" y="300">Health</text><text x="805" y="300">Land locally</text>
+  </g>
+  <path class="return" d="M521 310v10q0 13-13 13H250q-13 0-13-13v-9"/>
+  <path class="return" d="M237 333H30q-12 0-12-12V101q0-12 12-12"/>
+  <text x="42" y="357" class="small">Escalate</text><text x="320" y="357" class="small">Bounded repair</text>
+  <path class="wire" d="M805 311v66"/>
+  <text x="36" y="396" class="label">03  OPERATOR  /  EACH VISIT</text>
+  <text x="36" y="424">Review eligible commits and privacy boundaries</text>
+  <path class="wire" d="M401 418H506"/>
+  <rect class="station" x="514" y="385" width="349" height="56" rx="12"/>
+  <text x="688" y="409" text-anchor="middle">GitHub · verify the remote tip</text>
+  <text x="688" y="429" text-anchor="middle" class="small">Fast-forward or record why work waits</text>
+  <path class="wire" d="M863 413h6q12 0 12-12V34q0-12-12-12H440q-12 0-12 12v15"/>
+  <rect x="567" y="11" width="181" height="22" fill="#111b1f"/>
+  <text x="658" y="27" class="small" text-anchor="middle">Revisit the outcome</text>
+  <path stroke="#435057" d="M36 460H863"/>
+  <text x="36" y="490" class="label">MAXINE  /  READ ONLY</text><text x="249" y="490" class="small">Observe every five seconds while open. Return to the agent to steer.</text>
+</svg>

@@ -88,6 +88,8 @@ The examples below omit the `node --no-addons implementations/typescript/src/Max
 | --- | --- |
 | `status BARE_REPO [STATE] [QUEUE_OR_GOALS] [--json]` | Prints `main SHA` with just a repository. Include `STATE` for the operator view or `--json` for machine-readable status. Without `STATE`, JSON status reads `.maxxing/state` in the current directory. |
 | `events STATE [--follow] [--kind KIND] [--goal ID] [--limit N] [--pretty]` | Reads recent events as JSON Lines by default. Use `--pretty` for one human-readable line per event and `--follow` to stream new events. |
+| `telemetry STATE [--json]` | Summarizes first attempts, rework, landings, repeated failures and phase timings from local engine records. Product feedback and [supervisor discovery](../../docs/operating-loops.md) are separate. |
+| `improvements STATE [--json]` | Shows recurring failure patterns and eligible retry comparisons without dispatching a goal. |
 | `story BARE_REPO STATE [QUEUE_OR_GOALS] [--scorecard FILE] [--format md\|json] [--write PATH]` | Reports the Git landing timeline, goal and recovery times, failures, and hill progress. An optional scorecard measures verified outcomes per billed USD. Prints Markdown unless you select JSON or write it to a file. |
 | `pause STATE [--reason TEXT]` / `resume STATE` / `drain STATE [--reason TEXT]` | Pauses before the next attempt, clears pause and drain, or finishes active work and stops. A drain cancels an approval wait that has not been decided. |
 | `retry STATE ID [--guidance TEXT]` / `dismiss STATE ID [--reason TEXT]` | Retries a parked or dismissed goal with optional builder guidance, or skips the goal without treating it as landed. |
