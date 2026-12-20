@@ -289,17 +289,18 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     }), /Invalid planner reply/);
     assert.deepEqual(seen?.dismissedGoalIds, ['dismissed-old']);
     assert.deepEqual(seen?.friction, []);
-    assert.equal(seen?.held, undefined);
+    assert.deepEqual(seen?.held, []);
     assert.equal(state.has('admitted.json'), false);
   }
   {
     resetDismissedWindow();
-    const tick = async (dismissed: Set<string>) => {
+    const tick = async (dismissed: Set<string>, proposed = 'dismissed-none') => {
       const state = new Map<string, unknown>();
-      let seen: { dismissedGoalIds?: string[] } | undefined;
-      await assert.rejects(runLoop([], {
-        readLanded: () => new Set(),
-        runGoal() { assert.fail('Dispatched a dismissed goal'); },
+      const dispatched: string[] = [];
+      let seen: { dismissedGoalIds?: string[]; held?: unknown } | undefined;
+      const run = runLoop([], {
+        readLanded: () => new Set(dispatched),
+        runGoal(id) { dispatched.push(id); },
         reportFailure(_id, error) { throw error; },
       }, {
         objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
@@ -307,14 +308,22 @@ export async function validateLoopPlannerFixture(): Promise<void> {
         readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
         async infer(_route, prompt) {
           seen = JSON.parse(prompt);
-          return batch(['dismissed-none']);
+          return batch([proposed]);
         },
         now: () => wake, readFailures: () => null, readState: file => state.get(file),
         writeState(file, value) { state.set(file, value); },
       }, undefined, undefined, {
         boundary: () => ({ stop: undefined, dismissed, retries: new Set<string>() }),
         retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
-      }), /Invalid planner reply/);
+      });
+      if (dismissed.has(proposed)) {
+        await assert.rejects(run, /Invalid planner reply/);
+        assert.deepEqual(dispatched, []);
+      } else {
+        await run;
+        assert.deepEqual(dispatched, [proposed]);
+      }
+      assert.deepEqual(seen?.held, []);
       return seen?.dismissedGoalIds;
     };
     const ids = Array.from({ length: 25 }, (_, index) => `d${String(index + 1).padStart(2, '0')}`);
@@ -328,6 +337,10 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     dismissed.add('c-newer');
     const third = await tick(dismissed);
     assert.deepEqual(third, [...ids.slice(-17), 'a-newest', 'b-newer', 'c-newer']);
+    assert.equal(third?.includes('d01'), false);
+    assert.deepEqual(await tick(dismissed, 'd01'), third);
+    dismissed.delete('d01');
+    assert.equal((await tick(dismissed, 'd01'))?.includes('d01'), false);
     resetDismissedWindow();
   }
   const cases: {

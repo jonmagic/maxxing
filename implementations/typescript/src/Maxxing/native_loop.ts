@@ -272,18 +272,19 @@ function hashObjective(objective: string, steering?: Steering): string {
 
 const plannerCooldownMs = 10 * 60 * 1000;
 const maxDismissedGoalIds = 20;
-// Oldest-first window of dismissed IDs, kept across loop ticks in this process.
-let recentDismissed: string[] = [];
+// Oldest-first list of every currently dismissed ID, kept across loop ticks in this process.
+// Only the prompt output is capped, so IDs outside the window are not mistaken for new arrivals.
+let trackedDismissed: string[] = [];
 
 export function resetDismissedWindow(): void {
-  recentDismissed = [];
+  trackedDismissed = [];
 }
 
 function observeDismissed(current: ReadonlySet<string>): readonly string[] {
-  const seen = new Set(recentDismissed);
-  recentDismissed = [...recentDismissed.filter(id => current.has(id)),
-    ...[...current].filter(id => !seen.has(id)).sort()].slice(-maxDismissedGoalIds);
-  return recentDismissed;
+  const seen = new Set(trackedDismissed);
+  trackedDismissed = [...trackedDismissed.filter(id => current.has(id)),
+    ...[...current].filter(id => !seen.has(id)).sort()];
+  return trackedDismissed.slice(-maxDismissedGoalIds);
 }
 
 export async function watchRepository(run: (signal: AbortSignal) => Promise<number>, state?: string): Promise<number> {
