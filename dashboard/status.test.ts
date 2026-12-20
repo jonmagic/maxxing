@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import { tmpdir } from 'node:os';
 import { Readable } from 'node:stream';
@@ -1642,11 +1642,67 @@ test('browser: Today names each project and admits missing ambition', async () =
   await none.settle();
   assert.ok(none.text(none.main).includes('no ambition to show'));
 });
+test('portfolio: changes in private registry take effect on refresh, never from directory names', async () => {
+  const { collectPortfolio } = await import('./portfolio.ts');
+  const f = fixture();
+  try {
+    const file = join(f.root, 'projects.json');
+    const example = { slug:'example-one', name:'Example One' };
+    const added = { slug:'example-two', name:'Second app' };
+    const save = (items:unknown) => writeFileSync(file, JSON.stringify(items), {mode:0o600});
+    const lanes = async () => (await collectPortfolio(f.root)).lanes.map(l => [l.project,l.name]);
+    mkdirSync(join(f.root, 'unregistered'));
+    save([example]);
+    assert.deepEqual(await lanes(), [['example-one','Example One']]);
+    save([added, example]);
+    assert.deepEqual(await lanes(), [['example-two','Second app'], ['example-one','Example One']]);
+    save([added]);
+    assert.deepEqual(await lanes(), [['example-two','Second app']]);
+    save([]);
+    assert.deepEqual(await lanes(), []);
+  } finally { clean(f); }
+});
+
+test('portfolio: rejects missing, malformed, redirected or nonprivate registries', async () => {
+  const { collectPortfolio } = await import('./portfolio.ts');
+  const f = fixture();
+  try {
+    const file = join(f.root, 'projects.json');
+    const example = {slug:'demo',name:'Demo'};
+    const reject = () => assert.rejects(collectPortfolio(f.root), /Portfolio unavailable/);
+    await reject();
+    for (const value of [null, {}, [null], [example,example], [{...example,extra:true}],
+      Array.from({length:33},(_,i)=>({...example,slug:'demo-'+i})),
+      ...['../other','a--b','prototype','feedback','constructor','z'.repeat(65)].map(slug=>[{...example,slug}]),
+      ...['<script>','bad ','x'.repeat(65)].map(name=>[{...example,name}])]) {
+      writeFileSync(file,JSON.stringify(value),{mode:0o600});
+      await reject();
+    }
+    writeFileSync(file, '[{"slug":"first","slug":"second","name":"Demo"}]');
+    await reject();
+    writeFileSync(file, ' '.repeat(32768)+'[]');
+    await reject();
+    writeFileSync(file,JSON.stringify([example]));
+    chmodSync(file,0o644);
+    await reject();
+    chmodSync(file,0o600);
+    const other = join(f.root,'other');
+    linkSync(file,other);
+    await reject();
+    rmSync(file);
+    symlinkSync(other,file);
+    await reject();
+  } finally { clean(f); }
+});
+
 test('portfolio: separate live work, queue, holds and completed visit signals without sharing private text', async () => {
   const { collectPortfolio } = await import('./portfolio.ts');
   const f = fixture();
   const dir = join(f.root, 'maxxing');
   try {
+    writeFileSync(join(f.root,'projects.json'), JSON.stringify([
+      {slug:'maxxing',name:'MAXXING'}, {slug:'beach-walk',name:'Beach Walk'}, {slug:'japan',name:'Japan'},
+    ]), {mode:0o600});
     mkdirSync(join(dir, 'steering/.maxxing/goals'), { recursive: true });
     mkdirSync(join(dir, 'state'));
     f.git('clone','--bare','--quiet','--template=',f.repo,join(dir,'target.git'));
@@ -1741,7 +1797,7 @@ test('browser: machine distinguishes selection, builds and stale data and has no
     setInterval(fn:()=>void) { tick=fn; }, clearInterval() {} });
   const stream = FakeStream.all[0];
   assert.equal(stream.url,'https://private.example.invalid/maxxing/events');
-  const lane = {project:'maxxing', selected:true, events:[], attention:[], tools:[], tickets:[]};
+  const lane = {project:'maxxing', name:'MAXXING', selected:true, events:[], attention:[], tools:[], tickets:[]};
   const data = {online:true, visits:{started:now.time,finished:now.time,pending:{},github:{}},queueSize:0,lanes:[lane]};
   const text = (el:ShellNode):string => [el.textContent,...el.children.map(text)].join(' ');
   stream.emit('snapshot',{...data,time:now.time});
@@ -1775,12 +1831,23 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   assert.match(message(),/Ready for new ideas.*MAXXING/);
   const thread = {title:'Supervisor',href:'https://app.t3.codes/threads/example/supervisor'};
   const blocked = {...lane,thread,attention:[{kind:'escalation',goal:'demo'}]};
-  const held = {...done,project:'japan',hold:true,thread:{title:'Project owner',href:'https://app.t3.codes/threads/example/owner'}};
+  const held = {...done,project:'japan',name:'Japan',hold:true,thread:{title:'Project owner',href:'https://app.t3.codes/threads/example/owner'}};
   stream.emit('snapshot',{...data,time:++now.time,lanes:[blocked,held]});
   assert.match(message(),/MAXXING · demo is blocked.*Supervisor.*Japan.*worker on hold.*Project owner/);
   const link = elements.get('message')!.children[1].children[1];
   assert.equal(link.getAttribute('href'),thread.href);
   assert.equal(link.getAttribute('rel'),'noopener noreferrer');
   assert.equal(elements.get('message')!.children[2].children[1].getAttribute('href'),held.thread.href);
+  const added = {...done,project:'events',name:'New project',events:[{kind:'engine.started',ts:now.time}]};
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[added,done]});
+  const board = elements.get('lanes')!;
+  assert.equal(board.children.length,2);
+  assert.equal(board.children[1],row);
+  assert.match(text(board.children[0]),/New project/);
+  assert.match(text(elements.get('events')!),/New project.*Engine started/);
+  assert.doesNotMatch(text(board),/Japan/);
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[]});
+  assert.equal(board.children.length,0);
+  assert.doesNotMatch(text(elements.get('events')!),/New project/);
   assert.doesNotMatch(source,/api\/actions|innerHTML|localStorage/);
 });

@@ -1,12 +1,43 @@
 // Read the operator's private signals locally. Only this small projection reaches the viewer.
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { lstat, readdir } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { parseJson } from '../implementations/typescript/src/Maxxing/native_contracts.ts';
 import { alive, readBounded, readTail, runStatus } from './status.ts';
 
-const projects = ['maxxing', 'beach-walk', 'japan'] as const;
-type Project = typeof projects[number];
+const reserved = new Set(['dispatch','waiting','supervision','feedback','conversation','constructor','prototype']);
+type Project = { slug: string; name: string };
+
+// Only the private operator registry can expose a project. Check the open descriptor so
+// replacing the registry between refreshes cannot bypass the size or permission checks.
+async function registry(root: string): Promise<Project[]> {
+  const cap = 16 * 1024;
+  const file = await open(join(root,'projects.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.uid !== process.getuid?.() || info.nlink !== 1 || (info.mode & 0o077) || info.size > cap) {
+      throw new Error('Unsafe registry');
+    }
+    const { bytesRead, buffer } = await file.read(Buffer.alloc(cap + 1), 0, cap + 1, 0);
+    if (bytesRead !== info.size) throw new Error('Registry changed during read');
+    const items = parseJson(buffer.toString('utf8', 0, bytesRead));
+    if (!Array.isArray(items) || items.length > 32) throw new Error('Invalid registry');
+    const seen = new Set<string>();
+    return items.map(item => {
+      const { slug, name } = item ?? {};
+      if (typeof slug !== 'string' || slug.length > 64 || !/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(slug) ||
+          reserved.has(slug) || seen.has(slug) || typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/.test(name) ||
+          name.endsWith(' ') || Object.keys(item).length !== 2) throw new Error('Invalid project');
+      seen.add(slug);
+      return { slug, name };
+    });
+  } finally {
+    await file.close();
+  }
+}
+
 const fixed = (value: unknown, choices: string[]) => typeof value === 'string' && choices.includes(value) ? value : null;
 const slug = (s: unknown) => typeof s === 'string' && /^[a-z][a-z0-9-]{0,95}$/.test(s) ? s : null;
 const stamp = (s: unknown) => typeof s === 'string' && Number.isFinite(Date.parse(s)) ? Date.parse(s) : null;
@@ -48,10 +79,10 @@ async function processLabels(pid: number): Promise<string[]> {
   } catch { return []; }
 }
 
-async function supervision(root: string) {
+async function supervision(root: string, projects: string[]) {
   const dir = join(root, 'supervision');
   const summary = { started: null as number | null, finished: null as number | null,
-    pending: {} as Partial<Record<Project, number>>, github: {} as Partial<Record<Project, string>> };
+    pending: {} as Partial<Record<string, number>>, github: {} as Partial<Record<string, string>> };
   if (!await directory(dir)) return summary;
   const names = (await readdir(dir)).filter(n => /^\d{8}T\d{6}Z-[a-f0-9]{32}\.md$/.test(n)).sort().reverse();
   for (const name of names.slice(0, 12)) {
@@ -74,12 +105,12 @@ async function supervision(root: string) {
   return summary;
 }
 
-async function waiting(root: string) {
+async function waiting(root: string, projects: string[]) {
   const dir = join(root, 'waiting');
   if (!await directory(dir)) return [];
   const files = (await readdir(dir)).filter(n => /^\d+-[0-9a-f]{32}$/.test(n)).sort().slice(0, 32);
   const { lines } = await readTail(join(root, 'admissions.jsonl'));
-  const byTicket = new Map<string, { project: Project; kind: string }>();
+  const byTicket = new Map<string, { project: string; kind: string }>();
   for (const line of lines) {
     try {
       const row = JSON.parse(line);
@@ -93,9 +124,11 @@ async function waiting(root: string) {
 
 export async function collectPortfolio(root: string) {
   if (!await directory(root)) throw new Error('Portfolio unavailable');
+  const entries = await registry(root).catch(() => { throw new Error('Portfolio unavailable'); });
+  const projects = entries.map(item => item.slug);
   const [dispatch, visits, queue, slots, stopped, threads] = await Promise.all([
     directory(join(root,'dispatch')).then(ok => ok ? signal(join(root,'dispatch/status.json')) : {}),
-    supervision(root), waiting(root), Promise.all([1,2,3].map(n => signal(join(root, 'slot-' + n + '.json')))),
+    supervision(root, projects), waiting(root, projects), Promise.all([1,2,3].map(n => signal(join(root, 'slot-' + n + '.json')))),
     present(join(root,'PAUSE')), signal(join(root,'viewer-threads.json')),
   ]);
   const time = Date.now();
@@ -103,7 +136,7 @@ export async function collectPortfolio(root: string) {
   const online = !!workerAt && time >= workerAt && time - workerAt < 90000 && alive(dispatch.pid);
   const active = slots.filter(s => projects.includes(s.project) && (s.kind === 'local' || s.kind === 'live')
     && typeof s.at === 'number' && time >= s.at * 1000 && time - s.at * 1000 < 35000 && alive(s.owner) && alive(s.pid));
-  const lanes = await Promise.all(projects.map(async project => {
+  const lanes = await Promise.all(entries.map(async ({slug: project, name}) => {
     const base = join(root, project);
     const state = join(base, 'state');
     const store = join(base, 'target.git');
@@ -112,7 +145,7 @@ export async function collectPortfolio(root: string) {
     const tickets = queue.flatMap((t,i) => t?.project === project ? [{ kind:t.kind, position:i+1 }] : []);
     const worker = online ? fixed(dispatch.projects?.[project], ['operator-owned','provider-cooldown','changed-base',
       'changed-inputs','inspect-status','inspect-attempt','await-review','retry-wait','PROVIDER-HOLD','no-ready-goal']) : null;
-    const common = { project, worker, thread: viewerThread(threads[project]),
+    const common = { project, name, worker, thread: viewerThread(threads[project]),
       tools: slot ? await processLabels(slot.pid) : [], tickets, queued: tickets[0]?.position ?? null,
       selected: online && Array.isArray(dispatch.selected) && dispatch.selected.includes(project),
       job: fixed(slot?.kind, ['local','live']), throttled: slot?.throttled === true };

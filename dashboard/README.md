@@ -4,7 +4,7 @@ A live page showing what each configured Maxxing target is doing right now, what
 
 ## MAXXING machine view
 
-For the three-project operator installation, open the machine to see what is running, what is waiting and when to switch to the agent. The [operating loops](../docs/operating-loops.md) explain the cadence, permissions and checks.
+Open the machine view to see what is running, what is waiting and when to switch to the agent. The [operating loops](../docs/operating-loops.md) explain the cadence, permissions and checks.
 
 ```sh
 node --disable-warning=ExperimentalWarning dashboard/server.ts --portfolio "$HOME/.local/state/maxxing/portfolio"
@@ -17,11 +17,19 @@ Open `http://127.0.0.1:6299/`. Add `--once` to print the same limited JSON proje
 - **Project tracks.** Green indicates running work, blue indicates a wait, and amber flags a stop or a decision. The stage label names the current attempt. A health check can happen before building as well as after review. The return track lights up for local work outside the engine. A worker hold can coexist with local operator activity. Select a project for its last landing, ready work, process, queue positions, open questions and the supervisor's last GitHub report. The small dot on GitHub summarizes the last report. Green means current or pushed, amber means held or diverged, and gray means unknown. A reported push cannot establish that today's latest change is on the remote.
 - **Freshness.** An attempt needs a live PID and a heartbeat less than 35 seconds old. A local or live slot needs a recent sample and both owner and child processes. Worker selection alone never animates a build. The event stream checks every five seconds, falls back to polling and stops motion after 18 seconds without a fresh snapshot or confirmation. Reduced motion is honored on load. The motion switch affects only this page.
 
-The collector expects `maxxing`, `beach-walk` and `japan` directories with `target.git`, `state` and `steering/.maxxing/goals` under the supplied root. It reads hold markers, dispatch status, three slot samples, waiting filenames and the bounded tail of the admissions journal. On macOS it requests only process group IDs and short executable names for a confirmed slot and maps recognized tools to fixed labels. Missing tool names leave the job type visible. It inspects recent visit records for timestamps, pending counts and fixed GitHub dispositions. Visit text, paths, PIDs, prompts, media, command lines, model output and feedback stay off the wire. Project names, goal IDs, short landing IDs and timings remain visible. This view has no detail API. Keep it private.
+The supervisor and machine view share an owner-only `projects.json` in the private portfolio root. Use the Maxxing skill to register or remove projects. Each refresh rereads the registry in order. Changing membership requires no server restart. Unlisted directories stay private. A missing or invalid registry makes the view unavailable.
+
+```json
+[{"slug":"example-app","name":"Example App"}]
+```
+
+Use a regular file (mode 0600, no links, at most 16 KiB) with up to 32 entries. Each entry has exactly two fields. The unique `slug` is up to 64 lowercase ASCII letters and digits separated by single hyphens, starting with a letter. Reserved slugs are `dispatch`, `waiting`, `supervision`, `feedback`, `conversation`, `constructor` and `prototype`. The public label `name` starts with an ASCII letter or digit and allows letters, digits, spaces, periods, underscores and hyphens, up to 64 characters with no trailing spaces.
+
+The collector expects each registered directory to contain `target.git`, `state` and `steering/.maxxing/goals`. It reads hold markers, dispatch status, three slot samples, waiting filenames and the bounded tail of the admissions journal. On macOS it requests only process group IDs and short executable names for a confirmed slot and maps recognized tools to fixed labels. Missing tool names leave the job type visible. It inspects recent visit records for timestamps, pending counts and fixed GitHub dispositions. Visit text, paths, PIDs, prompts, media, command lines, model output and feedback stay off the wire. Project names, goal IDs, short landing IDs and timings remain visible. This view has no detail API. Keep it private.
 
 ### Link a blocker to T3
 
-The operator can put an optional owner-only `viewer-threads.json` in the private portfolio root. Each of `maxxing`, `beach-walk` and `japan` maps to an object with `title`, `environmentId` and `threadId` from T3's thread list. Use the original IDs without decoding them. Assign the portfolio supervisor to `maxxing` and the current project conversations to the other keys. Update these mappings when ownership changes.
+The operator can put an optional owner-only `viewer-threads.json` in the private portfolio root. Each registered slug maps to an object with `title`, `environmentId` and `threadId` from T3's thread list. Use the original IDs without decoding them. Assign the portfolio supervisor to `maxxing` and the current project conversations to the other keys. Update these mappings when ownership changes.
 
 The banner links each alert to its configured conversation. The supervisor handles missing worker signals and any project without its own link. Expand a project for its conversation even when work is moving. Search T3 for the linked title if your device cannot open the link.
 

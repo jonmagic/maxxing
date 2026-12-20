@@ -1,7 +1,6 @@
 import type { Portfolio } from './portfolio.ts';
 
 type Lane = Portfolio['lanes'][number];
-const names = { maxxing: 'MAXXING', 'beach-walk': 'Beach Walk', japan: 'Japan' };
 const stages = ['Queue', 'Build', 'Check', 'Review', 'Health', 'Land', 'GitHub'];
 const phases: Record<string, number> = { planning: 0, preparing: 0, 'rolling-back': 5, building: 1, repairing: 1, checking: 2, reviewing: 3, 'health-checking': 4, health: 4, landing: 5 };
 const labels: Record<string,string> = { 'goal.landed':'Landed', 'goal.escalated':'Escalated', 'attempt.started':'Started',
@@ -88,7 +87,7 @@ function alerts(data: Portfolio) {
   if (!data.visits.started) system('Supervisor timing unavailable.');
   if (!data.online) system('Worker signal missing. Check the agent before restarting.');
   for (const lane of data.lanes) {
-    const name = names[lane.project];
+    const name = lane.name;
     const notice = (text: string) => ({text,thread:lane.thread ?? supervisor});
     if (lane.error) { notes.push(notice(name+' status is unavailable.')); continue; }
     if (lane.worker === 'PROVIDER-HOLD') notes.push(notice(name+' has a provider hold.'));
@@ -112,15 +111,16 @@ function alerts(data: Portfolio) {
 
 function renderLane(lane: Lane, data: Portfolio, now: number) {
   const [tone, position, state, subject] = describe(lane);
-  const existing = byId(lane.project) as HTMLDetailsElement | null;
+  const id = 'project-' + lane.project;
+  const existing = byId(id) as HTMLDetailsElement | null;
   const row = existing ?? document.createElement('details');
-  row.id = lane.project;
+  row.id = id;
   row.className = 'lane '+tone;
   const head = row.querySelector('summary') ?? document.createElement('summary');
   const title = el('div','identity');
   const badge = el('div','pill',state);
   badge.prepend(el('i','lamp'));
-  title.append(el('h3','',names[lane.project]),badge,el('div','sub',subject));
+  title.append(el('h3','',lane.name),badge,el('div','sub',subject));
   const rail = el('div','track');
   const github = data.visits.github[lane.project] ?? 'unknown';
 
@@ -173,7 +173,7 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
   }
   row.querySelector('.detail')?.remove();
   row.append(detail);
-  if (!existing) byId('lanes').append(row);
+  return row;
 }
 
 function age(now: number, at: number | null) {
@@ -223,11 +223,16 @@ function render(data: Portfolio, now: number) {
     instrument('Supervisor',visiting ? 'Visit open' : 'Every 30 min', (visiting ? 'Started ' : 'Last ')+age(now,visiting ? v.started : v.finished),since,'var(--blue)'),
     instrument('Worker',data.online ? 'Online' : 'Unconfirmed',load+' · '+data.queueSize+' queued',engines/3,data.online?'var(--mint)':'var(--amber)',data.online && engines>0),
     instrument('Discovery',Object.keys(v.pending).length ? open+' open' : 'Unknown','At last visit',null,'var(--amber)'));
-  data.lanes.forEach(l=>renderLane(l,data,now));
-  const events = data.lanes.flatMap(l=>l.error ? [] : l.events.map(e=>({...e,project:l.project}))).sort((a,b)=>b.ts-a.ts);
+  const board = byId('lanes');
+  const rows = data.lanes.map(l=>renderLane(l,data,now));
+  // Keep expanded rows and keyboard focus during ordinary status updates.
+  if (board.children.length !== rows.length || rows.some((row,i)=>board.children[i] !== row)) {
+    board.replaceChildren(...rows);
+  }
+  const events = data.lanes.flatMap(l=>l.error ? [] : l.events.map(e=>({...e,name:l.name}))).sort((a,b)=>b.ts-a.ts);
   const entries = events.slice(0,6).map(e=>{
     const line = el('div','row');
-    line.append(el('strong','',names[e.project]),el('span',e.kind==='goal.landed'?'live':e.outcome==='failed'||e.kind==='goal.escalated'?'amber':'',
+    line.append(el('strong','',e.name),el('span',e.kind==='goal.landed'?'live':e.outcome==='failed'||e.kind==='goal.escalated'?'amber':'',
       [labels[e.kind]+(e.outcome?' '+e.outcome:''),e.goal].filter(Boolean).join(' · ')),el('time','',age(now,e.ts)));
     return line;
   });
