@@ -33,7 +33,7 @@ export async function runTargetLoop(repository: string, state: string, manifest:
   const ambitions = new Set(parsed.goals.map(goal => goal.ambitionId));
   const hillIds = targetHillIds(source.steering?.hills?.text ?? '');
   const scope = (path: string) => pathAllowed(settings, path);
-  const pin = () => pinTargetGit(store, scope);
+  const pin = () => pinTargetGit(store, scope, undefined, 'preflight');
   const files = repositoryLoopState(stateDir, path => decoder.decode(readTargetDocument(path)));
   const currentSource = () => {
     const current = readGoalSource(manifest, readTargetDocument, true);
@@ -104,6 +104,7 @@ export async function runTargetLoop(repository: string, state: string, manifest:
         async runGoal(id, admitted, guidance, finalAttempt) {
           const goalManifest = manifestFor(id, admitted);
           await runTargetQueue(store, stateDir, manifest, settingsPath, {
+            pin,
             read: path => path === settingsPath ? settingsBytes : goalManifest,
             state: (_directory, use) => use(lease),
             infer,

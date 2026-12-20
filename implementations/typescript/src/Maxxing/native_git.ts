@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { runCommand } from './native_command.ts';
 import type { CommandResult } from './native_command.ts';
+import { EngineFailure, classifyFailure, isCounted } from './native_failures.ts';
 import { activeContracts, keys, landingContract, landingIdentity, rollbackBlobs, trailerMatch, trailerValue, type HistoryCommit, type Trailers } from './native_git_history.ts';
 import { isEditableSourcePath, isSourceGuidePath, isSourcePath, sourceProfiles } from './native_profile.ts';
 import type { SourceLanguage } from './native_profile.ts';
@@ -157,14 +158,66 @@ function capture(result: CommandResult, maximum: number, operation: string): Buf
   return result.stdout;
 }
 
-async function verifyTreeLeaves(entries: ReadonlyMap<string, Entry>, read: (id: string) => Promise<Buffer>, budget: ObjectBudget): Promise<void> {
-  const verified = new Set<string>();
-  for (const { mode, id } of entries.values()) {
-    if (mode === '40000' || verified.has(id)) continue;
-    const blob = authenticate('blob', id, await read(id));
+type ReadGit = (args: readonly string[], stdin?: Buffer) => Promise<Buffer>;
+
+async function verifyTreeLeaves(entries: ReadonlyMap<string, Entry>, git: ReadGit, budget: ObjectBudget): Promise<void> {
+  const unique = new Set<string>();
+  for (const { mode, id } of entries.values()) if (mode !== '40000') unique.add(oid(id));
+  const ids = [...unique];
+  async function single(id: string) {
+    const blob = authenticate('blob', id, await git(['cat-file', 'blob', id]));
+    check(blob.length < cap, 'blob byte limit');
     chargeBytes(budget, blob.length);
-    verified.add(id);
   }
+  if (ids.length <= 2) {
+    for (const id of ids) await single(id);
+    return;
+  }
+
+  // The tree entry limit bounds this query to 50,000 object IDs. Size the
+  // batches before reading bodies so framing never weakens the command cap.
+  const request = (group: string[]) => Buffer.from(group.join('\n') + '\n');
+  const sizes = await git(['cat-file', '--batch-check'], request(ids));
+  const pending: { id: string; header: Buffer; size: number }[] = [];
+  let bytes = 0;
+  async function flush() {
+    if (!pending.length) return;
+    const data = await git(['cat-file', '--batch'], request(pending.map(item => item.id)));
+    check(data.length === bytes, 'invalid batch length');
+    let at = 0;
+    for (const { id, header, size } of pending) {
+      check(data.subarray(at, at + header.length).equals(header), 'invalid batch header');
+      at += header.length;
+      authenticate('blob', id, data.subarray(at, at + size));
+      at += size;
+      check(data[at++] === 10, 'invalid batch delimiter');
+    }
+    pending.length = 0;
+    bytes = 0;
+  }
+
+  let offset = 0;
+  for (const id of ids) {
+    const end = sizes.indexOf(10, offset);
+    const prefix = id + ' blob ';
+    check(end > offset + prefix.length && end - offset <= prefix.length + String(cap).length, 'invalid batch size response');
+    const header = sizes.subarray(offset, end + 1);
+    const size = Number(header.toString('latin1', prefix.length, header.length - 1));
+    check(Number.isSafeInteger(size) && size >= 0 && size < cap &&
+      header.equals(Buffer.from(prefix + size + '\n')), 'invalid batch object metadata');
+    offset = end + 1;
+    const framed = header.length + size + 1;
+    if (bytes + framed >= cap) await flush();
+    // An individually legal blob may not fit together with its own header.
+    if (framed >= cap) await single(id);
+    else {
+      chargeBytes(budget, size);
+      pending.push({ id, header, size });
+      bytes += framed;
+    }
+  }
+  check(offset === sizes.length, 'trailing batch metadata');
+  await flush();
 }
 
 async function parseTrailers(invoke: Invoke, message: Buffer, expected: Trailers): Promise<boolean> {
@@ -338,11 +391,12 @@ export async function pinGit(store: string, language: SourceLanguage = 'typescri
   return pinRepository(store, path => editPath(language, path), true, gitIO);
 }
 
-export async function pinTargetGit(store: string, allowed: (path: string) => boolean, io: GitIO = gitIO) {
-  return pinRepository(store, path => check(allowed(path), 'protected or out-of-scope edit path'), false, io);
+export async function pinTargetGit(store: string, allowed: (path: string) => boolean, io: GitIO = gitIO,
+  purpose: 'preflight' | 'strict' = 'strict') {
+  return pinRepository(store, path => check(allowed(path), 'protected or out-of-scope edit path'), false, io, purpose === 'preflight');
 }
 
-async function pinRepository(store: string, authorize: (path: string) => void, source: boolean, io: GitIO) {
+async function pinRepository(store: string, authorize: (path: string) => void, source: boolean, io: GitIO, allowReadRetry = false) {
   check(isAbsolute(store) && resolve(store) === store && !store.includes('\0') && store !== '/', 'expected exact absolute repository path');
   const root = exact(store, 'directory', io);
   const env = {
@@ -359,8 +413,22 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
       stdin, timeoutMs: 10000, maxOutputBytes: config ? 16384 : cap,
     });
   }
-  async function git(args: readonly string[], stdin?: Buffer, index?: string): Promise<Buffer> {
-    return capture(await invoke(args, stdin, index), cap, args[0]);
+  // One extra read across target pinning, history and builder input reads.
+  // Never retry writes or turn a candidate verification failure into a free attempt.
+  let pinning = true;
+  let retried = false;
+  async function git(args: readonly string[], stdin?: Buffer, index?: string, preflight = pinning): Promise<Buffer> {
+    let result = await invoke(args, stdin, index);
+    if (allowReadRetry && preflight && args[0] === 'cat-file' && result.termination === 'timeout') {
+      if (!retried) {
+        retried = true;
+        result = await invoke(args, stdin, index);
+      }
+      if (result.termination === 'timeout') {
+        throw new EngineFailure('unverified-base', 'Native Git: target preflight cat-file timeout, read retry exhausted');
+      }
+    }
+    return capture(result, cap, args[0]);
   }
   async function gate() {
     const current = exact(store, 'directory', io);
@@ -372,8 +440,8 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
     check(before.snapshot === after.snapshot, 'repository changed during configuration inspection');
     return after;
   }
-  async function verified(kind: 'commit' | 'blob', id: string): Promise<Buffer> {
-    return authenticate(kind, id, await git(['cat-file', kind, oid(id)]));
+  async function verified(kind: 'commit' | 'blob', id: string, preflight = pinning): Promise<Buffer> {
+    return authenticate(kind, id, await git(['cat-file', kind, oid(id)], undefined, undefined, preflight));
   }
   const readTree = (id: string) => git(['cat-file', 'tree', id]);
   const readEntries = (id: string, budget?: ObjectBudget) => treeEntries(id, readTree, budget, source);
@@ -386,11 +454,12 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   async function verifiedTree(id: string): Promise<Map<string, Entry>> {
     const budget = { remaining: aggregate };
     const entries = await readEntries(id, budget);
-    await verifyTreeLeaves(entries, id => git(['cat-file', 'blob', id]), budget);
+    await verifyTreeLeaves(entries, git, budget);
     return entries;
   }
   const original = await verifiedTree(pinned.tree);
   await unchanged(initial.snapshot);
+  pinning = false;
   const staged = new Map<string, Set<string>>();
   const candidates = new Map<string, string>();
   let historySnapshot: string | undefined;
@@ -439,7 +508,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
           }
           return cached.commit;
         }
-        const body = await verified('commit', id);
+        const body = await verified('commit', id, true);
         check((bytes += body.length) <= aggregate, 'history byte limit');
         const parsed = commitBody(body);
         await unchanged(snapshot);
@@ -521,7 +590,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
       return transaction(async snapshot => {
         const entry = original.get(path);
         check(entry && entry.mode !== '40000', 'path is not a pinned regular file');
-        const bytes = await verified('blob', entry.id);
+        const bytes = await verified('blob', entry.id, true);
         await unchanged(snapshot);
         return bytes;
       });
@@ -768,12 +837,49 @@ export async function validateGitFixture(): Promise<void> {
     ['alias', { mode: '120000', id: linkId }], ['nested', { mode: '40000', id: childId }],
     ['nested/adapter.ts', { mode: '100755', id }],
   ]);
-  await verifyTreeLeaves(entries, read, exactBudget);
+  const readSingle: ReadGit = args => read(args[2]);
+  await verifyTreeLeaves(entries, readSingle, exactBudget);
   assert.equal(exactBudget.remaining, 0);
-  await assert.rejects(verifyTreeLeaves(entries, requested => requested === linkId ? Promise.resolve(blob) : read(requested), { remaining: aggregate }), /blob object hash mismatch/);
+  // A large snapshot uses one size query and bounded batches, even with
+  // duplicate, empty, binary and newline-containing blobs.
+  const sample = [blob, linkTarget, Buffer.alloc(0), Buffer.from([0, 10, 255])];
+  const ids = sample.map(data => digest('blob', data));
+  const large = new Map([...ids, id].map((id, i) => [String(i), { mode: '100644' as const, id }]));
+  const headers = sample.map((data, i) => Buffer.from(`${ids[i]} blob ${data.length}\n`));
+  const sizes = Buffer.concat(headers);
+  const bodies = Buffer.concat(sample.flatMap((data, i) => [headers[i], data, Buffer.from('\n')]));
+  const total = sample.reduce((n, data) => n + data.length, 0);
+  async function verifyBatch(metadata: Buffer, output: Buffer, remaining = total) {
+    const commands: string[] = [];
+    const budget = { remaining };
+    await verifyTreeLeaves(large, async (args, stdin) => {
+      assert.equal(args[0], 'cat-file');
+      assert.equal(stdin?.toString(), ids.join('\n') + '\n');
+      commands.push(args[1]);
+      return args[1] === '--batch-check' ? metadata : output;
+    }, budget);
+    assert.deepEqual(commands, ['--batch-check', '--batch']);
+    assert.equal(budget.remaining, 0);
+  }
+  await verifyBatch(sizes, bodies);
+  await assert.rejects(verifyBatch(sizes, bodies, total - 1), /object-byte budget/);
+  for (const malformed of [sizes.subarray(1), Buffer.concat([sizes, blob]), Buffer.from(sizes.toString().replace('blob', 'tree')),
+    Buffer.from(sizes.toString().replace('blob 6', 'blob 06')), Buffer.from(sizes.toString().replace('blob 6', 'blob ' + cap))]) {
+    await assert.rejects(verifyBatch(malformed, bodies), /batch/);
+  }
+  for (const malformed of [bodies.subarray(1), bodies.subarray(0, -1), Buffer.concat([bodies, blob])]) {
+    await assert.rejects(verifyBatch(sizes, malformed), /batch/);
+  }
+  const wrongDelimiter = Buffer.from(bodies);
+  wrongDelimiter[wrongDelimiter.length - 1] = 0;
+  await assert.rejects(verifyBatch(sizes, wrongDelimiter), /batch delimiter/);
+  const forged = Buffer.from(bodies);
+  forged[headers[0].length] ^= 1;
+  await assert.rejects(verifyBatch(sizes, forged), /blob object hash mismatch/);
+  await assert.rejects(verifyTreeLeaves(entries, args => args[2] === linkId ? Promise.resolve(blob) : readSingle(args), { remaining: aggregate }), /blob object hash mismatch/);
   const shortBudget = { remaining: objectBytes - 1 };
   const shortEntries = await treeEntries(rootId, read, shortBudget);
-  await assert.rejects(verifyTreeLeaves(shortEntries, read, shortBudget), /object-byte budget/);
+  await assert.rejects(verifyTreeLeaves(shortEntries, readSingle, shortBudget), /object-byte budget/);
   const wrongLeaf = new Map([['mislabelled.ts', { mode: '100644', id: childId }]] as const);
   await assert.rejects(verifyTreeLeaves(wrongLeaf, async () => child, { remaining: aggregate }), /blob object hash mismatch/);
   await assert.rejects(treeEntries(rootId, async () => child), /tree object hash mismatch/);
@@ -849,16 +955,56 @@ export async function validateGitFixture(): Promise<void> {
     writeFileSync(join(store, ref), `${commit}\n`, { mode: 0o600 });
     writeFileSync(join(store, 'config'), '[core]\nrepositoryformatversion = 0\nbare = true\n', { mode: 0o600 });
     objects.set(commit, raw);
-    const target = await pinTargetGit(store, () => true, {
+    let failure: CommandResult['termination'] | undefined;
+    let failures = 0;
+    let transient = false;
+    const fixtureIO: GitIO = {
       ...gitIO,
       runCommand: async argv => {
         if (argv[2] === 'config') return { ...success, stdout: Buffer.from('core.repositoryformatversion\n0\0core.bare\ntrue\0') };
         const [command, kind, requested] = argv.slice(-3);
         assert.equal(command, 'cat-file');
         assert.ok(kind === 'commit' || kind === 'tree' || kind === 'blob');
+        if (failure && (!transient || failures === 0)) {
+          failures++;
+          return { ...success, termination: failure };
+        }
         return { ...success, stdout: await read(requested) };
       },
-    });
+    };
+    failure = 'timeout';
+    // Staging re-pins the same repository after a build. That default pin
+    // must fail normally even when the failed command is a read.
+    await assert.rejects(pinTargetGit(store, () => true, fixtureIO),
+      error => isCounted(classifyFailure(error)) && /cat-file failed .*timeout/.test(String(error)));
+    assert.equal(failures, 1);
+    failures = 0;
+    const infrastructure = (error: unknown) =>
+      error instanceof EngineFailure && error.category === 'unverified-base' && !isCounted(classifyFailure(error));
+    await assert.rejects(pinTargetGit(store, () => true, fixtureIO, 'preflight'), infrastructure);
+    assert.equal(failures, 2);
+    failures = 0;
+    transient = true;
+    const recovered = await pinTargetGit(store, () => true, fixtureIO, 'preflight');
+    assert.equal(recovered.commit, commit);
+    assert.equal(failures, 1);
+    transient = false;
+    await assert.rejects(recovered.completed(expected), infrastructure);
+    assert.equal(failures, 2, 'a history read cannot replenish the pin retry allowance');
+    failures = 0;
+    failure = 'output_limit';
+    await assert.rejects(pinTargetGit(store, () => true, fixtureIO, 'preflight'), /cat-file failed .*output_limit/);
+    assert.equal(failures, 1);
+    failure = undefined;
+    const target = await pinTargetGit(store, () => true, fixtureIO, 'preflight');
+    failure = 'timeout';
+    failures = 0;
+    await assert.rejects(target.readBlob('alias'), infrastructure);
+    assert.equal(failures, 2);
+    // Candidate verification still fails strictly on a preflight pin.
+    await assert.rejects(target.readHealthSources(target.tree, () => true), /cat-file failed .*timeout/);
+    assert.equal(failures, 3);
+    failure = undefined;
     assert.deepEqual(await target.regularPaths(), ['nested/adapter.ts']);
     assert.deepEqual(await target.readBlob('alias'), linkTarget);
     for (const path of ['alias', 'ALIAS', 'alias/file', 'ALIAS/nested/file']) {
