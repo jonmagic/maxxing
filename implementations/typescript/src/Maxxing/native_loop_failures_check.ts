@@ -305,7 +305,7 @@ export async function validateLoopFailuresFixture(): Promise<void> {
 
   // A retry request unparks its goal, so it no longer counts toward the cap.
   let retriedPlans = 0;
-  assert.deepEqual(await runLoop([goal('esc-1', 'blocker'), goal('esc-2'), goal('esc-3')], {
+  assert.deepEqual(await runLoop([goal('esc-1', 'esc-2'), goal('esc-2'), goal('esc-3')], {
     readLanded: () => new Set(),
     runGoal() { assert.fail('Dispatched parked or blocked goal'); },
     reportFailure() { assert.fail('Reported failure without dispatch'); },
