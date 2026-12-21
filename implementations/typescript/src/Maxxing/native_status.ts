@@ -520,7 +520,8 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     }
   }
   const awaiting = approvalsReadable ? open.filter(approval => !decisions.has(approval.goalId)) : [];
-  const humanProposals = proposals.filter(proposal => !known.has(proposal.id) && !dismissed.has(proposal.id));
+  const landedProposalIds = new Set(history.landings.map(landing => landing.goalId));
+  const humanProposals = proposals.filter(proposal => !known.has(proposal.id) && !dismissed.has(proposal.id) && !landedProposalIds.has(proposal.id));
   const tally = {
     total: goals.length, landed: count('landed'), ready: count('ready'), blocked: count('blocked'), running: count('running'),
     parked: count('parked'), escalated: count('escalated'), dismissed: count('dismissed'), awaitingApproval: count('awaiting-approval'),

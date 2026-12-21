@@ -258,8 +258,27 @@ function validateHeartbeatAttemptNumber(): void {
   }
 }
 
+function validateLandedHeldProposals(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-held-'));
+  try {
+    writeFileSync(join(dir, 'proposals.json'), JSON.stringify([
+      { id: 'held-landed', title: 'Landed', reason: 'needs-human' },
+      { id: 'held-open', title: 'Open', reason: 'needs-human' },
+    ]));
+    const landing = { commit: 'c'.repeat(40), time: 1, subject: 'Land', goalId: 'held-landed', files: [] };
+    const status = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [landing], rolledBack: [], truncated: false }, isAlive: () => true });
+    const text = JSON.stringify(status.needsYou);
+    assert.equal(text.includes('held-landed'), false);
+    assert.equal(text.includes('held-open'), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function validateResilienceFixture(): Promise<void> {
   validateHeartbeatAttemptNumber();
+  validateLandedHeldProposals();
   await validateProposalProvenance();
   await validateLandedOnlyDependency();
   validateReversalGuard();
