@@ -123,7 +123,7 @@ export function findImprovementProposals(stateDir: string): ImprovementReport {
         if (!isRecord(row) || row.outcome !== 'failed' || typeof row.category !== 'string') continue;
         const signature = typeof row.signature === 'string' && row.signature ? row.signature : failureSignature(row.category, diagnostic);
         const next = entry.history.attempts[index + 1];
-        if (typeof row.attempt === 'string' && row.signature === signature) {
+        if (typeof row.attempt === 'string' && (row.signature === undefined || row.signature === '' || row.signature === signature)) {
           // An ambiguous attempt ID cannot be replayed reliably; keep counting it but exclude it from replay.
           if (ambiguous.has(row.attempt) || attempts.has(row.attempt)) {
             ambiguous.add(row.attempt);

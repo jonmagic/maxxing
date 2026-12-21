@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConnectivity, providerFailure } from './native_connectivity.ts';
@@ -16,6 +16,7 @@ import { applyReviewerBaseline, compareReviewerBaseline, corpusHash, evaluateRev
   formatEvalReportJson, starterReviewerCorpus } from './native_eval_reviewer.ts';
 import { reviewVerdict } from './native_review.ts';
 import { buildOperatorStatus } from './native_status.ts';
+import { appendEvent } from './native_operator_state.ts';
 
 function validateReversalGuard(): void {
   const live: LandedCommitSnapshot[] = [
@@ -365,6 +366,31 @@ export async function validateResilienceFixture(): Promise<void> {
       assert.throws(() => findImprovementProposals(duplicateState), /Incomplete event journal/);
     } finally {
       rmSync(duplicateState, { recursive: true });
+    }
+
+    const legacyState = mkdtempSync(join(tmpdir(), 'maxxing-legacy-'));
+    try {
+      const signature = failureSignature('check-failed', 'shared failure');
+      const row = (attempt: string, signed: boolean) => ({ attempt, strategy: 'direct', outcome: 'failed',
+        category: 'check-failed', timestamp: '2026-01-01T00:00:00Z', ...(signed ? { signature } : {}) });
+      const goals = [['a-signed', '1', true], ['b-legacy', '2', false]] as const;
+      writeFileSync(join(legacyState, 'attempt-history.json'), JSON.stringify(Object.fromEntries(goals.map(
+        ([goalId, digit, signed]) => [digit.repeat(64), { goalId,
+          history: { diagnostic: 'shared failure', attempts: [row(`${goalId}-1`, signed), row(`${goalId}-2`, signed)] } }]))));
+      for (const [goalId, digit] of goals) {
+        const common = { goalId, contractHash: digit.repeat(64), summary: 'Fixture' };
+        for (const n of ['1', '2']) {
+          appendEvent(legacyState, { ...common, kind: 'attempt.started', attemptId: `${goalId}-${n}` });
+          appendEvent(legacyState, { ...common, kind: 'attempt.failed', attemptId: `${goalId}-${n}`, category: 'check-failed' });
+        }
+      }
+      const [proposal] = findImprovementProposals(legacyState).proposals;
+      assert.deepEqual(proposal.retryReplay, { discoveryGoal: 'a-signed', repeated: 1, changed: 0, successesAtRisk: 0,
+        unscored: 0, recommendation: 'investigate' });
+      appendFileSync(join(legacyState, 'events.jsonl'), '{"version":1,');
+      assert.throws(() => findImprovementProposals(legacyState), /Incomplete event journal/);
+    } finally {
+      rmSync(legacyState, { recursive: true });
     }
 
     let now = Date.UTC(2026, 0, 1);
