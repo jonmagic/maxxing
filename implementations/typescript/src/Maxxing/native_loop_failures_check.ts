@@ -303,6 +303,39 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     writeState() { assert.fail('Wrote planner state despite pending escalations cap'); },
   }), { line: 'plan skipped: escalations-pending', status: 1 });
 
+  // A retry request unparks its goal, so it no longer counts toward the cap.
+  let retriedPlans = 0;
+  assert.deepEqual(await runLoop([goal('esc-1', 'blocker'), goal('esc-2'), goal('esc-3')], {
+    readLanded: () => new Set(),
+    runGoal() { assert.fail('Dispatched parked or blocked goal'); },
+    reportFailure() { assert.fail('Reported failure without dispatch'); },
+  }, {
+    objective: 'Refresh the guide',
+    reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'medium' },
+    manifestGoals: [],
+    readTip: () => '9'.repeat(40),
+    readTree: () => ({ paths: ['file'], sizes: new Map([['file', 42]]) }),
+    readObjective: () => 'Refresh the guide',
+    async infer(_route, prompt) {
+      retriedPlans++;
+      assert.deepEqual(JSON.parse(prompt).friction, [
+        { id: 'esc-2', reason: 'failed two' }, { id: 'esc-3', reason: 'failed three' },
+      ]);
+      return '{"goals":[],"reason":"fixture"}';
+    },
+    now: () => 10_000,
+    readFailures: () => escalationFiles.get('failures.json') ?? null,
+    readState(file) {
+      const raw = escalationFiles.get(file);
+      return raw === undefined ? undefined : JSON.parse(raw);
+    },
+    writeState() {},
+  }, undefined, undefined, {
+    boundary: () => ({ stop: undefined, dismissed: new Set<string>(), retries: new Set(['esc-1']) }),
+    retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+  }), { line: 'planned none: fixture', status: 1 });
+  assert.equal(retriedPlans, 1);
+
   const unavailable = new NativeInferenceError('fixture provider unavailable');
   const resumed = new Set<string>();
   const providerIO = {

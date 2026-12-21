@@ -578,7 +578,7 @@ export async function runLoop(
       let activity: ReturnType<EngineEvents['begin']> | undefined;
       try {
         const friction = parkedFriction(failures).filter(({ id }) =>
-          known.has(id) && !landed.has(id) && !boundary?.dismissed.has(id));
+          known.has(id) && !landed.has(id) && !boundary?.dismissed.has(id) && !boundary?.retries.has(id));
         plan = await runPlan({ ...planner, infer(route, prompt) {
           activity = usableEvents(resilience?.events)?.begin({ goalId: 'planner', contractHash: before.ambitionHash,
             attemptId: randomUUID(), attemptNumber: 1, strategy: 'direct', phase: 'planning',
