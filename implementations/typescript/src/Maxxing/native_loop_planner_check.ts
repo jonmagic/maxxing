@@ -348,7 +348,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
   }
   const cases: {
     name: string;
-    last?: PassRecord;
+    last?: unknown;
     now?: number;
     raw?: string;
     prior?: ProposedGoal[];
@@ -490,6 +490,16 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     },
     { name: 'cooldown skips', last: last(2), now: wake - 1, line: 'plan skipped: cooldown' },
     { name: 'three empty passes skip after cooldown', last: last(3), line: 'plan skipped: empty-pass-limit' },
+    ...[
+      ['malformed record', 'not-a-record'],
+      ['missing fields', { ambitionHash: view.ambitionHash }],
+      ['non-finite finishedAt', { ...last(2), finishedAt: null }],
+      ['non-integer emptyPasses', { ...last(2), emptyPasses: 1.5 }],
+      ['negative emptyPasses', { ...last(2), emptyPasses: -1 }],
+    ].map(([reason, record]) => ({
+      name: `${reason} in planner.json is ignored and planning proceeds`,
+      last: record, now: wake - 1, raw: empty, emptyPasses: 1, line: 'planned none:  Nothing timely ',
+    })),
     {
       name: 'new main tip resets the empty count', last: { ...last(3), landingTip: 'old-tip' }, raw: empty,
       emptyPasses: 1, line: 'planned none:  Nothing timely ',

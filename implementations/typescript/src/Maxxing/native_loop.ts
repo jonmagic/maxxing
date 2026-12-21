@@ -207,11 +207,13 @@ function readPassRecord(value: unknown): PassRecord | null {
   if (isRecord(value)) {
     const { ambitionHash, landingTip, finishedAt, emptyPasses } = value;
     if (typeof ambitionHash === 'string' && typeof landingTip === 'string' &&
-        typeof finishedAt === 'number' && typeof emptyPasses === 'number') {
+        typeof finishedAt === 'number' && Number.isFinite(finishedAt) &&
+        typeof emptyPasses === 'number' && Number.isInteger(emptyPasses) && emptyPasses >= 0) {
       return { ambitionHash, landingTip, finishedAt, emptyPasses };
     }
   }
-  throw new Error('Invalid planner.json');
+  // A corrupt pass record only holds cooldown bookkeeping; plan from a cold state.
+  return null;
 }
 
 function readList(value: unknown, file: PlannerFile): readonly unknown[] {
