@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConnectivity, providerFailure } from './native_connectivity.ts';
 import { openEngineEvents } from './native_events.ts';
 import { canRepairCandidate, classifyFailure, EngineFailure, failureSignature, goalAttempts, isCounted,
   nextStrategy, openFailureHistory, oscillates, strategyInstruction, type AttemptRecord } from './native_failures.ts';
+import { findImprovementProposals } from './native_improvements.ts';
 import { runLoop } from './native_loop.ts';
 import { planTargetProposals, targetProposal } from './native_planner.ts';
 import { buildTriagePrompt, canRunTriage, parseTriageReply } from './native_triage.ts';
@@ -301,6 +302,25 @@ export async function validateResilienceFixture(): Promise<void> {
     assert.match(file, /^improve-[a-f0-9]{20}\.json$/);
     assert.deepEqual(duplicates, []);
     assert.deepEqual(read(`improvements/${file}`).goals.sort(), ['one', 'two']);
+
+    const duplicateState = mkdtempSync(join(tmpdir(), 'maxxing-duplicate-'));
+    try {
+      const signature = failureSignature('check-failed', 'shared failure');
+      const failed = (attempt: string) => ({ attempt, strategy: 'direct', outcome: 'failed', category: 'check-failed',
+        timestamp: '2026-01-01T00:00:00Z', signature });
+      writeFileSync(join(duplicateState, 'attempt-history.json'), JSON.stringify({
+        ['1'.repeat(64)]: { goalId: 'g1', history: { attempts: [failed('dup'), failed('u1')] } },
+        ['2'.repeat(64)]: { goalId: 'g2', history: { attempts: [failed('dup'), failed('u2')] } },
+      }));
+      const { proposals } = findImprovementProposals(duplicateState);
+      assert.equal(proposals.length, 1);
+      assert.deepEqual(proposals[0].goals, ['g1', 'g2']);
+      assert.equal(proposals[0].occurrences, 4);
+      writeFileSync(join(duplicateState, 'events.jsonl'), '{"version":1,');
+      assert.throws(() => findImprovementProposals(duplicateState), /Incomplete event journal/);
+    } finally {
+      rmSync(duplicateState, { recursive: true });
+    }
 
     let now = Date.UTC(2026, 0, 1);
     const health = openConnectivity(root, events, () => now);

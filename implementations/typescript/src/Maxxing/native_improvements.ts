@@ -113,6 +113,7 @@ export function findImprovementProposals(stateDir: string): ImprovementReport {
   };
 
   const attempts = new Map<string, Failure>();
+  const ambiguous = new Set<string>();
   const history = readJsonFile(join(stateDir, 'attempt-history.json'));
   if (isRecord(history)) {
     for (const [contract, entry] of Object.entries(history)) {
@@ -123,8 +124,11 @@ export function findImprovementProposals(stateDir: string): ImprovementReport {
         const signature = typeof row.signature === 'string' && row.signature ? row.signature : failureSignature(row.category, diagnostic);
         const next = entry.history.attempts[index + 1];
         if (typeof row.attempt === 'string' && row.signature === signature) {
-          if (attempts.has(row.attempt)) throw new Error('Duplicate attempt in failure history');
-          attempts.set(row.attempt, { goal: entry.goalId, contract, signature, category: row.category,
+          // An ambiguous attempt ID cannot be replayed reliably; keep counting it but exclude it from replay.
+          if (ambiguous.has(row.attempt) || attempts.has(row.attempt)) {
+            ambiguous.add(row.attempt);
+            attempts.delete(row.attempt);
+          } else attempts.set(row.attempt, { goal: entry.goalId, contract, signature, category: row.category,
             next: isRecord(next) && typeof next.attempt === 'string' && (next.outcome === 'succeeded' || next.outcome === 'failed')
               ? { attempt: next.attempt, outcome: next.outcome } : undefined });
         }
