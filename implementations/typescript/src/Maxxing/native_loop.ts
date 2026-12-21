@@ -283,7 +283,7 @@ export function resetDismissedWindow(): void {
 function observeDismissed(current: ReadonlySet<string>): readonly string[] {
   const seen = new Set(trackedDismissed);
   trackedDismissed = [...trackedDismissed.filter(id => current.has(id)),
-    ...[...current].filter(id => !seen.has(id)).sort()];
+    ...[...current].filter(id => !seen.has(id))];
   return trackedDismissed.slice(-maxDismissedGoalIds);
 }
 

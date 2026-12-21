@@ -342,6 +342,9 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     dismissed.delete('d01');
     assert.equal((await tick(dismissed, 'd01'))?.includes('d01'), false);
     resetDismissedWindow();
+    const producerOrder = [...ids].reverse();
+    assert.deepEqual(await tick(new Set(producerOrder)), producerOrder.slice(-20), 'initial window keeps producer order');
+    resetDismissedWindow();
   }
   const cases: {
     name: string;
