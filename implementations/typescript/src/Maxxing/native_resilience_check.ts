@@ -15,6 +15,7 @@ import { detectLandedReversal, validateAllowReversalGlobs, type LandedCommitSnap
 import { applyReviewerBaseline, compareReviewerBaseline, corpusHash, evaluateReviewerCorpus, formatEvalReport,
   formatEvalReportJson, starterReviewerCorpus } from './native_eval_reviewer.ts';
 import { reviewVerdict } from './native_review.ts';
+import { buildOperatorStatus } from './native_status.ts';
 
 function validateReversalGuard(): void {
   const live: LandedCommitSnapshot[] = [
@@ -233,7 +234,32 @@ async function validateProposalProvenance(): Promise<void> {
   }
 }
 
+function validateHeartbeatAttemptNumber(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-heartbeat-'));
+  const record = { version: 1, pid: process.pid, goalId: 'one', attemptId: 'attempt-1',
+    startedAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:01.000Z' };
+  const status = (extra: Record<string, unknown>) => {
+    writeFileSync(join(dir, 'active-attempt.json'), JSON.stringify({ ...record, ...extra }));
+    return buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true });
+  };
+  try {
+    const control = status({});
+    assert.equal(control.active?.attemptNumber, 1);
+    assert.equal(control.warnings.includes('active-attempt.json: invalid heartbeat'), false);
+    assert.equal(status({ attemptNumber: 3 }).active?.attemptNumber, 3);
+    for (const bad of [0, -1, 1.5, Number.NaN, '2', null]) {
+      const result = status({ attemptNumber: bad });
+      assert.equal(result.active, undefined);
+      assert.ok(result.warnings.includes('active-attempt.json: invalid heartbeat'));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function validateResilienceFixture(): Promise<void> {
+  validateHeartbeatAttemptNumber();
   await validateProposalProvenance();
   await validateLandedOnlyDependency();
   validateReversalGuard();

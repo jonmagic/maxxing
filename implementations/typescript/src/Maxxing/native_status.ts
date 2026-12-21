@@ -158,10 +158,11 @@ export function parseActiveAttempt(value: unknown, isAlive: ProcessProbe): Activ
   const { pid, goalId, attemptId, attemptNumber, startedAt, updatedAt } = value;
   if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || !isGoalId(goalId) || typeof attemptId !== 'string' ||
     typeof startedAt !== 'string' || typeof updatedAt !== 'string') return undefined;
+  if (attemptNumber !== undefined && (typeof attemptNumber !== 'number' || !Number.isSafeInteger(attemptNumber) || attemptNumber <= 0)) return undefined;
   const optional = Object.fromEntries((['strategy', 'phase', 'provider', 'model'] as const)
     .flatMap(key => optionalString(value[key]) ? [[key, value[key]]] : []));
   return Object.freeze({
-    pid, goalId, attemptId, attemptNumber: typeof attemptNumber === 'number' ? attemptNumber : 1, ...optional, startedAt, updatedAt,
+    pid, goalId, attemptId, attemptNumber: attemptNumber ?? 1, ...optional, startedAt, updatedAt,
     ...(isCommitId(value.baseCommit) ? { baseCommit: value.baseCommit } : {}), state: isAlive(pid) ? 'running' : 'stale',
   });
 }
