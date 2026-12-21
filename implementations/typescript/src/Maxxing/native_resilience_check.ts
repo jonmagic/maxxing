@@ -277,8 +277,29 @@ function validateLandedHeldProposals(): void {
   }
 }
 
+function validateNeedsYouLimitGuard(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-limit-'));
+  try {
+    writeFileSync(join(dir, 'proposals.json'), JSON.stringify(Array.from({ length: 7 }, (_, index) =>
+      ({ id: `held-${index}`, title: `Held ${index}`, reason: 'needs-human' }))));
+    const status = (needsYouLimit: number) => buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, needsYouLimit });
+    const all = status(Infinity);
+    assert.equal(all.needsYou.length, 7);
+    assert.equal(all.needsYouOverflow, 0);
+    for (const bad of [Number.NaN, -1, 1.5, -Infinity]) {
+      const result = status(bad);
+      assert.equal(result.needsYou.length, 5);
+      assert.equal(result.needsYouOverflow, 2);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function validateResilienceFixture(): Promise<void> {
   validateHeartbeatAttemptNumber();
+  validateNeedsYouLimitGuard();
   validateLandedHeldProposals();
   await validateProposalProvenance();
   await validateLandedOnlyDependency();

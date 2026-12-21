@@ -529,7 +529,8 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   };
 
   const items = needsYouItems({ awaiting, goals, states, failures, humanProposals, invalid: goalSet.invalid, active, paused, events });
-  const limit = input.needsYouLimit ?? 5;
+  const requested = input.needsYouLimit;
+  const limit = requested === Infinity || (typeof requested === 'number' && Number.isInteger(requested) && requested >= 0) ? requested : 5;
   const first = firstTryCounts(history.landings, events);
   const rollbackTargets = new Set(history.rolledBack).size;
   const providerFailure = lastProviderFailure(events);
