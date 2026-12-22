@@ -18,7 +18,9 @@ const sourceRoots = (['typescript', 'go'] as const).map(language => {
 });
 const cap = 8 * 1024 * 1024;
 const aggregate = 4 * cap;
-const zero = '0'.repeat(40);
+type Format = Readonly<{ name: 'sha1' | 'sha256'; hex: 40 | 64; raw: 20 | 32 }>;
+const sha1: Format = { name: 'sha1', hex: 40, raw: 20 };
+const sha256: Format = { name: 'sha256', hex: 64, raw: 32 };
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const trailerArgs = ['interpret-trailers', '--parse', '--no-divider'] as const;
 export type Edit = Readonly<{ path: string; content: Buffer | null }>;
@@ -61,22 +63,24 @@ function check(ok: unknown, detail: string): asserts ok {
 const hex = (s: string, n: number) => s.length === n && !/[^0-9a-f]/.test(s);
 const fold = (s: string) => s.replace(/[A-Z]/g, c => c.toLowerCase());
 
-function oid(s: string): string {
-  check(hex(s, 40) && s !== zero, 'invalid SHA-1 object ID');
+const zeroId = (f: Format) => '0'.repeat(f.hex);
+
+function oid(s: string, f: Format = sha1): string {
+  check(typeof s === 'string' && hex(s, f.hex) && s !== zeroId(f), `invalid ${f.name} object ID`);
   return s;
 }
 
-function answer(bytes: Buffer): string {
-  check(bytes.length === 41 && bytes[40] === 10, 'invalid object ID response');
-  return oid(bytes.subarray(0, 40).toString('latin1'));
+function answer(bytes: Buffer, f: Format = sha1): string {
+  check(bytes.length === f.hex + 1 && bytes[f.hex] === 10, 'invalid object ID response');
+  return oid(bytes.subarray(0, f.hex).toString('latin1'), f);
 }
 
-function digest(kind: Kind, body: Buffer): string {
-  return createHash('sha1').update(`${kind} ${body.length}\0`).update(body).digest('hex');
+function digest(kind: Kind, body: Buffer, f: Format = sha1): string {
+  return createHash(f.name).update(`${kind} ${body.length}\0`).update(body).digest('hex');
 }
 
-function authenticate(kind: Kind, id: string, body: Buffer): Buffer {
-  check(digest(kind, body) === oid(id), `${kind} object hash mismatch`);
+function authenticate(kind: Kind, id: string, body: Buffer, f: Format = sha1): Buffer {
+  check(digest(kind, body, f) === oid(id, f), `${kind} object hash mismatch`);
   return body;
 }
 
@@ -109,17 +113,17 @@ function chargeBytes(budget: ObjectBudget, count: number): void {
   budget.remaining -= count;
 }
 
-async function treeEntries(root: string, read: (id: string) => Promise<Buffer>, budget: ObjectBudget = { remaining: aggregate }, source = true): Promise<Map<string, Entry>> {
+async function treeEntries(root: string, read: (id: string) => Promise<Buffer>, budget: ObjectBudget = { remaining: aggregate }, source = true, f: Format = sha1): Promise<Map<string, Entry>> {
   const paths = new Map<string, Entry>();
   const spellings = new Set<string>();
   let trees = 0;
   let pathBytes = 0;
   async function visit(id: string, directory: string, baseBytes: number, depth: number): Promise<void> {
     check(depth <= 64 && ++trees <= 4096, 'tree traversal limit');
-    const bytes = await read(oid(id));
+    const bytes = await read(oid(id, f));
     check(bytes.length < cap, 'tree byte limit');
     chargeBytes(budget, bytes.length);
-    authenticate('tree', id, bytes);
+    authenticate('tree', id, bytes, f);
     let previous: Buffer | undefined;
     for (let start = 0; start < bytes.length;) {
       check(depth < 64 && paths.size < 50000, 'tree entry limit');
@@ -129,7 +133,7 @@ async function treeEntries(root: string, read: (id: string) => Promise<Buffer>, 
       check(mode === '40000' || mode === '100644' || mode === '100755' || mode === '120000', 'unsupported tree entry');
       const end = bytes.indexOf(0, space + 1);
       const length = end - space - 1;
-      check(length > 0 && length <= 255 && end + 21 <= bytes.length, 'invalid or truncated tree record');
+      check(length > 0 && length <= 255 && end + 1 + f.raw <= bytes.length, 'invalid or truncated tree record');
       const component = bytes.subarray(space + 1, end);
       check(!component.includes(47), 'slash in tree component');
       const order = mode === '40000' ? Buffer.concat([component, Buffer.from('/')]) : component;
@@ -142,9 +146,9 @@ async function treeEntries(root: string, read: (id: string) => Promise<Buffer>, 
       const name = fold(path);
       check(!spellings.has(name), 'case collision');
       spellings.add(name);
-      const child = oid(bytes.subarray(end + 1, end + 21).toString('hex'));
+      const child = oid(bytes.subarray(end + 1, end + 1 + f.raw).toString('hex'), f);
       paths.set(path, { mode, id: child });
-      start = end + 21;
+      start = end + 1 + f.raw;
       if (mode === '40000') await visit(child, path + '/', fullLength + 1, depth + 1);
     }
   }
@@ -157,11 +161,11 @@ function capture(result: CommandResult, maximum: number, operation: string): Buf
   return result.stdout;
 }
 
-async function verifyTreeLeaves(entries: ReadonlyMap<string, Entry>, read: (id: string) => Promise<Buffer>, budget: ObjectBudget): Promise<void> {
+async function verifyTreeLeaves(entries: ReadonlyMap<string, Entry>, read: (id: string) => Promise<Buffer>, budget: ObjectBudget, f: Format = sha1): Promise<void> {
   const verified = new Set<string>();
   for (const { mode, id } of entries.values()) {
     if (mode === '40000' || verified.has(id)) continue;
-    const blob = authenticate('blob', id, await read(id));
+    const blob = authenticate('blob', id, await read(id), f);
     chargeBytes(budget, blob.length);
     verified.add(id);
   }
@@ -171,17 +175,17 @@ async function parseTrailers(invoke: Invoke, message: Buffer, expected: Trailers
   return trailerMatch(capture(await invoke(trailerArgs, message), cap, trailerArgs[0]), expected);
 }
 
-function commitBody(bytes: Buffer) {
+function commitBody(bytes: Buffer, f: Format = sha1) {
   const end = bytes.indexOf('\n\n');
   check(end > 0 && end <= 65536 && !bytes.includes(0), 'invalid commit body');
   const lines = bytes.subarray(0, end).toString('latin1').split('\n');
   check(lines[0].startsWith('tree '), 'missing commit tree');
-  const tree = oid(lines[0].slice(5));
+  const tree = oid(lines[0].slice(5), f);
   const parents: string[] = [];
   let i = 1;
   while (lines[i]?.startsWith('parent ')) {
     check(parents.length < 64, 'too many commit parents');
-    parents.push(oid(lines[i++].slice(7)));
+    parents.push(oid(lines[i++].slice(7), f));
   }
   check(lines[i]?.startsWith('author ') && lines[i + 1]?.startsWith('committer '), 'invalid commit identities');
   check(!lines.slice(i + 2).some(line => /^(?:tree|parent|author|committer) /.test(line)), 'duplicate commit header');
@@ -193,9 +197,9 @@ function patchArgs(before: string, after: string): string[] {
 }
 
 const legacyOkay = (kind: 'absent' | 'directory' | 'other', count: number) => kind === 'absent' || (kind === 'directory' && count === 0);
-const packName = (name: string) => /^pack-[0-9a-f]{40}\.(?:pack|idx|rev)$/.test(name) && !/\s/.test(name);
+const packName = (name: string, f: Format = sha1) => new RegExp(`^pack-[0-9a-f]{${f.hex}}\\.(?:pack|idx|rev)$`).test(name);
 const bucketName = (name: string) => name === 'info' || name === 'pack' || hex(name, 2);
-const memberName = (bucket: string, name: string) => bucket === 'pack' ? packName(name) : hex(bucket, 2) && hex(name, 38);
+const memberName = (bucket: string, name: string, f: Format = sha1) => bucket === 'pack' ? packName(name, f) : hex(bucket, 2) && hex(name, f.hex - 2);
 
 function safeType(stat: StorageStat, kind: StorageKind, owner: bigint): boolean {
   return stat.uid === owner && (stat.mode & 0o7022n) === 0n &&
@@ -233,7 +237,7 @@ function smallFile(path: string, max: number, io: GitIO): Buffer {
   }
 }
 
-function inspect(store: string, io: GitIO) {
+function inspect(store: string, io: GitIO, f: Format) {
   const seen: { path: string; kind: StorageKind; value: string }[] = [];
   function observe(path: string, kind: StorageKind): void {
     check(seen.length < 100000, 'storage entry limit');
@@ -271,7 +275,7 @@ function inspect(store: string, io: GitIO) {
           walk(ns, (leaf, file) => {
             check(namespace === 'heads' && leaf === 'main', 'unexpected ref');
             observe(file, 'file');
-            tip = answer(smallFile(file, 41, io));
+            tip = answer(smallFile(file, f.hex + 1, io), f);
           });
         });
         break;
@@ -279,7 +283,7 @@ function inspect(store: string, io: GitIO) {
         walk(path, (bucket, directory) => {
           check(bucketName(bucket), 'unexpected object storage directory');
           walk(directory, (leaf, file) => {
-            check(memberName(bucket, leaf), 'unexpected object storage member');
+            check(memberName(bucket, leaf, f), 'unexpected object storage member');
             observe(file, 'file');
           });
         });
@@ -297,8 +301,8 @@ function inspect(store: string, io: GitIO) {
     check(lines.length <= 1, 'unexpected packed refs');
     if (lines.length) {
       const line = lines[0];
-      check(line.length === 41 + ref.length && line.slice(40) === ` ${ref}`, 'unexpected packed ref');
-      const packed = oid(line.slice(0, 40));
+      check(line.length === f.hex + 1 + ref.length && line.slice(f.hex) === ` ${ref}`, 'unexpected packed ref');
+      const packed = oid(line.slice(0, f.hex), f);
       tip ||= packed;
     }
   }
@@ -308,17 +312,17 @@ function inspect(store: string, io: GitIO) {
     check(stamp(exact(item.path, item.kind, io)) === item.value, 'repository changed during storage scan');
     snapshot.update(`${item.path}\0${item.value}\0`);
   }
-  return { tip: oid(tip), snapshot: snapshot.digest('hex') };
+  return { tip: oid(tip, f), snapshot: snapshot.digest('hex') };
 }
 
-function configOkay(bytes: Buffer): void {
+function configOkay(bytes: Buffer): Format {
   const bool = /^(?:true|false)$/;
   const allowed = new Map([
     ['core.repositoryformatversion', /^(?:0|1)$/], ['core.bare', /^true$/],
     ['core.filemode', bool], ['core.ignorecase', bool], ['core.precomposeunicode', bool],
-    ['core.logallrefupdates', /^false$/], ['extensions.objectformat', /^sha1$/],
+    ['core.logallrefupdates', /^false$/], ['extensions.objectformat', /^(?:sha1|sha256)$/],
   ]);
-  const seen = new Set<string>();
+  const seen = new Map<string, string>();
   for (let start = 0; start < bytes.length;) {
     const end = bytes.indexOf(0, start);
     check(end > start && end - start <= 1024, 'invalid local Git configuration record');
@@ -327,10 +331,13 @@ function configOkay(bytes: Buffer): void {
     const key = line.slice(0, at);
     const value = line.slice(at + 1);
     check(at > 0 && !seen.has(key) && !value.includes('\n') && allowed.get(key)?.test(value), 'unsafe local Git configuration');
-    seen.add(key);
+    seen.set(key, value);
     start = end + 1;
   }
   check(seen.has('core.bare') && seen.has('core.repositoryformatversion'), 'missing bare repository configuration');
+  const name = seen.get('extensions.objectformat') ?? 'sha1';
+  check(name === 'sha1' || seen.get('core.repositoryformatversion') === '1', 'sha256 requires repository format version 1');
+  return name === 'sha256' ? sha256 : sha1;
 }
 
 export async function pinGit(store: string, language: SourceLanguage = 'typescript') {
@@ -362,31 +369,37 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   async function git(args: readonly string[], stdin?: Buffer, index?: string): Promise<Buffer> {
     return capture(await invoke(args, stdin, index), cap, args[0]);
   }
+  let format: Format = sha1;
+  let known = false;
   async function gate() {
     const current = exact(store, 'directory', io);
     check(current.dev === root.dev && current.ino === root.ino, 'repository identity changed');
-    const before = inspect(store, io);
     const config = smallFile(join(store, 'config'), 16384, io);
-    configOkay(capture(await invoke(['config', '--file', '-', '--no-includes', '--null', '--list'], config, undefined, true), 16384, 'config'));
-    const after = inspect(store, io);
+    const detected = configOkay(capture(await invoke(['config', '--file', '-', '--no-includes', '--null', '--list'], config, undefined, true), 16384, 'config'));
+    check(!known || format.name === detected.name, 'repository object format changed');
+    format = detected;
+    known = true;
+    const before = inspect(store, io, detected);
+    check(smallFile(join(store, 'config'), 16384, io).equals(config), 'repository changed during configuration inspection');
+    const after = inspect(store, io, detected);
     check(before.snapshot === after.snapshot, 'repository changed during configuration inspection');
     return after;
   }
   async function verified(kind: 'commit' | 'blob', id: string): Promise<Buffer> {
-    return authenticate(kind, id, await git(['cat-file', kind, oid(id)]));
+    return authenticate(kind, oid(id, format), await git(['cat-file', kind, oid(id, format)]), format);
   }
   const readTree = (id: string) => git(['cat-file', 'tree', id]);
-  const readEntries = (id: string, budget?: ObjectBudget) => treeEntries(id, readTree, budget, source);
+  const readEntries = (id: string, budget?: ObjectBudget) => treeEntries(id, readTree, budget, source, format);
   async function unchanged(snapshot: string): Promise<void> {
     check((await gate()).snapshot === snapshot, 'repository changed during verified read');
   }
   const initial = await gate();
   const commit = initial.tip;
-  const pinned = commitBody(await verified('commit', commit));
+  const pinned = commitBody(await verified('commit', commit), format);
   async function verifiedTree(id: string): Promise<Map<string, Entry>> {
     const budget = { remaining: aggregate };
     const entries = await readEntries(id, budget);
-    await verifyTreeLeaves(entries, id => git(['cat-file', 'blob', id]), budget);
+    await verifyTreeLeaves(entries, id => git(['cat-file', 'blob', id]), budget, format);
     return entries;
   }
   const original = await verifiedTree(pinned.tree);
@@ -441,7 +454,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
         }
         const body = await verified('commit', id);
         check((bytes += body.length) <= aggregate, 'history byte limit');
-        const parsed = commitBody(body);
+        const parsed = commitBody(body, format);
         await unchanged(snapshot);
         const result: HistoryCommit = { tree: parsed.tree, parents: parsed.parents, trailers: await git(trailerArgs, parsed.message) };
         await unchanged(snapshot);
@@ -461,15 +474,15 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
       return transaction(landing);
     },
     async reviewRange(base: string, head: string) {
-      check(!source && oid(head) === commit, 'review head does not match target main');
-      check(oid(base) !== head, 'empty review range');
+      check(!source && oid(head, format) === commit, 'review head does not match target main');
+      check(oid(base, format) !== head, 'empty review range');
       return transaction(async snapshot => {
         check(snapshot === initial.snapshot, 'target changed before review');
         const range = [];
         let bytes = 0;
         for (let id = head; id !== base;) {
           check(range.length < 32, 'review range exceeds 32 commits');
-          const body = commitBody(await verified('commit', id));
+          const body = commitBody(await verified('commit', id), format);
           const identity = landingIdentity(await git(trailerArgs, body.message));
           check(identity && body.parents.length === 1, 'review requires a linear range of native landings');
           const parent = body.parents[0];
@@ -484,7 +497,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
           range.push({ ...identity, commit: id, files, patch });
           id = parent;
         }
-        check(commitBody(await verified('commit', base)).tree !== pinned.tree, 'review has no net changes');
+        check(commitBody(await verified('commit', base), format).tree !== pinned.tree, 'review has no net changes');
         await unchanged(snapshot);
         return range.reverse();
       });
@@ -493,7 +506,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
       return transaction(async snapshot => {
         const culprit = await landing(snapshot);
         check(culprit && (await gate()).tip === commit, 'rollback requires the current native landing');
-        const { tree } = commitBody(await verified('commit', culprit.parent));
+        const { tree } = commitBody(await verified('commit', culprit.parent), format);
         const blobs = rollbackBlobs(original, await verifiedTree(tree), authorize);
         await unchanged(snapshot);
         staged.set(tree, blobs);
@@ -563,10 +576,10 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
         let result: { tree: string; blobs: Set<string> };
         try {
           try {
-            const empty = Buffer.alloc(32);
+            const empty = Buffer.alloc(12 + format.raw);
             empty.write('DIRC');
             empty.writeUInt32BE(2, 4);
-            createHash('sha1').update(empty.subarray(0, 12)).digest().copy(empty, 12);
+            createHash(format.name).update(empty.subarray(0, 12)).digest().copy(empty, 12);
             io.writeFileSync(fd, empty);
           } finally {
             io.closeSync(fd);
@@ -579,8 +592,8 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
           const updates: Buffer[] = [];
           for (const [path, { content, mode }] of authorized) {
             await gate();
-            const id = content === null ? zero : answer(await git(['hash-object', '-w', '--no-filters', '--stdin'], content));
-            if (content !== null) authenticate('blob', id, content);
+            const id = content === null ? zeroId(format) : answer(await git(['hash-object', '-w', '--no-filters', '--stdin'], content), format);
+            if (content !== null) authenticate('blob', id, content, format);
             updates.push(Buffer.from(`${content === null ? '0' : mode} ${id}\t${path}\0`));
           }
           await gate();
@@ -590,7 +603,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
           await gate();
           checkScratch();
           exact(indexPath, 'file', io);
-          const tree = answer(await git(['write-tree'], undefined, indexPath));
+          const tree = answer(await git(['write-tree'], undefined, indexPath), format);
           const current = await gate();
           const actual = await readEntries(tree);
           const changed = new Set<string>();
@@ -648,9 +661,9 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
         await verified('commit', commit);
         await verifiedTree(tree);
         await unchanged(snapshot);
-        const id = answer(await git(['commit-tree', tree, '-p', commit, '--no-gpg-sign', '-F', '-'], Buffer.from(message)));
+        const id = answer(await git(['commit-tree', tree, '-p', commit, '--no-gpg-sign', '-F', '-'], Buffer.from(message)), format);
         const current = await gate();
-        const body = commitBody(await verified('commit', id));
+        const body = commitBody(await verified('commit', id), format);
         check(body.tree === tree && body.parents.length === 1 && body.parents[0] === commit, 'invalid candidate ancestry');
         await unchanged(current.snapshot);
         candidates.set(id, tree);
@@ -661,7 +674,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
       return transaction(async snapshot => {
         const tree = candidates.get(newTip);
         check(oldTip === commit && tree, 'CAS is not for this pinned candidate');
-        const body = commitBody(await verified('commit', newTip));
+        const body = commitBody(await verified('commit', newTip), format);
         check(body.tree === tree && body.parents.length === 1 && body.parents[0] === commit, 'invalid candidate ancestry');
         await verifiedTree(tree);
         const blobs = staged.get(tree);
@@ -669,18 +682,18 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
         await verifyBlobs(blobs);
         const current = await gate();
         check(current.snapshot === snapshot && current.tip === oldTip, 'repository or main changed before CAS');
-        await git(['update-ref', '--no-deref', ref, oid(newTip), oid(oldTip)]);
+        await git(['update-ref', '--no-deref', ref, oid(newTip, format), oid(oldTip, format)]);
       });
     },
     async fastForward(newTip: string, checkedTree: string): Promise<void> {
       return transaction(async snapshot => {
-        const body = commitBody(await verified('commit', newTip));
+        const body = commitBody(await verified('commit', newTip), format);
         check(newTip !== commit && body.tree === checkedTree, 'sync target was not health checked');
         await verifiedTree(body.tree);
-        await git(['merge-base', '--is-ancestor', commit, oid(newTip)]);
+        await git(['merge-base', '--is-ancestor', commit, oid(newTip, format)]);
         const current = await gate();
         check(current.snapshot === snapshot && current.tip === commit, 'repository or main changed before sync');
-        await git(['update-ref', '--no-deref', ref, oid(newTip), commit]);
+        await git(['update-ref', '--no-deref', ref, oid(newTip, format), commit]);
       });
     },
   });
