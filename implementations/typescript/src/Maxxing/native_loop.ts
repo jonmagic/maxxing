@@ -49,6 +49,7 @@ export type PlannerIO = StateIO & {
   manifestGoals: readonly GoalContract[];
   regressionChecks?: GoalContract['checks'];
   target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[]; workspace?: boolean; hillIds?: readonly string[] };
+  continuous?: boolean;
   evidence?(id: string, admitted?: Fields): PlanningEvidence | undefined;
   planInWorkspace?(tip: string, prompt: string): Promise<string>;
   steering?: Steering;
@@ -338,9 +339,15 @@ function usableEvents<T>(events: T | undefined): T | undefined {
   return typeof sink?.emit === 'function' && typeof sink.begin === 'function' ? events : undefined;
 }
 
-function skippedPlan(reason: 'cooldown' | 'empty-pass-limit' | 'escalations-pending' | 'retry-pending', events?: EngineEvents) {
+function skippedPlan(
+  reason: 'cooldown' | 'empty-pass-limit' | 'escalations-pending' | 'retry-pending', events?: EngineEvents,
+  failed?: { goalId: string; category: string },
+) {
   const line = `plan skipped: ${reason}`;
-  usableEvents(events)?.emit({ kind: 'plan.skipped', category: reason, outcome: 'skipped', summary: line });
+  usableEvents(events)?.emit({
+    kind: 'plan.skipped', category: reason, outcome: 'skipped',
+    summary: failed ? `${line} (${failed.category})` : line, ...(failed && { goalId: failed.goalId }),
+  });
   return { line };
 }
 
@@ -349,7 +356,7 @@ async function runPlan(
   landed: ReadonlySet<string>, friction: ReturnType<typeof parkedFriction>, pending: readonly unknown[],
   readTree: () => Promise<PlannerTree>, admitted: ReadonlyMap<string, Fields>, events?: EngineEvents,
   dismissed: ReadonlySet<string> = new Set(), recentDismissals: readonly string[] = [],
-): Promise<{ line: string; batch?: { proposals: readonly unknown[]; record: PassRecord } }> {
+): Promise<{ line: string; rejected?: true; batch?: { proposals: readonly unknown[]; record: PassRecord } }> {
   if (friction.length >= 3) return skippedPlan('escalations-pending', events);
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: plannerCooldownMs, emptyPassLimit: 3 });
   if (!decision.allowed) return skippedPlan(decision.reason, events);
@@ -403,6 +410,9 @@ async function runPlan(
   }
   planner.writeState('planner.json', record);
   if (outcome.kind === 'empty') return { line: `planned none: ${outcome.reason}` };
+  if (outcome.kind === 'invalid' && target && planner.continuous === true && record.emptyPasses < 3) {
+    return { line: 'plan rejected: invalid-reply', rejected: true };
+  }
   throw new Error(outcome.kind === 'stale' ? 'Planner pass became stale' : 'Invalid planner reply');
 }
 
@@ -424,8 +434,10 @@ export async function runLoop(
 ): Promise<Result> {
   let failures = parseFailures(state?.readFailures() ?? null);
   const failedThisRun = new Set<string>();
+  const failedCategory = new Map<string, string>();
   function failGoal(id: string, error: unknown) {
     const category = classifyFailure(error);
+    failedCategory.set(id, category);
     if (isCounted(category)) {
       const count = Object.hasOwn(failures, id) ? failures[id].count : 0;
       failures = recordFailure(failures, id, failureReason(error), failedThisRun.has(id));
@@ -580,10 +592,14 @@ export async function runLoop(
       if (added) continue;
       // New proposals can otherwise keep this pass alive indefinitely while
       // failedThisRun prevents an ordinary retry until the next pass.
-      if (planner.target && scheduled.some(({ id, dependsOn }) => failedThisRun.has(id) &&
+      const retryable = planner.target ? scheduled.filter(({ id, dependsOn }) => failedThisRun.has(id) &&
         Object.hasOwn(failures, id) && failures[id].count < maxAttempts(id) &&
-        !landed.has(id) && !boundary?.dismissed.has(id) && dependsOn.every(dep => landed.has(dep)))) {
-        return { ...skippedPlan('retry-pending', resilience?.events), status: 1 };
+        !landed.has(id) && !boundary?.dismissed.has(id) && dependsOn.every(dep => landed.has(dep))) : [];
+      if (retryable.length) {
+        const invalid = retryable.find(({ id }) => failedCategory.get(id) === 'review-invalid');
+        const failed = invalid && planner.continuous === true
+          ? { goalId: invalid.id, category: 'review-invalid' } : undefined;
+        return { ...skippedPlan('retry-pending', resilience?.events, failed), status: 1 };
       }
       const existing = new Set([...known, ...reserved]);
       let plan: Awaited<ReturnType<typeof runPlan>>;
@@ -597,8 +613,13 @@ export async function runLoop(
             provider: route.provider, model: route.model, baseCommit: before.landingTip });
           return planner.planInWorkspace ? planner.planInWorkspace(landingTip, prompt) : planner.infer(route, prompt);
         } }, before, last, existing, landed, friction, pending, readTree, admitted, resilience?.events, boundary?.dismissed, recentDismissals);
-        activity?.emit({ kind: 'plan.finished', outcome: 'finished', category: plan.batch ? 'proposed' : 'empty',
-          summary: plan.batch ? 'Planner returned proposals' : 'Planner returned no goals' });
+        if (plan.rejected) {
+          activity?.emit({ kind: 'plan.finished', outcome: 'rejected', category: 'invalid-reply',
+            summary: 'Planner reply was invalid' });
+        } else {
+          activity?.emit({ kind: 'plan.finished', outcome: 'finished', category: plan.batch ? 'proposed' : 'empty',
+            summary: plan.batch ? 'Planner returned proposals' : 'Planner returned no goals' });
+        }
       } catch (error) {
         const failure = { outcome: 'failed', category: classifyFailure(error), summary: 'Planner pass failed' };
         if (activity) activity.emit({ kind: 'plan.finished', ...failure });
@@ -607,6 +628,7 @@ export async function runLoop(
       } finally {
         activity?.close();
       }
+      if (plan.rejected) return { line: plan.line, status: 0 };
       const { line, batch } = plan;
       const passId = batch && 'pass-' + createHash('sha256').update(JSON.stringify([batch.record.ambitionHash, batch.record.landingTip, batch.record.finishedAt])).digest('hex').slice(0, 16);
       if (batch && (await admitProposals(planner, batch.proposals, batch.record, readTree, landed, parked, passId, boundary?.dismissed)).added) continue;

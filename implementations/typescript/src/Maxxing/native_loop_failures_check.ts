@@ -174,6 +174,52 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     assert.equal((await runTarget()).status, 0);
     assert.deepEqual(work, ['core', 'independent', 'core', 'plan']);
 
+    const recovered = mkdtempSync(join(tmpdir(), 'maxxing-invalid-recovery-'));
+    try {
+      const recoveredEvents = openEngineEvents(recovered);
+      const recoveredFiles = repositoryLoopState(recovered);
+      let replies = 0;
+      const invalidPlan = (continuous: boolean, now: number) => runLoop([], {
+        readLanded: () => new Set(), runGoal: () => assert.fail('Unexpected dispatch'), reportFailure: () => assert.fail('Not a goal'),
+      }, {
+        ...recoveredFiles, objective: 'Plan work', manifestGoals: [], continuous,
+        reviewer: { provider: 'copilot', model: 'fixture', effort: 'low' },
+        target: { scope: () => true, checks: [['true']], workspace: true },
+        readTip: () => 'e'.repeat(40), readObjective: () => 'Plan work', now: () => now, readTree: () => [],
+        async infer() { replies++; return 'private reply'; },
+      }, undefined, { events: recoveredEvents, history: openFailureHistory(recovered, recoveredEvents) });
+      await assert.rejects(invalidPlan(false, 0), /Invalid planner reply/);
+      assert.equal(replies, 1);
+      const rejected = await invalidPlan(true, 600_000);
+      assert.equal(rejected.status, 0);
+      assert.equal(replies, 2);
+      const finished = readEvents(recovered, { kind: 'plan.finished' }).at(-1);
+      assert.equal(finished?.outcome, 'rejected');
+      assert.equal(finished?.category, 'invalid-reply');
+      assert.equal((recoveredFiles.readState('planner.json') as { emptyPasses: number }).emptyPasses, 2);
+      await assert.rejects(invalidPlan(true, 1_200_000), /Invalid planner reply/);
+
+      const pending = new Set<string>();
+      const reviewed = await runLoop([goal('reviewed')], {
+        readLanded: () => pending,
+        runGoal() { throw new Error('Invalid independent verdict'); },
+        reportFailure() {},
+      }, {
+        ...recoveredFiles, objective: 'Finish', manifestGoals: [], continuous: true,
+        reviewer: { provider: 'copilot', model: 'fixture', effort: 'low' },
+        target: { scope: () => true, checks: [['true']], workspace: true },
+        readTip: () => 'f'.repeat(40), readObjective: () => 'Finish', readTree: () => [],
+        async infer() { return assert.fail('Retry must not plan'); }, now: () => 0,
+      }, undefined, { events: recoveredEvents, history: openFailureHistory(recovered, recoveredEvents) });
+      assert.deepEqual(reviewed, { line: 'plan skipped: retry-pending', status: 1 });
+      const skipped = readEvents(recovered, { kind: 'plan.skipped' }).at(-1);
+      assert.equal(skipped?.goalId, 'reviewed');
+      assert.equal(skipped?.category, 'retry-pending');
+      assert.match(String(skipped?.summary), /review-invalid/);
+    } finally {
+      rmSync(recovered, { recursive: true });
+    }
+
     const failPlan = (prepare: boolean) => runLoop([], {
       readLanded: () => new Set(), runGoal: () => assert.fail('Unexpected dispatch'), reportFailure: () => assert.fail('Not a goal'),
     }, {
