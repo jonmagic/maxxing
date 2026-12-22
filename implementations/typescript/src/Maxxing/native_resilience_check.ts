@@ -437,10 +437,12 @@ export async function validateResilienceFixture(): Promise<void> {
       rmSync(legacyState, { recursive: true });
     }
 
-    for (const [between, expected] of [
-      [undefined, { repeated: 1, unscored: 0 }],
-      ['approval.stale', { repeated: 0, unscored: 1 }],
-      ['approval.decided', { repeated: 0, unscored: 1 }],
+    for (const [between, expected, other] of [
+      [undefined, { repeated: 1, unscored: 0 }, undefined],
+      ['approval.stale', { repeated: 0, unscored: 1 }, undefined],
+      ['approval.decided', { repeated: 0, unscored: 1 }, undefined],
+      ['approval.decided', { repeated: 1, unscored: 0 }, 'c'],
+      ['action.applied', { repeated: 1, unscored: 0 }, 'c'],
     ] as const) {
       const interventionState = mkdtempSync(join(tmpdir(), 'maxxing-intervention-'));
       try {
@@ -453,7 +455,7 @@ export async function validateResilienceFixture(): Promise<void> {
         for (const [i, goalId] of ['a', 'b'].entries()) {
           const common = { goalId, contractHash: String(i + 3).repeat(64), summary: 'Fixture' };
           for (const n of ['1', '2']) {
-            if (goalId === 'b' && n === '2' && between) appendEvent(interventionState, { ...common, kind: between, attemptId: 'b-1' });
+            if (goalId === 'b' && n === '2' && between) appendEvent(interventionState, { ...common, ...(other && { goalId: other }), kind: between, attemptId: 'b-1' });
             appendEvent(interventionState, { ...common, kind: 'attempt.started', attemptId: `${goalId}-${n}` });
             appendEvent(interventionState, { ...common, kind: 'attempt.failed', attemptId: `${goalId}-${n}`, category: 'check-failed' });
           }

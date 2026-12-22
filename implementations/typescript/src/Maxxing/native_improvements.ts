@@ -258,8 +258,13 @@ function replayRetries(events: readonly EventRecord[], failures: ReadonlyMap<str
   const started = new Map<string, EventRecord>();
   for (const event of events) {
     const { goalId, contractHash, attemptId, kind } = event;
-    if (['action.applied', 'engine.paused', 'engine.draining', 'rollback.applied', 'approval.decided', 'approval.stale'].includes(kind)) {
+    if (['engine.paused', 'engine.draining'].includes(kind)) {
       pending.clear();
+      continue;
+    }
+    if (['action.applied', 'rollback.applied', 'approval.decided', 'approval.stale'].includes(kind)) {
+      if (goalId) pending.delete(goalId);
+      else pending.clear();
       continue;
     }
     if (kind === 'engine.started') {
