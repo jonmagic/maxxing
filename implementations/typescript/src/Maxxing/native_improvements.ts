@@ -26,7 +26,7 @@ function replayRetries(events: readonly EventRecord[], failures: ReadonlyMap<str
   const started = new Map<string, EventRecord>();
   for (const event of events) {
     const { goalId, contractHash, attemptId, kind } = event;
-    if (['action.applied', 'engine.paused', 'engine.draining', 'rollback.applied', 'approval.decided'].includes(kind)) {
+    if (['action.applied', 'engine.paused', 'engine.draining', 'rollback.applied', 'approval.decided', 'approval.stale'].includes(kind)) {
       pending.clear();
       continue;
     }
