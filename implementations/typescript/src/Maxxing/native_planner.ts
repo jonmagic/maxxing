@@ -42,6 +42,7 @@ export type PlanInput = {
   held?: readonly { id: string; reason: string }[];
   dismissedGoalIds?: readonly string[];
   steering?: string;
+  preventionTasks?: readonly Readonly<{ id: string; failureClass: string; question: string; comparison: string; disproof: string }>[];
 };
 export type TargetPlannerScope = (path: string) => boolean;
 
@@ -130,7 +131,13 @@ export function planPrompt(input: PlanInput, sizes: ReadonlyMap<string, number> 
     ...(targetChecks && input.dismissedGoalIds && { dismissedGoalIds: input.dismissedGoalIds }),
   };
   const checks = targetChecks === undefined ? { exampleChecks } : { targetChecks };
-  const empty = JSON.stringify({ ...data, sourcePaths: [], ...checks });
+  const prevention = input.preventionTasks?.length ? { preventionTasks: input.preventionTasks.slice(0, 3) } : {};
+  let optional: typeof prevention | Record<string, never> = prevention;
+  let empty = JSON.stringify({ ...data, ...optional, sourcePaths: [], ...checks });
+  if (Buffer.byteLength(empty, 'utf8') > promptCap && 'preventionTasks' in optional) {
+    optional = {};
+    empty = JSON.stringify({ ...data, sourcePaths: [], ...checks });
+  }
   let remaining = promptCap - Buffer.byteLength(empty, 'utf8');
   if (remaining < 0) throw new Error('Planner prompt exceeds its byte limit');
 
@@ -142,7 +149,7 @@ export function planPrompt(input: PlanInput, sizes: ReadonlyMap<string, number> 
     remaining -= bytes;
     count++;
   }
-  return count === 0 ? empty : JSON.stringify({ ...data, sourcePaths: sources.slice(0, count), ...checks });
+  return count === 0 ? empty : JSON.stringify({ ...data, ...optional, sourcePaths: sources.slice(0, count), ...checks });
 }
 
 function invalid(): never {

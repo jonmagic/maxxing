@@ -10,6 +10,7 @@ import { sanitizeSummary, type EngineEvents, type ProposalProvenance } from './n
 import { boundDiagnostic, classifyFailure, EngineFailure, failureMessage, isCounted, type openFailureHistory, type PlanningEvidence } from './native_failures.ts';
 import { executable, pinGit } from './native_git.ts';
 import { readGoalSource, type GoalSource } from './native_goal_source.ts';
+import { derivePreventionTasks, type PreventionTask } from './native_improvements.ts';
 import { runInference } from './native_inference.ts';
 import { openOperatorGate, type OperatorGate } from './native_operator_gate.ts';
 import { readEvents } from './native_operator_state.ts';
@@ -37,6 +38,7 @@ type StateIO = {
   readFailures(): string | null;
   readState(file: PlannerFile): unknown;
   writeState(file: StateFile, value: PassRecord | readonly unknown[] | FailureState): void;
+  readPreventionTasks?(): readonly PreventionTask[];
 };
 type PlannerTree = { paths: readonly string[]; sizes: ReadonlyMap<string, number> };
 type PlannerTreeResult = PlannerTree | readonly string[];
@@ -357,6 +359,13 @@ async function runPlan(
   const data = target ? { sourcePaths: scopedPaths } : plannerPromptData(paths, planner.manifestGoals);
   const regressionChecks = planner.regressionChecks ?? [];
   const evidence = planner.evidence;
+  let preventionTasks: PreventionTask[] = [];
+  try {
+    preventionTasks = (planner.readPreventionTasks?.() ?? []).slice(0, 3).map(({ id, failureClass, question, comparison, disproof }) =>
+      ({ id, failureClass, question, comparison, disproof }));
+  } catch {
+    preventionTasks = [];
+  }
   if (evidence) {
     friction = friction.map(({ id, reason }) => ({
       id, reason: sanitizeSummary(reason), evidence: evidence(id, admitted.get(id)),
@@ -366,6 +375,7 @@ async function runPlan(
     objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction,
     steering: planner.steering && buildPlannerSteeringBlock(planner.steering, { recentLandings: [...landed], friction }).text,
     ...data,
+    ...(preventionTasks.length ? { preventionTasks } : {}),
     ...(target ? { targetChecks: target.checks, workspace: target.workspace, hillIds: target.hillIds,
       held: pending.slice(-6).flatMap(item => isRecord(item) && typeof item.id === 'string'
         ? [{ id: sanitizeSummary(item.id), reason: typeof item.detail === 'string' ? sanitizeSummary(item.detail) : 'needs-human' }] : []),
@@ -682,6 +692,7 @@ export function repositoryLoopState(state: string, readText = readTextFile): Sta
   }
   return {
     readFailures: () => readStateFile('failures.json', readText) ?? null,
+    readPreventionTasks: () => derivePreventionTasks(state),
     readState: file => file === 'proposals.json'
       ? decodeSavedProposals(readStateFile(file, readText)) : readStateFile(file, readJson),
     writeState(file, value) {

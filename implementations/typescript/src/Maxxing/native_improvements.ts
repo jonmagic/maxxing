@@ -12,7 +12,73 @@ export type ImprovementProposal = {
   id: string; signature: string; category: string; goals: string[]; occurrences: number;
   evidencePaths: string[]; markdownDraft: string; retryReplay?: RetryReplay;
 };
-export type ImprovementReport = { proposals: ImprovementProposal[]; admission?: AdmissionReport };
+export type PreventionTask = { id: string; failureClass: string; question: string; comparison: string; disproof: string };
+export type ImprovementReport = { proposals: ImprovementProposal[]; admission?: AdmissionReport; preventionTasks?: PreventionTask[] };
+
+const preventionClasses = new Set<string>([
+  'provider-outage', 'rate-limit', 'network', 'budget-exhausted', 'interrupted', 'fenced', 'superseded', 'unverified-base',
+  'check-failed', 'review-rejected', 'review-invalid', 'health-failed', 'protected-path', 'no-change', 'hung', 'livelock',
+  'timeout', 'rebase-conflict', 'patch-failed', 'oscillation', 'operator-rejected', 'landed-reversal',
+]);
+const maxPreventionTasks = 32;
+
+function preventionTask(goalId: string, attemptId: string, contractHash: string, failureClass: string): PreventionTask {
+  const id = `prevent-${createHash('sha256').update(JSON.stringify([goalId, attemptId, contractHash])).digest('hex').slice(0, 16)}`;
+  return {
+    id, failureClass,
+    question: `Which condition behind the ${failureClass} failure made a guided operator retry necessary, and what small change would let the next such attempt succeed without guidance?`,
+    comparison: `Control: compare later ${failureClass} failures that recovered without guidance against this guided rescue, holding the goal contract fixed, to find what differed.`,
+    disproof: `Disproved by a counterexample: a later attempt in the ${failureClass} class that succeeds unassisted without the proposed change, or one that still fails with it. An assisted success alone proves nothing about prevention.`,
+  };
+}
+
+// Derived on read from ordered events; only an unambiguous failed attempt followed by a guided retry yields a task.
+export function derivePreventionTasks(stateDir: string): PreventionTask[] {
+  let events: EventRecord[] | undefined;
+  try {
+    events = readEvidenceJournal(stateDir);
+  } catch {
+    return [];
+  }
+  if (!events) return [];
+  const startCounts = new Map<string, number>();
+  for (const { kind, attemptId } of events) {
+    if (kind === 'attempt.started' && attemptId) startCounts.set(attemptId, (startCounts.get(attemptId) ?? 0) + 1);
+  }
+  const started = new Map<string, EventRecord>();
+  const failed = new Map<string, { attemptId: string; contractHash: string; failureClass: string }>();
+  const tasks = new Map<string, PreventionTask>();
+  for (const event of events) {
+    const { kind, goalId, attemptId, contractHash } = event;
+    if (kind === 'engine.started') {
+      started.clear();
+      continue;
+    }
+    if (!goalId) continue;
+    if (kind === 'attempt.started') {
+      started.set(goalId, event);
+      failed.delete(goalId);
+    } else if (kind === 'attempt.failed' || kind === 'attempt.succeeded') {
+      const start = started.get(goalId);
+      started.delete(goalId);
+      failed.delete(goalId);
+      if (kind === 'attempt.failed' && attemptId && contractHash && start?.attemptId === attemptId &&
+          start.contractHash === contractHash && startCounts.get(attemptId) === 1 &&
+          typeof event.category === 'string' && preventionClasses.has(event.category)) {
+        failed.set(goalId, { attemptId, contractHash, failureClass: event.category });
+      }
+    } else if (kind === 'action.applied' || kind === 'approval.decided' || kind === 'approval.stale' || kind === 'rollback.applied') {
+      const prior = failed.get(goalId);
+      failed.delete(goalId);
+      if (prior && kind === 'action.applied' && event.category === 'retry' && event.summary === 'Retry requested with guidance') {
+        const task = preventionTask(goalId, prior.attemptId, prior.contractHash, prior.failureClass);
+        tasks.delete(task.id);
+        tasks.set(task.id, task);
+      }
+    }
+  }
+  return [...tasks.values()].reverse().slice(0, maxPreventionTasks);
+}
 
 /*
  * Admission replay (offline, read-only). Producer contract for `admission-waits.json`: a JSON array of CLOSED
@@ -331,7 +397,8 @@ export function findImprovementProposals(stateDir: string): ImprovementReport {
   const proposals = [...byId.values()].sort((a, b) =>
     b.goals.length - a.goals.length || b.occurrences - a.occurrences || a.id.localeCompare(b.id));
   const admission = readAdmission(stateDir);
-  return { proposals, ...(admission && { admission }) };
+  const preventionTasks = derivePreventionTasks(stateDir);
+  return { proposals, ...(admission && { admission }), ...(preventionTasks.length > 0 && { preventionTasks }) };
 }
 
 function readAdmission(stateDir: string): AdmissionReport | undefined {
@@ -347,13 +414,21 @@ function readAdmission(stateDir: string): AdmissionReport | undefined {
 
 export function formatImprovements(report: ImprovementReport): string {
   const admission = report.admission ? formatAdmission(report.admission) : [];
-  if (!report.proposals.length) return ['No recurring cross-goal failure signatures found.', ...(admission.length ? ['', ...admission] : [])].join('\n');
+  const prevention = report.preventionTasks?.length ? formatPrevention(report.preventionTasks) : [];
+  const extra = [...(admission.length ? ['', ...admission] : []), ...(prevention.length ? ['', ...prevention] : [])];
+  if (!report.proposals.length) return ['No recurring cross-goal failure signatures found.', ...extra].join('\n');
   return ['Improvement proposals (read-only; save a draft to .maxxing/goals/ to schedule it):', '',
     ...report.proposals.flatMap(proposal => [
       `## ${proposal.id}: ${proposal.category} (${proposal.goals.length} goals, ${proposal.occurrences} occurrences)`,
       `goals: ${proposal.goals.join(', ')}`, '', `Draft: .maxxing/goals/${proposal.id}.md`, '', proposal.markdownDraft]),
-    ...(admission.length ? ['', ...admission] : []),
+    ...extra,
   ].join('\n');
+}
+
+function formatPrevention(tasks: readonly PreventionTask[]): string[] {
+  return ['## Prevention research tasks (evidence only; no admission, retry or permission change)', '',
+    ...tasks.flatMap(task => [`### ${task.id}: ${task.failureClass}`, `question: ${task.question}`,
+      `comparison: ${task.comparison}`, `disproof: ${task.disproof}`, ''])].slice(0, -1);
 }
 
 function formatAdmission(report: AdmissionReport): string[] {
