@@ -22,6 +22,7 @@ import { needsApproval, openOperatorGate, workerSteering, type GoalExecution } f
 import { guardRepair } from './native_repair.ts';
 import { reviewPrompt, reviewVerdict, reviewWithRetry } from './native_review.ts';
 import { withQueueState, type QueueState, type RepairState } from './native_state.ts';
+import type { ResourceDecision, ResourceLease, ResourcePool } from './native_resources.ts';
 
 const entry = `${sourceProfiles.typescript.root}${sourceProfiles.typescript.entry}`;
 const executingEntry = fileURLToPath(new URL('./main.ts', import.meta.url));
@@ -38,8 +39,17 @@ function boundedUtf8(text: string, limit: number): Buffer {
 }
 type Gate = Awaited<ReturnType<typeof runGate>>;
 type Attempt = { id: string; write(name: string, data: Buffer): unknown };
+export type ResourceAdmission = {
+  pool: ResourcePool;
+  snapshot: () => unknown;
+  // Receives decisions only, never prompts or replies.
+  observe?: (decision: ResourceDecision) => void;
+};
+
+// resourceAdmission is supplied only by a trusted host for a previously authorized managed primary route; each snapshot
+// must already reflect settled consumption and other processes, since the pool only tracks in-process unsettled leases.
 type State = AttemptState & { reserve(limit: number): boolean | Promise<boolean>; newAttempt(): Attempt | Promise<Attempt>;
-  repair?: RepairState; connectivity?: Connectivity };
+  repair?: RepairState; connectivity?: Connectivity; resourceAdmission?: ResourceAdmission };
 
 function requireThat(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -295,7 +305,23 @@ export async function chooseProposal<Edits>(state: State, queue: Pick<Queue, 'op
     if (!retrying) fallback = { from: queue.openAiBuilder, reason: 'cooldown' };
   }
   let result;
-  if (!retrying && openAiAvailable && await state.reserve(queue.openAiCallsPerDay)) {
+  const admission = state.resourceAdmission;
+  if (!retrying && openAiAvailable && admission) {
+    // An explicit legacy zero keeps the primary route disabled.
+    if (queue.openAiCallsPerDay !== 0) {
+      let acquired: { decision: ResourceDecision; lease?: ResourceLease };
+      try { acquired = admission.pool.acquire(admission.snapshot()); }
+      catch { acquired = { decision: { action: 'observe', reason: 'unknown', measured: false, release: { event: 'new-observation' } } }; }
+      try { admission.observe?.(acquired.decision); } catch { /* observers cannot affect admission */ }
+      const { decision, lease } = acquired;
+      if (decision.action !== 'admit' || !lease) {
+        lease?.settle();
+        throw new EngineFailure('budget-exhausted', `Resource admission ${decision.action}: ${decision.reason}`);
+      }
+      try { result = await build(queue.openAiBuilder, 'OpenAI'); } finally { lease.settle(); }
+      if (result) return result;
+    }
+  } else if (!retrying && openAiAvailable && await state.reserve(queue.openAiCallsPerDay)) {
     result = await build(queue.openAiBuilder, 'OpenAI');
     if (result) return result;
   }
