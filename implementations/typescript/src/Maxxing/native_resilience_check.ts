@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConnectivity, providerFailure } from './native_connectivity.ts';
@@ -277,6 +277,28 @@ function validateLandedHeldProposals(): void {
   }
 }
 
+function validateEscalatedSummaryRedaction(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-escalated-'));
+  const goal = { id: 'esc-goal', title: 'Escalated', priority: 1, dependsOn: [], contractHashes: ['a'.repeat(64)],
+    approval: 'auto', source: 'fixture' } as const;
+  try {
+    mkdirSync(join(dir, 'escalations'));
+    writeFileSync(join(dir, 'escalations', 'esc-goal.json'), '{}');
+    writeFileSync(join(dir, 'events.jsonl'), `${JSON.stringify({ version: 1, ts: '2026-01-01T00:00:00.000Z', kind: 'goal.escalated',
+      goalId: 'esc-goal', category: 'check-failed', summary: 'token=abc123SECRET\u001b[31m\nsk-live999 https://u:p@example.com/x' })}\n`);
+    const status = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [goal], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true });
+    const item = status.needsYou.find(entry => entry.kind === 'escalated');
+    assert.ok(item);
+    assert.equal(/abc123SECRET|sk-live999|u:p@|[\u0000-\u001f\u007f-\u009f]/.test(item.summary), false);
+    assert.ok(item.summary.endsWith('(check-failed)'));
+    assert.equal(item.retryResetsFailures, true);
+    assert.ok(item.command.includes('esc-goal'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 function validateNeedsYouLimitGuard(): void {
   const dir = mkdtempSync(join(tmpdir(), 'maxxing-limit-'));
   try {
@@ -300,6 +322,7 @@ function validateNeedsYouLimitGuard(): void {
 export async function validateResilienceFixture(): Promise<void> {
   validateHeartbeatAttemptNumber();
   validateNeedsYouLimitGuard();
+  validateEscalatedSummaryRedaction();
   validateLandedHeldProposals();
   await validateProposalProvenance();
   await validateLandedOnlyDependency();

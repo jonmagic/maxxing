@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isCounted, type FailureCategory } from './native_failures.ts';
 import { goalHash, targetGoalHash } from './native_contracts.ts';
-import { boundInferenceUsage } from './native_events.ts';
+import { boundInferenceUsage, sanitizeSummary } from './native_events.ts';
 import { landedGoalIds, readLandings } from './native_landings.ts';
 import type { GitRunner, Landing, LandingHistory } from './native_landings.ts';
 import { loadMarkdownGoals } from './native_markdown_goals.ts';
@@ -591,6 +591,13 @@ function workspaceObservation(input: NeedsYouInput, goalId: string): Readonly<{ 
   return { workspaceObservation: match[1] ? `${match[1]}: ${match[2]}` : 'unknown' };
 }
 
+// Journal text is untrusted, so it is redacted again on read; an empty result falls back to the default text.
+function escalationSummary(summary: unknown, category: unknown): string | undefined {
+  const text = typeof summary === 'string' ? sanitizeSummary(summary) : '';
+  if (text === '') return undefined;
+  return typeof category === 'string' && isCounted(category as FailureCategory) ? `${text} (${sanitizeSummary(category)})` : text;
+}
+
 // Ordered by what unblocks the most work soonest: reviews first, then stuck goals, then housekeeping.
 function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
   const items: NeedsYouItem[] = [];
@@ -600,7 +607,7 @@ function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
   }
   const byPriority = [...input.goals].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
   const lastEscalation = new Map(input.events.filter(event => event.kind === 'goal.escalated' && event.goalId).map(event => [event.goalId,
-    typeof event.category === 'string' && isCounted(event.category as FailureCategory) ? `${event.summary} (${event.category})` : event.summary]));
+    escalationSummary(event.summary, event.category)]));
   for (const goal of byPriority.filter(goal => input.states[goal.id] === 'escalated')) {
     items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id), retryResetsFailures: true, ...countedFailures(input, goal.id), ...gitTimeout(input, goal.id), ...workspaceObservation(input, goal.id) });
   }
