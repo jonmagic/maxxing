@@ -3,7 +3,10 @@ import { parseJson } from './native_contracts.ts';
 
 export type TargetDependency = { path: string; from: string };
 
+export type TargetHandoff = Readonly<{ goal: string; contractHash: string; checks: readonly (readonly string[])[] }>;
+
 export type TargetSettings = Readonly<{
+  handoffs?: readonly TargetHandoff[];
   branch: string;
   editable: readonly string[];
   protected: readonly string[];
@@ -65,6 +68,19 @@ function commands(value: unknown): readonly (readonly string[])[] {
   }));
 }
 
+function parseHandoffs(value: unknown): readonly TargetHandoff[] {
+  const seen = new Set<string>();
+  return Object.freeze(bounded(value, 0, 16).map(entry => {
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry) ||
+        Object.keys(entry).length !== 3 || !['goal', 'contractHash', 'checks'].every(key => Object.hasOwn(entry, key))) invalid();
+    const { goal, contractHash, checks } = entry as Record<string, unknown>;
+    if (typeof goal !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(goal) || goal.includes('..') || seen.has(goal) ||
+        typeof contractHash !== 'string' || !/^[0-9a-f]{64}$/.test(contractHash)) invalid();
+    seen.add(goal);
+    return Object.freeze({ goal, contractHash, checks: commands(checks) });
+  }));
+}
+
 function parseDependencies(value: unknown, editable: readonly string[]): readonly TargetDependency[] {
   return Object.freeze(bounded(value, 0, 8).map(entry => {
     if (typeof entry !== 'object' || entry === null || Array.isArray(entry) ||
@@ -89,9 +105,10 @@ export function parseTargetSettings(raw: Buffer): TargetSettings {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) invalid();
   const hasDependencies = Object.hasOwn(input, 'dependencies');
   const hasBuilderMode = Object.hasOwn(input, 'builderMode');
-  if (Object.keys(input).length !== members.length + Number(hasDependencies) + Number(hasBuilderMode) ||
+  const hasHandoffs = Object.hasOwn(input, 'handoffs');
+  if (Object.keys(input).length !== members.length + Number(hasDependencies) + Number(hasBuilderMode) + Number(hasHandoffs) ||
       !members.every(member => Object.hasOwn(input, member))) invalid();
-  const { branch, editable, protected: protectedPaths, checks, health, landing, dependencies, builderMode } = input as Record<string, unknown>;
+  const { branch, editable, protected: protectedPaths, checks, health, landing, dependencies, builderMode, handoffs } = input as Record<string, unknown>;
   if (typeof branch !== 'string' || !validBranch(branch) || (landing !== 'local' && landing !== 'pr')) invalid();
   if (hasBuilderMode && builderMode !== 'patch' && builderMode !== 'workspace') invalid();
   const editablePatterns = patterns(editable, 1);
@@ -104,6 +121,7 @@ export function parseTargetSettings(raw: Buffer): TargetSettings {
     landing,
     ...(builderMode ? { builderMode } : {}),
     ...(hasDependencies ? { dependencies: parseDependencies(dependencies, editablePatterns) } : {}),
+    ...(hasHandoffs ? { handoffs: parseHandoffs(handoffs) } : {}),
   });
 }
 

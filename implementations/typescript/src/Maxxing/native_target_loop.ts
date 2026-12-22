@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { EngineFailure } from './native_failures.ts';
@@ -5,6 +6,7 @@ import { pinTargetGit } from './native_git.ts';
 import { readGoalSource } from './native_goal_source.ts';
 import { runInference } from './native_inference.ts';
 import { observeMarkdownQueue, parseFailures, readPlannerTree, recordFailure, repositoryLoopState, runLoop, singleGoalManifest, splitLoopManifest, type PlannerIO } from './native_loop.ts';
+import { readJsonFile, writeJsonAtomic } from './native_operator_state.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
 import { targetHillIds } from './native_planner.ts';
 import { recoverBrokenLanding, RollbackApplied } from './native_rollback.ts';
@@ -15,6 +17,52 @@ import { checkoutTargetTree, checkTargetTipHealth, readTargetDocument, runTarget
 import { runCopilotWorkspacePlanner } from './native_workspace_copilot.ts';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+type HandoffRule = Readonly<{ goal: string; contractHash: string; checks: readonly (readonly string[])[] }>;
+type HandoffOutcome = 'skip' | 'blocked' | 'passed' | 'failed';
+
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+
+class HandoffStopped extends Error {
+  readonly line: string;
+  readonly status: number;
+  constructor(line: string, status: number, message: string) {
+    super(message);
+    this.line = line;
+    this.status = status;
+  }
+}
+
+export async function runLandingHandoff(io: Readonly<{
+  rules: readonly HandoffRule[];
+  landing: Readonly<{ goal: string; contractHash: string; tip: string }>;
+  current(): boolean | Promise<boolean>;
+  read(key: string): unknown | Promise<unknown>;
+  write(key: string, value: unknown): void | Promise<void>;
+  validate(checks: readonly (readonly string[])[]): boolean | Promise<boolean>;
+}>): Promise<HandoffOutcome> {
+  const { landing } = io;
+  const rule = io.rules.find(candidate => candidate.goal === landing.goal);
+  if (!rule) return 'skip';
+  if (rule.contractHash !== landing.contractHash || !/^[0-9a-f]{64}$/.test(landing.contractHash) ||
+      !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(landing.tip)) return 'blocked';
+  const checks = sha256(JSON.stringify(rule.checks));
+  const key = sha256(JSON.stringify([landing.goal, landing.contractHash, landing.tip, checks]));
+  if (await io.current() !== true) return 'blocked';
+  const found = await io.read(key);
+  if (found !== undefined) {
+    const receipt = found as Record<string, unknown> | null;
+    const valid = typeof receipt === 'object' && receipt !== null && !Array.isArray(receipt) && Object.keys(receipt).length === 6 &&
+      receipt.version === 1 && receipt.goal === landing.goal && receipt.contractHash === landing.contractHash &&
+      receipt.tip === landing.tip && receipt.checks === checks && (receipt.outcome === 'passed' || receipt.outcome === 'failed');
+    return valid ? receipt.outcome as 'passed' | 'failed' : 'blocked';
+  }
+  const passed = await io.validate(rule.checks);
+  if (typeof passed !== 'boolean' || await io.current() !== true) return 'blocked';
+  await io.write(key, { version: 1, goal: landing.goal, contractHash: landing.contractHash, tip: landing.tip, checks,
+    outcome: passed ? 'passed' : 'failed' });
+  return passed ? 'passed' : 'failed';
+}
 
 export async function runTargetLoop(repository: string, state: string, manifest: string, settingsPath: string, signal?: AbortSignal,
   infer: typeof runInference = runInference): Promise<number> {
@@ -74,6 +122,46 @@ export async function runTargetLoop(repository: string, state: string, manifest:
       now: Date.now,
     };
     let healthyTip: string | undefined;
+    async function verifyHandoff(git: Awaited<ReturnType<typeof pin>>, admitted: ReadonlyMap<string, Record<string, unknown>>) {
+      const rules = settings.handoffs;
+      if (!rules?.length) return;
+      const landing = await git.landing();
+      if (!landing) return;
+      const contract = () => {
+        try {
+          const [goal] = parseTargetQueue(manifestFor(landing.goal, admitted.get(landing.goal)), settings).goals;
+          return targetTrailers(goal, source.markdown.get(landing.goal)?.contractHash)['Contract-Hash'];
+        } catch { return undefined; }
+      };
+      const receipts = join(stateDir, 'handoffs');
+      const outcome = await runLandingHandoff({
+        rules, landing: { goal: landing.goal, contractHash: landing.contractHash, tip: git.commit },
+        async current() {
+          return currentSource() && operator.boundary().stop === undefined && contract() === landing.contractHash &&
+            (await pin()).commit === git.commit;
+        },
+        read(key) {
+          try { return readJsonFile(join(receipts, `${key}.json`)); } catch { return null; }
+        },
+        write(key, value) { writeJsonAtomic(join(receipts, `${key}.json`), value); },
+        async validate(checks) {
+          const attempt = lease.newAttempt();
+          const activity = lease.events.begin({ goalId: landing.goal, contractHash: landing.contractHash,
+            attemptId: attempt.id, attemptNumber: 1, strategy: 'direct', phase: 'health-checking',
+            provider: 'local', model: 'local', baseCommit: git.commit });
+          try {
+            return await checkTargetTipHealth(store, stateDir, { ...settings, health: checks }, landing.tree, attempt, 'baseline');
+          } finally { activity.close(); }
+        },
+      });
+      if (outcome === 'passed' || outcome === 'skip') return;
+      const stop = operator.boundary().stop;
+      if (outcome === 'blocked' && stop) throw new HandoffStopped(`wait ${stop} ${stop === 'stopped' ? 'signal' : 'resume'}`, stop === 'paused' ? 1 : 0, `Verification of ${landing.goal} deferred while ${stop}`);
+      const message = outcome === 'failed'
+        ? `Landing ${landing.goal} failed project verification; fix main and restart to continue`
+        : `Landing ${landing.goal} could not be verified against current inputs; restart to retry`;
+      throw new HandoffStopped(`wait handoff-${outcome} ${landing.goal}`, 1, message);
+    }
     try {
       return await runLoop(goals, {
         async readLanded(landingTip, ids, admitted) {
@@ -96,6 +184,7 @@ export async function runTargetLoop(repository: string, state: string, manifest:
             }
             healthyTip = git.commit;
           }
+          await verifyHandoff(git, admitted);
           return git.completedGoals(Array.from(ids, id => {
             const [goal] = parseTargetQueue(manifestFor(id, admitted.get(id)), settings).goals;
             return targetTrailers(goal, source.markdown.get(id)?.contractHash);
@@ -115,6 +204,10 @@ export async function runTargetLoop(repository: string, state: string, manifest:
         },
       }, planner, files, lease, operator, id => source.markdown.get(id)?.maxAttempts ?? 2);
     } catch (error) {
+      if (error instanceof HandoffStopped) {
+        console.error(error.message);
+        return { line: error.line, status: error.status };
+      }
       if (!(error instanceof RollbackApplied)) throw error;
       console.error(error.message);
       const { goal } = error.recovery;
