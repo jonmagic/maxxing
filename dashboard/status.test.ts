@@ -1807,11 +1807,12 @@ test('portfolio: separate live work, queue, holds and completed visit signals wi
     const supervisedGoals = join(dir,'supervised/steering/.maxxing/goals');
     mkdirSync(supervisedGoals, { recursive: true });
     writeFileSync(join(supervisedGoals,'live.md'),'---\ntitle: Live goal\npaths: [live.ts]\nchecks: ["true"]\n---\nLive.\n');
-    for (const worker of ['empty-pass-limit','escalations-pending','startup-wait','socket-wait']) {
+    for (const worker of ['empty-pass-limit','escalations-pending','startup-wait','socket-wait','inspect-startup','inspect-startup-limit','probe']) {
       writeFileSync(join(f.root,'dispatch/status.json'),JSON.stringify({pid:process.pid,at:new Date().toISOString(),
         projects:{maxxing:worker},supervised:['maxxing']}));
       const lane = (await collectPortfolio(f.root)).lanes[0];
       assert.ok(lane.autonomous, worker);
+      assert.equal(lane.worker,worker);
       assert.ok(!lane.error && lane.total === 1 && lane.next === 'live');
     }
     const at = Date.now() + 60000;
@@ -1865,6 +1866,14 @@ test('portfolio: a finite private landing needs verification until the enrollmen
     writeFileSync(join(f.root,'admissions.jsonl'),JSON.stringify({event:'start',project:'demo',kind:'live',ticket,at})+'\n');
     const beforeEngine = (await collectPortfolio(f.root)).lanes[0];
     assert.ok(!beforeEngine.error && beforeEngine.checkLauncher);
+    for (const [observed,quietSeconds,busy] of [[true,0,true],[true,60,false],[false,0,false],[true,-1,false],[true,'0',false]] as const) {
+      writeFileSync(join(f.root,'slot-1.json'),JSON.stringify({project:'demo',ticket,owner:process.pid,pid:process.pid,
+        kind:'live',at:Date.now()/1000,progress:{observed,quietSeconds}}));
+      const row=(await collectPortfolio(f.root)).lanes[0];
+      assert.ok(!row.error);
+      assert.equal(row.launcherBusy,busy);
+      assert.equal(row.checkLauncher,!busy);
+    }
     for (const ts of [at,new Date().toISOString()]) {
       writeFileSync(join(dir,'state/events.jsonl'),JSON.stringify({version:1,ts,kind:'engine.started',summary:'Started'})+'\n');
       const lane = (await collectPortfolio(f.root)).lanes[0];
@@ -1977,13 +1986,33 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'retry-wait',budgetUntil:now.time+60000}],time:++now.time});
   assert.match(text(row),/Build allowance exhausted.*Available/);
   assert.deepEqual(hot(), []);
+  for (const worker of ['inspect-startup','inspect-startup-limit']) {
+    stream.emit('snapshot',{...data,lanes:[{...lane,worker,selected:false,queued:1,tickets:[{kind:'local',position:1}]}],time:++now.time});
+    assert.match(text(row),/Operator must verify the repair/);
+    assert.match(text(elements.get('message')!),/Needs you.*Startup stopped.*operator must verify/);
+    assert.deepEqual(hot(), []);
+  }
+  for (const job of [null,'local']) {
+    stream.emit('snapshot',{...data,lanes:[{...lane,job,selected:false,worker:'socket-wait',wakeAt:now.time+60000}],time:++now.time});
+    assert.match(text(row),job ? /Local work/ : /Workspace check pending.*Recheck/);
+    assert.match(text(elements.get('message')!),/No decisions waiting.*The last Docker connection failed.*recheck automatically/);
+    assert.deepEqual(hot(), []);
+  }
+  stream.emit('snapshot',{...data,lanes:[{...lane,job:'local',tickets:[{kind:'live',position:2}],queued:2}],time:++now.time});
+  assert.match(text(elements.get('message')!),/No decisions waiting.*MAXXING has exclusive use.*queue order/);
+  assert.deepEqual(hot(), []);
   stream.emit('snapshot',{...data,lanes:[{...lane,job:'local'}],time:++now.time});
+  assert.doesNotMatch(text(elements.get('message')!),/exclusive use/);
   assert.deepEqual(hot(), []);
   stream.emit('snapshot',{...data,lanes:[{...lane,job:'live',ready:0,parked:['demo']}],time:++now.time});
   assert.match(text(row),/Launcher active.*No active attempt · 0 ready/);
   assert.deepEqual(hot(), []);
   stream.emit('snapshot',{...data,lanes:[{...lane,job:'live',checkLauncher:true}],time:++now.time});
   assert.match(text(row),/Check launcher/);
+  stream.emit('snapshot',{...data,lanes:[{...lane,job:'live',launcherBusy:true}],time:++now.time});
+  assert.match(text(row),/Launcher active.*Process activity detected/);
+  assert.match(text(elements.get('message')!),/No decisions waiting.*monitoring activity/);
+  assert.deepEqual(hot(), []);
   stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,pendingVerification:true,landed:1,total:1}],time:++now.time});
   assert.match(text(row),/Verify landing/);
   assert.doesNotMatch(text(elements.get('message')!),/queue the next goal/);

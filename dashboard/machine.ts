@@ -63,12 +63,15 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
   if (a?.live) return ['run',phases[a.phase as keyof typeof phases] ?? null,a.phase === 'health-checking' ? 'Candidate health' :
     a.phase ? a.phase[0].toUpperCase()+a.phase.slice(1) : 'Active attempt',a.goal ?? 'Engine running'];
   if (lane.job === 'local') return ['run',null,'Local work',lane.tools.join(' · ') || (lane.hold ? 'Worker on hold' : lane.throttled ? 'Running at lower priority' : 'Operator process running')];
+  if (lane.launcherBusy) return ['run',null,'Launcher active','Process activity detected · no engine event for 15+ min'];
   if (lane.checkLauncher) return ['wait',null,'Check launcher','No recent engine event or active attempt'];
   if (lane.job === 'live' && !a) return ['run',null,'Launcher active','No active attempt · '+lane.ready+' ready'];
   if (a) return ['stop',null,'Stale attempt','Heartbeat unconfirmed'];
   const waiting = lane.tickets.map(t=>(t.kind==='live'?'Live':'Local')+' #'+t.position).join(' · ');
   if (lane.queued && lane.hold) return ['wait',null,'Worker on hold',waiting];
   if (lane.hold || lane.paused || lane.draining) return ['stop',null,lane.hold ? 'On hold' : lane.paused ? 'Paused' : 'Draining','New work stopped'];
+  if (lane.worker === 'inspect-startup' || lane.worker === 'inspect-startup-limit')
+    return ['stop',null,lane.worker === 'inspect-startup-limit' ? 'Startup retry limit' : 'Startup stopped','Operator must verify the repair'];
   if (lane.queued) return ['wait',null,'Waiting for capacity',waiting];
   if (lane.selected) return ['wait',null,'Selected','Waiting for a launch'];
   if (lane.worker === 'PROVIDER-HOLD') return ['stop',null,'Provider on hold','New provider calls stopped'];
@@ -83,13 +86,15 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
   if (lane.worker === 'planner-cooldown') return ['wait','Plan','Planning cooldown',wake];
   if (lane.worker === 'rest' || lane.worker === 'empty-pass-limit') return ['wait','Plan','Resting','Waiting for a new goal, revision or direction'];
   if (lane.worker === 'escalations-pending') return ['stop',null,'Recovery stopped','Resolve parked work before planning'];
-  if (lane.worker === 'startup-wait' || lane.worker === 'socket-wait') return ['wait',null,'Launch deferred',wake];
+  if (lane.worker === 'socket-wait') return ['wait',null,'Workspace check pending',wake];
+  if (lane.worker === 'startup-wait') return ['wait',null,'Launch deferred',wake];
   const resource = lane.capacity && ({
     cpu:'CPU load is high', load:'System load is high', memory:'Memory pressure', swap:'Swap use is high',
     disk:'Low disk space', thermal:'Thermal limit', 'single-slot':'Single-slot mode',
   } as Record<string,string>)[lane.capacity];
   const capacityWait = resource && resource + ' · automatic recheck';
   if (lane.worker === 'plan') return ['wait',null,'Discovery ready',capacityWait ?? 'Waiting for capacity'];
+  if (lane.worker === 'probe') return ['wait',null,'Provider check ready',capacityWait ?? 'Waiting for capacity'];
   if (lane.worker === 'recover') return ['wait',null,'Recovery ready',capacityWait ?? 'Bounded retry'];
   if (lane.pendingVerification) return ['wait',null,'Verify landing','Private change awaiting integration checks'];
   if (lane.worker === 'bootstrap-pending') return ['wait',null,'Setup pending','Waiting for verified project handoff'];
@@ -129,16 +134,24 @@ function alerts(data: Portfolio) {
     notes.push({text:'Japan · Photo check incomplete.',thread:data.lanes.find(l=>l.project==='japan')?.thread ?? supervisor});
   }
   if (!data.online) system('Worker signal missing. Check the agent before restarting.');
+  const local = data.lanes.find(l=>l.job==='local');
+  if (local && data.lanes.some(l=>l.tickets.some(t=>t.kind==='live'))) {
+    system(local.name+' has exclusive use of the test slots for local work. Live jobs can start in queue order when it finishes and capacity allows.');
+  }
   for (const lane of data.lanes) {
     const name = lane.name;
     const notice = (text: string) => ({text,thread:lane.thread ?? supervisor});
     if (lane.error) { notes.push(notice(name+' status is unavailable.')); continue; }
+    if (lane.worker === 'inspect-startup' || lane.worker === 'inspect-startup-limit')
+      decisions.push(notice(name+' · Startup stopped. The project operator must verify the repair before work can resume.'));
+    if (lane.worker === 'socket-wait') notes.push(notice(name+' · The last Docker connection failed. The worker will recheck automatically.'));
     if (lane.worker === 'bootstrap-pending') notes.push(notice(name+' is waiting for its verified project handoff.'));
     if (lane.worker === 'escalations-pending') decisions.push(notice(name+' stopped planning. Review its parked goals.'));
     if (lane.worker === 'decision') decisions.push(notice(name+' has a proposal awaiting judgment.'));
     if (lane.worker === 'PROVIDER-HOLD') notes.push(notice(name+' has a provider hold.'));
     if (lane.hold) holds.push(notice(name+' · worker on hold'));
     else if (lane.paused || lane.draining) holds.push(notice(name+(lane.paused ? ' · paused' : ' · draining')));
+    if (lane.launcherBusy) notes.push(notice(name+' · The worker is monitoring activity. No new engine event for 15+ minutes.'));
     if (lane.checkLauncher) decisions.push(notice(name+' · Check launcher progress and capacity.'));
     if (lane.pendingVerification && !lane.job && !lane.attempt && !lane.hold && !lane.paused && !lane.draining)
       notes.push(notice(name+' · Project operator to verify and integrate the private landing.'));

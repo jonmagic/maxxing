@@ -170,16 +170,14 @@ export async function collectPortfolio(root: string) {
       ['inspect-TimeoutExpired','inspect-CalledProcessError'].includes(rawStage) ? 'status-unavailable' :
       discovery && rawStage === 'discover' ? 'plan' : rawStage;
     const worker = fixed(stage, ['operator-owned','bootstrap-pending','provider-cooldown','planner-cooldown','plan','recover','dispatch','rest',
-      'empty-pass-limit','escalations-pending','startup-wait','socket-wait','decision','inspect-recovery','inspect-evidence','inspect-interruption','changed-base',
+      'empty-pass-limit','escalations-pending','startup-wait','socket-wait','decision','probe','inspect-startup','inspect-startup-limit','inspect-recovery','inspect-evidence','inspect-interruption','changed-base',
       'changed-inputs','inspect-status','inspect-attempt','await-review','retry-wait','PROVIDER-HOLD','no-ready-goal',
       'registry-unavailable','status-unavailable']) ??
       (typeof stage==='string' && stage.startsWith('inspect-') ? 'inspect-status' : null);
-    // Discovery enrollment survives a finite batch whose stage is a list of goal IDs.
-    const autonomous = discovery || (online && supervised &&
-      !!worker && ['plan','dispatch','recover','rest','planner-cooldown','decision','retry-wait','provider-cooldown',
-        'empty-pass-limit','escalations-pending','startup-wait','socket-wait'].includes(worker));
+    // Enrollment persists while the worker is cooling down or stopped for inspection.
+    const autonomous = discovery || (online && supervised);
     const capacity = stage && !['WORKER-HOLD','PAUSE','paused.json','drain.json'].includes(stage) &&
-      (!worker || ['plan','recover','dispatch'].includes(worker)) && admissionLimit !== null &&
+      (!worker || ['plan','recover','dispatch','probe'].includes(worker)) && admissionLimit !== null &&
       (admissionLimit <= active.length || admissionLimit <= (dispatch.selected?.length ?? 0)) ? limiting : null;
     const wake = dispatch.maxxingWake;
     const wakeAt = worker && project === 'maxxing' && wake?.scope === project && wake.reason === worker &&
@@ -212,8 +210,12 @@ export async function collectPortfolio(root: string) {
     // queue and previous launches, and never infer permission to stop a process.
     const started = slot?.kind === 'live' && typeof slot.ticket === 'string'
       ? starts.get(project + '/' + slot.ticket) : undefined;
-    const checkLauncher = !!started && !attempt &&
+    const noRecentEvent = !!started && !attempt &&
       observed - Math.max(started, ...run.engine.events.map(e => e.ts)) >= 15 * 60_000;
+    // A live watchdog can attest to activity, never to useful progress.
+    const quiet = slot?.progress?.quietSeconds;
+    const launcherBusy = noRecentEvent && slot?.progress?.observed === true && Number.isFinite(quiet) && quiet >= 0 && quiet < 60;
+    const checkLauncher = noRecentEvent && !launcherBusy;
     // The engine can still run below-budget failures. Keep the failure history
     // while showing whether the worker can actually launch the queue.
     const runnable = run.goals.filter(g => g.state==='ready' || g.state==='failed');
@@ -223,7 +225,7 @@ export async function collectPortfolio(root: string) {
     const [latest, deferred] = run.engine.events;
     const budgetUntil = latest?.kind === 'plan.skipped' && latest.category === 'budget-exhausted' &&
       deferred?.kind === 'goal.deferred' && deferred.retryAt && deferred.retryAt > observed ? deferred.retryAt : null;
-    return { ...common, budgetUntil, pendingVerification, checkLauncher, attribution, error: false as const, hold, paused, draining: !!run.engine.draining, engine: run.engine.state,
+    return { ...common, budgetUntil, pendingVerification, checkLauncher, launcherBusy, attribution, error: false as const, hold, paused, draining: !!run.engine.draining, engine: run.engine.state,
       attempt: attempt && { live: attempt.live && !!attempt.updatedAt && observed >= attempt.updatedAt && observed - attempt.updatedAt < 35000,
         baseline: attempt.phase === 'health-checking' && !run.engine.events.some(e => e.attemptId === attempt.attemptId && e.kind === 'review.finished' && e.outcome === 'approved'), goal: slug(attempt.goalId), since: attempt.startedAt,
         phase: fixed(attempt.phase, ['decision-recorded','building','checking','reviewing','health-checking','health','landing','planning','repairing','preparing','awaiting-approval','rolling-back']) },
