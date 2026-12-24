@@ -108,7 +108,7 @@ async function scenario(live: boolean): Promise<void> {
     const changedGroup = /changed file: .*\/refs\/heads\/main$/;
     for (const [extra, error] of [['', null], ['private.txt', denied], ['outside.txt', denied], ['', fail], ['', changedGroup]] as const) {
       const edits = (extra ? [path, extra] : [path]).map(path => ({ path, content }));
-      let scratch = '', diffed = false;
+      let opened = '', scratch = '', diffed = false;
       const result = stageTargetWith(store, settings, edits, {
         create() {
           scratch = join(dir, 'index-');
@@ -122,9 +122,10 @@ async function scenario(live: boolean): Promise<void> {
         },
       }, {
         ...git,
+        openSync(path, flags, mode) { opened = path; return git.openSync(path, flags, mode); },
         fstat(fd) {
           const stat = git.fstat(fd);
-          return error === changedGroup ? { ...stat, gid: stat.gid + 1n } : stat;
+          return error === changedGroup && opened === join(store, ref) ? { ...stat, gid: stat.gid + 1n } : stat;
         },
         async runCommand(argv, options) {
           if (error === fail && argv.includes('write-tree')) throw fail;

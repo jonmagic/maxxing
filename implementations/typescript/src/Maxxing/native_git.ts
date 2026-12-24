@@ -110,17 +110,14 @@ function chargeBytes(budget: ObjectBudget, count: number): void {
   budget.remaining -= count;
 }
 
-async function treeEntries(root: string, read: (id: string) => Promise<Buffer>, budget: ObjectBudget = { remaining: aggregate }, source = true): Promise<Map<string, Entry>> {
+async function treeEntries(root: string, git: ReadGit, budget: ObjectBudget = { remaining: aggregate }, source = true): Promise<Map<string, Entry>> {
   const paths = new Map<string, Entry>();
   const spellings = new Set<string>();
-  let trees = 0;
+  let trees = 1;
   let pathBytes = 0;
-  async function visit(id: string, directory: string, baseBytes: number, depth: number): Promise<void> {
-    check(depth <= 64 && ++trees <= 4096, 'tree traversal limit');
-    const bytes = await read(oid(id));
-    check(bytes.length < cap, 'tree byte limit');
-    chargeBytes(budget, bytes.length);
-    authenticate('tree', id, bytes);
+  type Directory = { id: string; directory: string; baseBytes: number };
+  let pending: Directory[] = [{ id: oid(root), directory: '', baseBytes: 0 }];
+  function visit(bytes: Buffer, { directory, baseBytes }: Directory, depth: number): void {
     let previous: Buffer | undefined;
     for (let start = 0; start < bytes.length;) {
       check(depth < 64 && paths.size < 50000, 'tree entry limit');
@@ -146,11 +143,24 @@ async function treeEntries(root: string, read: (id: string) => Promise<Buffer>, 
       const child = oid(bytes.subarray(end + 1, end + 21).toString('hex'));
       paths.set(path, { mode, id: child });
       start = end + 21;
-      if (mode === '40000') await visit(child, path + '/', fullLength + 1, depth + 1);
+      if (mode === '40000') {
+        check(++trees <= 4096, 'tree traversal limit');
+        pending.push({ id: child, directory: path + '/', baseBytes: fullLength + 1 });
+      }
     }
   }
-  await visit(root, '', 0, 0);
-  return paths;
+  // Authenticate one depth at a time. Count every occurrence, even when
+  // several directories reference the same object.
+  for (let depth = 0; pending.length; depth++) {
+    const level = pending;
+    pending = [];
+    let index = 0;
+    await readObjects('tree', level.map(entry => entry.id), git, budget,
+      bytes => visit(bytes, level[index++], depth));
+  }
+  // Preserve Git's depth-first order for callers. Paths are printable ASCII.
+  const key = ([path, entry]: [string, Entry]) => entry.mode === '40000' ? path + '/' : path;
+  return new Map([...paths].sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
 }
 
 function capture(result: CommandResult, maximum: number, operation: string): Buffer {
@@ -163,11 +173,16 @@ type ReadGit = (args: readonly string[], stdin?: Buffer) => Promise<Buffer>;
 async function verifyTreeLeaves(entries: ReadonlyMap<string, Entry>, git: ReadGit, budget: ObjectBudget): Promise<void> {
   const unique = new Set<string>();
   for (const { mode, id } of entries.values()) if (mode !== '40000') unique.add(oid(id));
-  const ids = [...unique];
+  await readObjects('blob', [...unique], git, budget, () => {});
+}
+
+async function readObjects(kind: 'tree' | 'blob', ids: string[], git: ReadGit, budget: ObjectBudget,
+  accept: (bytes: Buffer) => void): Promise<void> {
   async function single(id: string) {
-    const blob = authenticate('blob', id, await git(['cat-file', 'blob', id]));
-    check(blob.length < cap, 'blob byte limit');
-    chargeBytes(budget, blob.length);
+    const body = await git(['cat-file', kind, id]);
+    check(body.length < cap, kind + ' byte limit');
+    chargeBytes(budget, body.length);
+    accept(authenticate(kind, id, body));
   }
   if (ids.length <= 2) {
     for (const id of ids) await single(id);
@@ -188,7 +203,7 @@ async function verifyTreeLeaves(entries: ReadonlyMap<string, Entry>, git: ReadGi
     for (const { id, header, size } of pending) {
       check(data.subarray(at, at + header.length).equals(header), 'invalid batch header');
       at += header.length;
-      authenticate('blob', id, data.subarray(at, at + size));
+      accept(authenticate(kind, id, data.subarray(at, at + size)));
       at += size;
       check(data[at++] === 10, 'invalid batch delimiter');
     }
@@ -199,7 +214,7 @@ async function verifyTreeLeaves(entries: ReadonlyMap<string, Entry>, git: ReadGi
   let offset = 0;
   for (const id of ids) {
     const end = sizes.indexOf(10, offset);
-    const prefix = id + ' blob ';
+    const prefix = id + ' ' + kind + ' ';
     check(end > offset + prefix.length && end - offset <= prefix.length + String(cap).length, 'invalid batch size response');
     const header = sizes.subarray(offset, end + 1);
     const size = Number(header.toString('latin1', prefix.length, header.length - 1));
@@ -208,7 +223,7 @@ async function verifyTreeLeaves(entries: ReadonlyMap<string, Entry>, git: ReadGi
     offset = end + 1;
     const framed = header.length + size + 1;
     if (bytes + framed >= cap) await flush();
-    // An individually legal blob may not fit together with its own header.
+    // An individually legal object may not fit together with its own header.
     if (framed >= cap) await single(id);
     else {
       chargeBytes(budget, size);
@@ -456,8 +471,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   async function verified(kind: 'commit' | 'blob', id: string, preflight = pinning): Promise<Buffer> {
     return authenticate(kind, id, await git(['cat-file', kind, oid(id)], undefined, undefined, preflight));
   }
-  const readTree = (id: string) => git(['cat-file', 'tree', id]);
-  const readEntries = (id: string, budget?: ObjectBudget) => treeEntries(id, readTree, budget, source);
+  const readEntries = (id: string, budget?: ObjectBudget) => treeEntries(id, git, budget, source);
   async function unchanged(snapshot: string): Promise<void> {
     if ((await gate()).snapshot !== snapshot) throw new EngineFailure('superseded', 'Native Git: repository changed during verified read');
   }
@@ -849,14 +863,33 @@ export async function validateGitFixture(): Promise<void> {
     assert.ok(object);
     return object;
   };
+  const readSingle: ReadGit = args => read(args[2]);
+  const wide = Buffer.concat(['a', 'b', 'c'].map(name => record('40000', name, childId)));
+  const wideId = digest('tree', wide);
+  const header = Buffer.from(childId + ' tree ' + child.length + '\n');
+  const batch = Buffer.concat([header, child, Buffer.from('\n')]);
+  const treeCommands: string[] = [];
+  const readWide: ReadGit = async (args, input) => {
+    treeCommands.push(args[1]);
+    if (args[1] === 'tree') { assert.equal(args[2], wideId); return wide; }
+    assert.equal(input?.toString(), (childId + '\n').repeat(3));
+    return Buffer.concat(Array(3).fill(args[1] === '--batch-check' ? header : batch));
+  };
+  const wideBudget = { remaining: wide.length + 3 * child.length };
+  const breadth = await treeEntries(wideId, readWide, wideBudget);
+  assert.deepEqual([...breadth.keys()], ['a', 'a/adapter.ts', 'b', 'b/adapter.ts', 'c', 'c/adapter.ts']);
+  assert.equal(wideBudget.remaining, 0);
+  assert.deepEqual(treeCommands, ['tree', '--batch-check', '--batch']);
+  await assert.rejects(treeEntries(wideId, readWide, { remaining: wide.length + 3 * child.length - 1 }), /object-byte budget/);
+  batch[header.length] ^= 1;
+  await assert.rejects(treeEntries(wideId, readWide), /tree object hash mismatch/);
   const objectBytes = root.length + child.length + blob.length + linkTarget.length;
   const exactBudget = { remaining: objectBytes };
-  const entries = await treeEntries(rootId, read, exactBudget);
+  const entries = await treeEntries(rootId, readSingle, exactBudget);
   assert.deepEqual([...entries], [
     ['alias', { mode: '120000', id: linkId }], ['nested', { mode: '40000', id: childId }],
     ['nested/adapter.ts', { mode: '100755', id }],
   ]);
-  const readSingle: ReadGit = args => read(args[2]);
   await verifyTreeLeaves(entries, readSingle, exactBudget);
   assert.equal(exactBudget.remaining, 0);
   // A large snapshot uses one size query and bounded batches, even with
@@ -897,13 +930,13 @@ export async function validateGitFixture(): Promise<void> {
   await assert.rejects(verifyBatch(sizes, forged), /blob object hash mismatch/);
   await assert.rejects(verifyTreeLeaves(entries, args => args[2] === linkId ? Promise.resolve(blob) : readSingle(args), { remaining: aggregate }), /blob object hash mismatch/);
   const shortBudget = { remaining: objectBytes - 1 };
-  const shortEntries = await treeEntries(rootId, read, shortBudget);
+  const shortEntries = await treeEntries(rootId, readSingle, shortBudget);
   await assert.rejects(verifyTreeLeaves(shortEntries, readSingle, shortBudget), /object-byte budget/);
   const wrongLeaf = new Map([['mislabelled.ts', { mode: '100644', id: childId }]] as const);
   await assert.rejects(verifyTreeLeaves(wrongLeaf, async () => child, { remaining: aggregate }), /blob object hash mismatch/);
   await assert.rejects(treeEntries(rootId, async () => child), /tree object hash mismatch/);
   objects.set(childId, record('100755', 'other.ts', id));
-  await assert.rejects(treeEntries(rootId, read), /tree object hash mismatch/);
+  await assert.rejects(treeEntries(rootId, readSingle), /tree object hash mismatch/);
   objects.set(childId, child);
   const aliases = Buffer.concat([record('100755', 'e\u0301.ts', id), record('100755', '\u00e9.ts', id)]);
   for (const [malformed, error] of [
@@ -924,11 +957,11 @@ export async function validateGitFixture(): Promise<void> {
     objects.set(scopedId, tree);
     return scopedId;
   }
-  await assert.rejects(treeEntries(scopedTree(aliases, scope), read), /non-ASCII/);
+  await assert.rejects(treeEntries(scopedTree(aliases, scope), readSingle), /non-ASCII/);
   for (const { language, components } of sourceRoots) {
     for (const name of ['AGENTS.md', language === 'typescript' ? 'adapter.ts' : 'adapter.go']) {
       const scopedId = scopedTree(record('120000', name, linkId), components);
-      await assert.rejects(treeEntries(scopedId, read), new RegExp(`invalid ${language} source entry`));
+      await assert.rejects(treeEntries(scopedId, readSingle), new RegExp(`invalid ${language} source entry`));
     }
   }
   const expected = { 'Goal-Id': 'g', 'Ambition-Id': 'a', 'Contract-Hash': 'b'.repeat(64) };
