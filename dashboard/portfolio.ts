@@ -144,6 +144,12 @@ export async function collectPortfolio(root: string) {
   const time = Date.now();
   const workerAt = stamp(dispatch.at);
   const online = !!workerAt && time >= workerAt && time - workerAt < 90000 && alive(dispatch.pid);
+  const measured = online ? dispatch.admission?.capacity : undefined;
+  const single = await present(join(root,'SINGLE-SLOT'));
+  const admissionLimit = Number.isInteger(measured) && measured >= 0 && measured <= maxLive
+    ? Math.min(measured, single ? 1 : maxLive) : null;
+  const limiting = admissionLimit === null || admissionLimit === maxLive ? null :
+    single && admissionLimit === 1 ? 'single-slot' : fixed(dispatch.admission.reason,['memory','cpu','load','swap','disk','thermal']);
   const active = slots.filter(s => projects.includes(s.project) && (s.kind === 'local' || s.kind === 'live')
     && typeof s.at === 'number' && time >= s.at * 1000 && time - s.at * 1000 < 35000 && alive(s.owner) && alive(s.pid));
   const lanes = await Promise.all(entries.map(async ({slug: project, name}) => {
@@ -173,7 +179,8 @@ export async function collectPortfolio(root: string) {
       !!worker && ['plan','dispatch','recover','rest','planner-cooldown','decision','retry-wait','provider-cooldown',
         'empty-pass-limit','escalations-pending','startup-wait','socket-wait'].includes(worker));
     const capacity = stage && !['WORKER-HOLD','PAUSE','paused.json','drain.json'].includes(stage) &&
-      (!worker || ['plan','recover','dispatch'].includes(worker)) && dispatch.admission?.capacity===0 ? fixed(dispatch.admission.reason,['memory','cpu','load','swap','disk','thermal']) : null;
+      (!worker || ['plan','recover','dispatch'].includes(worker)) && admissionLimit !== null &&
+      (admissionLimit <= active.length || admissionLimit <= (dispatch.selected?.length ?? 0)) ? limiting : null;
     const wake = dispatch.maxxingWake;
     const wakeAt = worker && project === 'maxxing' && wake?.scope === project && wake.reason === worker &&
       wake.kind === 'timer' && Number.isSafeInteger(wake.at) && wake.at > time && wake.at <= time + 86400000 ? wake.at as number : null;
@@ -236,6 +243,6 @@ export async function collectPortfolio(root: string) {
   }));
   const photo = await signal(join(root,'dispatch/photos.json'));
   const photos = projects.includes('japan') && stamp(photo.at) ? { at:stamp(photo.at), local:photo.local===true, shared:photo.shared===true, state:fixed(photo.state,['checked','permission','unavailable','timeout','hold','changed-inputs']) } : null;
-  return { time, online, workerAt, maxLive, visits, lanes, photos, queueSize: queue.length };
+  return { time, online, workerAt, maxLive, admissionLimit, visits, lanes, photos, queueSize: queue.length };
 }
 export type Portfolio = Awaited<ReturnType<typeof collectPortfolio>>;

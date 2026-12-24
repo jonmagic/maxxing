@@ -1795,6 +1795,15 @@ test('portfolio: separate live work, queue, holds and completed visit signals wi
       assert.equal(lane.worker, null);
       assert.ok(!lane.error);
     }
+    for (const [capacity, reason, limit, label] of [[0,'cpu',0,'cpu'],[1,'thermal',1,'thermal'],
+      [0,privateText,0,null],[8,'disk',null,null],[-1,'load',null,null]] as const) {
+      writeFileSync(join(f.root,'dispatch/status.json'), JSON.stringify({pid:process.pid,at:new Date().toISOString(),
+        maxLive:5, projects:{maxxing:'discover'}, enrolled:['maxxing'],selected:['demo'],admission:{capacity,reason}}));
+      const result = await collectPortfolio(f.root);
+      assert.equal(result.admissionLimit,limit);
+      assert.equal(result.lanes[0].capacity,label);
+      assert.ok(!JSON.stringify(result).includes(privateText));
+    }
     const supervisedGoals = join(dir,'supervised/steering/.maxxing/goals');
     mkdirSync(supervisedGoals, { recursive: true });
     writeFileSync(join(supervisedGoals,'live.md'),'---\ntitle: Live goal\npaths: [live.ts]\nchecks: ["true"]\n---\nLive.\n');
@@ -1941,6 +1950,9 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   const row = elements.get('lanes')!.children[0];
   assert.equal(row.className,'lane wait');
   assert.match(text(row),/Selected/);
+  stream.emit('snapshot',{...data,admissionLimit:0,lanes:[{...lane,selected:false,worker:'plan',capacity:'cpu'}],time:++now.time});
+  assert.match(text(row),/CPU load is high · automatic recheck/);
+  assert.match(text(elements.get('hub')!),/0\/5 live · limit 0/);
   const stations = () => row.children[0].children[1].children.filter(n => n.className.startsWith('station'));
   const hot = () => stations().filter(n => n.className.includes('hot')).map(n => text(n).trim());
   assert.deepEqual(stations().map(n => text(n).trim()), ['Plan','Build','Check','Review','Health','Land']);

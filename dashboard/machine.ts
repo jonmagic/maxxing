@@ -84,8 +84,13 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
   if (lane.worker === 'rest' || lane.worker === 'empty-pass-limit') return ['wait','Plan','Resting','Waiting for a new goal, revision or direction'];
   if (lane.worker === 'escalations-pending') return ['stop',null,'Recovery stopped','Resolve parked work before planning'];
   if (lane.worker === 'startup-wait' || lane.worker === 'socket-wait') return ['wait',null,'Launch deferred',wake];
-  if (lane.worker === 'plan') return ['wait','Plan','Discovery ready',lane.capacity ?? 'Waiting for capacity'];
-  if (lane.worker === 'recover') return ['wait',null,'Recovery ready',lane.capacity ?? 'Bounded retry'];
+  const resource = lane.capacity && ({
+    cpu:'CPU load is high', load:'System load is high', memory:'Memory pressure', swap:'Swap use is high',
+    disk:'Low disk space', thermal:'Thermal limit', 'single-slot':'Single-slot mode',
+  } as Record<string,string>)[lane.capacity];
+  const capacityWait = resource && resource + ' · automatic recheck';
+  if (lane.worker === 'plan') return ['wait',null,'Discovery ready',capacityWait ?? 'Waiting for capacity'];
+  if (lane.worker === 'recover') return ['wait',null,'Recovery ready',capacityWait ?? 'Bounded retry'];
   if (lane.pendingVerification) return ['wait',null,'Verify landing','Private change awaiting integration checks'];
   if (lane.worker === 'bootstrap-pending') return ['wait',null,'Setup pending','Waiting for verified project handoff'];
   if (lane.worker === 'decision') return ['stop','Plan','Decision needed','Review held proposal'];
@@ -94,7 +99,7 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
   if (decision) return ['stop','Review','Approval needed',decision.goal ?? 'Review candidate'];
   if (lane.attention.length && !lane.ready) return ['wait',null,'Parked',lane.attention[0].goal ?? 'No ready goals'];
   if (lane.parked?.length && !lane.ready) return ['',null,'Idle',lane.parked.length+' parked · no ready goals'];
-  if (lane.ready && lane.capacity) return ['wait',null,'Waiting for capacity',lane.capacity!];
+  if (lane.ready && capacityWait) return ['wait',null,'Waiting for capacity',capacityWait];
   if (lane.ready) return ['wait',null,'Ready',lane.next ?? 'Waiting for dispatch'];
   return ['',null,'Idle',lane.worker === 'operator-owned' ? 'Operator managed' : readyForIdeas(lane) ? 'Ready for new ideas' : 'No ready goals'];
 }
@@ -258,7 +263,8 @@ motionState(true);
 function render(data: Portfolio, now: number) {
   const running = data.lanes.filter(l => describe(l)[0] === 'run').length;
   const engines = data.lanes.filter(l => describe(l)[0] === 'run' && l.job !== 'local').length;
-  const load = running > engines ? 'Exclusive local work' : engines+'/'+data.maxLive+' live';
+  const limit = data.admissionLimit != null && data.admissionLimit < data.maxLive ? ' · limit '+data.admissionLimit : '';
+  const load = running > engines ? 'Exclusive local work' : engines+'/'+data.maxLive+' live'+limit;
   const v = data.visits;
   const open = Object.values(v.pending).reduce((a,b)=>a+b,0);
   const visiting = v.started && v.started > (v.finished ?? 0);
