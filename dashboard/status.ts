@@ -6,6 +6,7 @@ import { homedir, hostname, loadavg } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { kebabCase, parseMarkdownGoal } from '../implementations/typescript/src/Maxxing/native_markdown_goals.ts';
+import { parseApprovalRecord, parseRetryRequest, parseDismissRecord } from '../implementations/typescript/src/Maxxing/native_actions.ts';
 import { jsonContractHashes } from '../implementations/typescript/src/Maxxing/native_status.ts';
 
 export type GoalState = 'landed' | 'ready' | 'waiting' | 'failed' | 'parked' | 'dismissed' | 'awaiting-approval' | 'running' | 'escalated';
@@ -50,7 +51,7 @@ export type Escalation = {
 export type PendingApproval = { goalId: string; attemptId: string; commit: string; requestedAt: number };
 export type NeedsYou = {
   target: string; goalId: string; title: string; kind: 'escalation' | 'parked' | 'approval'; category: string;
-  reason: string; updatedAt: number | null; attempts: number; approval: { attemptId: string; commit: string } | null;
+  reason: string; updatedAt: number | null; attempts: number; blocksWork?: boolean; approval: { attemptId: string; commit: string } | null;
 };
 export type Engine = {
   state: EngineState;
@@ -274,7 +275,7 @@ export async function readBounded(path: string, cap: number, optional: boolean):
   try {
     const meta = await file.stat();
     if (!meta.isFile() || meta.size > cap) throw new Error('Invalid dashboard input');
-    const { bytesRead, buffer } = await file.read(Buffer.alloc(cap + 1), 0, cap + 1, 0);
+    const { bytesRead, buffer } = await file.read(Buffer.alloc(meta.size + 1), 0, meta.size + 1, 0);
     if (bytesRead !== meta.size) throw new Error('Dashboard input changed while reading');
     return buffer.toString('utf8', 0, bytesRead);
   } finally {
@@ -1291,8 +1292,8 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
       reason: !landed && failedRuns > 0 ? tidy(failureCategory(failure.reason)) : null,
       revised: revised.has(id), dismissed, retryRequested,
       state: landed ? 'landed' : dismissed ? 'dismissed' : awaiting ? 'awaiting-approval'
-        : !retryRequested && files.escalations.some(item => item.goalId === id) ? 'escalated'
         : files.active?.live && files.active.goalId === id ? 'running'
+        : !retryRequested && files.escalations.some(item => item.goalId === id) ? 'escalated'
         : failedRuns >= limit && !retryRequested ? 'parked' : blocked ? 'waiting' : failedRuns > 0 && !retryRequested ? 'failed' : 'ready' };
   });
 
@@ -1300,7 +1301,7 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
   const open = (goalId: string) => titles.get(goalId)?.state !== 'landed' && !files.dismissed.has(goalId) && !files.retry.has(goalId);
   const needsYou: NeedsYou[] = [];
   for (const escalation of files.escalations) {
-    if (!open(escalation.goalId)) continue;
+    if (!open(escalation.goalId) || titles.get(escalation.goalId)?.state === 'running') continue;
     needsYou.push({ target: id, goalId: escalation.goalId, title: titles.get(escalation.goalId)?.title ?? escalation.goalId,
       kind: 'escalation', category: escalation.category, reason: escalation.reason, updatedAt: escalation.updatedAt,
       attempts: escalation.attempts.length, approval: null });
@@ -1310,19 +1311,37 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
     needsYou.push({ target: id, goalId: goal.id, title: goal.title, kind: 'parked', category: 'parked', reason: goal.reason ?? '',
       updatedAt: null, attempts: goal.failures, approval: null });
   }
-  const approvals = [...pending.values()].filter(approval => !files.approvals.has(approval.goalId) && !files.dismissed.has(approval.goalId) && titles.get(approval.goalId)?.state !== 'landed');
+  const approvals = [...pending.values()].filter(approval => {
+    const decision = files.approvals.get(approval.goalId);
+    const answered = decision?.expectedAttemptId === approval.attemptId && decision.expectedCommit === approval.commit;
+    return !answered && !files.dismissed.has(approval.goalId) && titles.get(approval.goalId)?.state !== 'landed';
+  });
   for (const approval of approvals) {
     needsYou.push({ target: id, goalId: approval.goalId, title: titles.get(approval.goalId)?.title ?? approval.goalId,
       kind: 'approval', category: 'approval', reason: 'Waiting for your decision on a verified candidate.',
       updatedAt: approval.requestedAt, attempts: 0, approval: { attemptId: approval.attemptId, commit: approval.commit } });
   }
+  const dependencies = new Set(loaded.flatMap(({goal}, index) =>
+    goals[index].state === 'waiting' && Array.isArray(goal.dependsOn) ? goal.dependsOn : []));
+  for (const item of needsYou) {
+    if (item.kind !== 'approval' && dependencies.has(item.goalId)) item.blocksWork = true;
+  }
+  // Preserve decisions even when many older goals are parked.
+  needsYou.sort((a,b)=> Number(b.kind==='approval')-Number(a.kind==='approval'));
   needsYou.splice(listCap);
 
   const now = Date.now();
   const ready = goals.filter(goal => goal.state === 'ready' && !goal.dismissed).length;
+  const active = files.active;
+  const request = active && pending.get(active.goalId);
+  const answered = request && request.attemptId === active.attemptId &&
+    files.approvals.get(request.goalId)?.expectedAttemptId === request.attemptId &&
+    files.approvals.get(request.goalId)?.expectedCommit === request.commit;
   const engine: Engine = {
     state: engineState(files.active, files.paused !== null, files.draining !== null, files.providers, needsYou.length, ready, now),
-    paused: files.paused, draining: files.draining, active: files.active, providers: files.providers,
+    paused: files.paused, draining: files.draining,
+    active: answered && active?.phase === 'awaiting-approval' ? {...active,phase:'decision-recorded'} : active,
+    providers: files.providers,
     events: events.slice(-feedEvents).reverse(),
   };
   const landed = goals.filter(goal => goal.state === 'landed').length;
@@ -1349,11 +1368,22 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
   };
 }
 
+// T3 and the worker share the native action format. A filename alone cannot resolve an alert.
+async function actions<T>(directory: string, parse: (value: unknown, id: string) => T) {
+  const entries = new Map<string,T>();
+  await Promise.all((await listJson(directory)).map(async id => {
+    const value = await soft(join(directory, id + '.json'));
+    try { entries.set(id, parse(value, id)); } catch { /* Malformed or already consumed. */ }
+  }));
+  return entries;
+}
+
 async function readFiles(state: string) {
   const [active, pausedFile, drainFile, health, events, escalationIds, dismissed, retry, approvals] = await Promise.all([
     soft(join(state, 'active-attempt.json')), soft(join(state, 'paused.json')), soft(join(state, 'drain.json')),
     soft(join(state, 'provider-health.json')), readEventWindow(state), listJson(join(state, 'escalations')),
-    listJson(join(state, 'dismissed')), listJson(join(state, 'retry-requests')), listJson(join(state, 'approvals')),
+    actions(join(state, 'dismissed'), parseDismissRecord), actions(join(state, 'retry-requests'), parseRetryRequest),
+    actions(join(state, 'approvals'), parseApprovalRecord),
   ]);
   const escalations = (await Promise.all(escalationIds.slice(0, 20).map(async goalId =>
     readEscalation(goalId, await soft(join(state, 'escalations', `${goalId}.json`))))))
@@ -1363,7 +1393,7 @@ async function readFiles(state: string) {
   return {
     active: active === undefined ? null : readActive(active), paused, draining, providers: readProviders(health), events: events.events,
     eventsTruncated: events.truncated, escalations,
-    dismissed: new Set(dismissed), retry: new Set(retry), approvals: new Set(approvals),
+    dismissed, retry, approvals,
   };
 }
 

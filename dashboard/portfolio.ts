@@ -5,8 +5,10 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseJson } from '../implementations/typescript/src/Maxxing/native_contracts.ts';
+import { ownership } from './ownership.ts';
 import { alive, readBounded, readTail, runStatus } from './status.ts';
 
+const maxProjects = 32;
 const reserved = new Set(['dispatch','waiting','supervision','feedback','conversation','constructor','prototype']);
 type Project = { slug: string; name: string };
 
@@ -25,7 +27,7 @@ async function registry(root: string): Promise<Project[]> {
     const { bytesRead, buffer } = await file.read(Buffer.alloc(cap + 1), 0, cap + 1, 0);
     if (bytesRead !== info.size) throw new Error('Registry changed during read');
     const items = parseJson(buffer.toString('utf8', 0, bytesRead));
-    if (!Array.isArray(items) || items.length > 32) throw new Error('Invalid registry');
+    if (!Array.isArray(items) || items.length > maxProjects) throw new Error('Invalid registry');
     const seen = new Set<string>();
     return items.map(item => {
       const { slug, name } = item ?? {};
@@ -107,30 +109,36 @@ async function supervision(root: string, projects: string[]) {
   return summary;
 }
 
-async function waiting(root: string, projects: string[]) {
+async function admissions(root: string, projects: string[]) {
   const dir = join(root, 'waiting');
-  if (!await directory(dir)) return [];
-  const files = (await readdir(dir)).filter(n => /^\d+-[0-9a-f]{32}$/.test(n)).sort().slice(0, 32);
+  const files = (await directory(dir) ? await readdir(dir) : []).filter(n => /^\d+-[0-9a-f]{32}$/.test(n)).sort().slice(0, 32);
   const { lines } = await readTail(join(root, 'admissions.jsonl'));
+  const starts = new Map<string, number>();
   const byTicket = new Map<string, { project: string; kind: string }>();
   for (const line of lines) {
     try {
       const row = JSON.parse(line);
+      if (row.event === 'start' && row.kind === 'live' && projects.includes(row.project) &&
+          typeof row.ticket === 'string' && stamp(row.at)) starts.set(row.project + '/' + row.ticket, stamp(row.at)!);
       if (row.event === 'queued' && projects.includes(row.project) && ['live','local'].includes(row.kind)) {
         byTicket.set(row.ticket, { project: row.project, kind: row.kind });
       }
     } catch { /* An incomplete tail is not a claim. */ }
   }
-  return files.map(n => byTicket.get(n.split('-')[1]));
+  return { starts, queue: files.map(n => byTicket.get(n.split('-')[1])) };
 }
 
 export async function collectPortfolio(root: string) {
   if (!await directory(root)) throw new Error('Portfolio unavailable');
   const entries = await registry(root).catch(() => { throw new Error('Portfolio unavailable'); });
   const projects = entries.map(item => item.slug);
-  const [dispatch, visits, queue, slots, stopped, threads] = await Promise.all([
-    directory(join(root,'dispatch')).then(ok => ok ? signal(join(root,'dispatch/status.json')) : {}),
-    supervision(root, projects), waiting(root, projects), Promise.all([1,2,3].map(n => signal(join(root, 'slot-' + n + '.json')))),
+  const dispatch = await directory(join(root,'dispatch')) ? await signal(join(root,'dispatch/status.json')) : {};
+  // Older workers supported three slots and did not publish their limit.
+  const maxLive = Number.isInteger(dispatch.maxLive) && dispatch.maxLive > 0 && dispatch.maxLive <= maxProjects
+    ? dispatch.maxLive : 3;
+  const [visits, { queue, starts }, slots, stopped, threads] = await Promise.all([
+    supervision(root, projects), admissions(root, projects),
+    Promise.all(Array.from({length:maxLive}, (_,i) => signal(join(root, 'slot-' + (i+1) + '.json')))),
     present(join(root,'PAUSE')), signal(join(root,'viewer-threads.json')),
   ]);
   const time = Date.now();
@@ -142,45 +150,92 @@ export async function collectPortfolio(root: string) {
     const base = join(root, project);
     const state = join(base, 'state');
     const store = join(base, 'target.git');
-    const manifest = join(base, 'steering/.maxxing/goals');
+    // Dispatch reads the supervised steering tree after the MAXXING handoff.
+    const supervised = project === 'maxxing' && Array.isArray(dispatch.supervised) && dispatch.supervised.includes(project);
+    const campaign = supervised ? join(base, 'supervised') : base;
+    const manifest = join(campaign, 'steering/.maxxing/goals');
     const slot = active.find(s => s.project === project);
     const tickets = queue.flatMap((t,i) => t?.project === project ? [{ kind:t.kind, position:i+1 }] : []);
-    const worker = online ? fixed(dispatch.projects?.[project], ['operator-owned','provider-cooldown','changed-base',
-      'changed-inputs','inspect-status','inspect-attempt','await-review','retry-wait','PROVIDER-HOLD','no-ready-goal']) : null;
-    const common = { project, name, worker, thread: viewerThread(threads[project]),
+    const enrolled = online && Array.isArray(dispatch.enrolled) && dispatch.enrolled.includes(project);
+    const registration = enrolled ? await signal(join(root, 'dispatch', project + '.json')) : {};
+    const discovery = typeof registration.discovery === 'string' && /^[a-f0-9]{64}$/.test(registration.discovery);
+    const rawStage = online ? dispatch.projects?.[project] : null;
+    const stage = online && dispatch.projects?.portfolio === 'inspect-registry' ? 'registry-unavailable' :
+      ['inspect-TimeoutExpired','inspect-CalledProcessError'].includes(rawStage) ? 'status-unavailable' :
+      discovery && rawStage === 'discover' ? 'plan' : rawStage;
+    const worker = fixed(stage, ['operator-owned','bootstrap-pending','provider-cooldown','planner-cooldown','plan','recover','dispatch','rest',
+      'empty-pass-limit','escalations-pending','startup-wait','socket-wait','decision','inspect-recovery','inspect-evidence','inspect-interruption','changed-base',
+      'changed-inputs','inspect-status','inspect-attempt','await-review','retry-wait','PROVIDER-HOLD','no-ready-goal',
+      'registry-unavailable','status-unavailable']) ??
+      (typeof stage==='string' && stage.startsWith('inspect-') ? 'inspect-status' : null);
+    // Discovery enrollment survives a finite batch whose stage is a list of goal IDs.
+    const autonomous = discovery || (online && supervised &&
+      !!worker && ['plan','dispatch','recover','rest','planner-cooldown','decision','retry-wait','provider-cooldown',
+        'empty-pass-limit','escalations-pending','startup-wait','socket-wait'].includes(worker));
+    const capacity = stage && !['WORKER-HOLD','PAUSE','paused.json','drain.json'].includes(stage) &&
+      (!worker || ['plan','recover','dispatch'].includes(worker)) && dispatch.admission?.capacity===0 ? fixed(dispatch.admission.reason,['memory','cpu','load','swap','disk','thermal']) : null;
+    const wake = dispatch.maxxingWake;
+    const wakeAt = worker && project === 'maxxing' && wake?.scope === project && wake.reason === worker &&
+      wake.kind === 'timer' && Number.isSafeInteger(wake.at) && wake.at > time && wake.at <= time + 86400000 ? wake.at as number : null;
+    const common = { project, name, worker, wakeAt, autonomous, enrolled, capacity, handoff:dispatch.handoff===project, thread: viewerThread(threads[project]),
       tools: slot ? await processLabels(slot.pid) : [], tickets, queued: tickets[0]?.position ?? null,
       selected: online && Array.isArray(dispatch.selected) && dispatch.selected.includes(project),
       job: fixed(slot?.kind, ['local','live']), throttled: slot?.throttled === true };
-    for (const path of [base, state, store, join(base,'steering'), join(base,'steering/.maxxing'), manifest]) {
+    for (const path of [base, state, store, ...(supervised ? [campaign] : []), join(campaign,'steering'), join(campaign,'steering/.maxxing'), manifest]) {
       if (!await directory(path)) return { ...common, error: true as const };
     }
-    const run = await runStatus({ store, state, manifest }, project);
+    const [run, attribution] = await Promise.all([runStatus({ store, state, manifest }, project),ownership(root,project,time)]);
     if (run.error) return { ...common, error: true as const };
     const attempt = run.engine.active;
     const hold = await present(join(base, 'WORKER-HOLD'));
     const paused = stopped || await present(join(base,'PAUSE')) || !!run.engine.paused;
     const last = run.landings[0];
     const observed = Date.now();
+    // A private landing that advances a finite enrollment still needs verification.
+    // Use the live ref. A missing or unsafe ref proves nothing about delivery.
+    const refs = join(store,'refs');
+    const finite = enrolled && !supervised && !discovery && typeof registration.base === 'string' &&
+      /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(registration.base);
+    const tip = finite && last && run.goals.length && run.stats.landed === run.goals.length &&
+      await directory(refs) && await directory(join(refs,'heads'))
+      ? (await readBounded(join(refs,'heads/main'), 66, true).catch(() => undefined))?.trim() : undefined;
+    const pendingVerification = !!tip && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tip) &&
+      tip !== registration.base && tip.startsWith(last.commit);
+    // A slot heartbeat does not establish progress. Ignore time in the admission
+    // queue and previous launches, and never infer permission to stop a process.
+    const started = slot?.kind === 'live' && typeof slot.ticket === 'string'
+      ? starts.get(project + '/' + slot.ticket) : undefined;
+    const checkLauncher = !!started && !attempt &&
+      observed - Math.max(started, ...run.engine.events.map(e => e.ts)) >= 15 * 60_000;
+    // The engine can still run below-budget failures. Keep the failure history
+    // while showing whether the worker can actually launch the queue.
+    const runnable = run.goals.filter(g => g.state==='ready' || g.state==='failed');
+    // Other launches must not resurface a parked goal. Only dependents make it a current blocker.
+    const parked = run.needsYou.filter(n => n.kind!=='approval' && !n.blocksWork);
+
     const [latest, deferred] = run.engine.events;
     const budgetUntil = latest?.kind === 'plan.skipped' && latest.category === 'budget-exhausted' &&
       deferred?.kind === 'goal.deferred' && deferred.retryAt && deferred.retryAt > observed ? deferred.retryAt : null;
-    return { ...common, budgetUntil, error: false as const, hold, paused, draining: !!run.engine.draining, engine: run.engine.state,
+    return { ...common, budgetUntil, pendingVerification, checkLauncher, attribution, error: false as const, hold, paused, draining: !!run.engine.draining, engine: run.engine.state,
       attempt: attempt && { live: attempt.live && !!attempt.updatedAt && observed >= attempt.updatedAt && observed - attempt.updatedAt < 35000,
         baseline: attempt.phase === 'health-checking' && !run.engine.events.some(e => e.attemptId === attempt.attemptId && e.kind === 'review.finished' && e.outcome === 'approved'), goal: slug(attempt.goalId), since: attempt.startedAt,
-        phase: fixed(attempt.phase, ['building','checking','reviewing','health-checking','health','landing','planning','repairing','preparing','awaiting-approval','rolling-back']) },
-      attention: run.needsYou.toSorted((a,b) => Number(b.kind === 'approval') - Number(a.kind === 'approval'))
+        phase: fixed(attempt.phase, ['decision-recorded','building','checking','reviewing','health-checking','health','landing','planning','repairing','preparing','awaiting-approval','rolling-back']) },
+      parked: parked.slice(0,4).map(n=>slug(n.goalId)),
+      attention: run.needsYou.filter(n=>!parked.includes(n)).toSorted((a,b) => Number(b.kind === 'approval') - Number(a.kind === 'approval'))
         .slice(0, 4).map(n => ({ kind: n.kind, goal: slug(n.goalId) })),
-      total: run.goals.length, landed: run.stats.landed, ready: run.goals.filter(g => g.state === 'ready').length,
-      next: slug(run.goals.find(g => g.state === 'ready')?.id),
+      total: run.goals.length, landed: run.stats.landed, ready: runnable.length,
+      next: slug(runnable[0]?.id),
       last: last ? { commit: last.commit, time: last.time, goal: slug(last.goal) } : null,
       events: run.engine.events.flatMap(e => {
         if (e.kind === 'plan.skipped' && e.category === 'budget-exhausted') return [];
         const kind = fixed(e.kind, ['goal.deferred','goal.landed','goal.escalated','attempt.started','attempt.failed','review.finished',
-          'check.finished','health.finished','approval.requested','engine.started','goal.queued','action.applied']);
+          'check.finished','health.finished','approval.requested','engine.started','goal.queued','action.applied','plan.finished','plan.failed','plan.skipped','proposal.admitted','proposal.held']);
         return kind ? [{ kind, ts: e.ts, goal: slug(e.goalId), outcome: fixed(e.outcome, ['rejected','approved','passed','failed']) }] : [];
       }).slice(0, 7),
     };
   }));
-  return { time, online, workerAt, visits, lanes, queueSize: queue.length };
+  const photo = await signal(join(root,'dispatch/photos.json'));
+  const photos = projects.includes('japan') && stamp(photo.at) ? { at:stamp(photo.at), local:photo.local===true, shared:photo.shared===true, state:fixed(photo.state,['checked','permission','unavailable','timeout','hold','changed-inputs']) } : null;
+  return { time, online, workerAt, maxLive, visits, lanes, photos, queueSize: queue.length };
 }
 export type Portfolio = Awaited<ReturnType<typeof collectPortfolio>>;

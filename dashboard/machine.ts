@@ -1,11 +1,17 @@
+import type { AttemptPhase } from '../implementations/typescript/src/Maxxing/native_events.ts';
 import type { Portfolio } from './portfolio.ts';
 
 type Lane = Portfolio['lanes'][number];
-const stages = ['Queue', 'Build', 'Check', 'Review', 'Health', 'Land', 'GitHub'];
-const phases: Record<string, number> = { planning: 0, preparing: 0, 'rolling-back': 5, building: 1, repairing: 1, checking: 2, reviewing: 3, 'health-checking': 4, health: 4, landing: 5 };
+const stages = ['Plan', 'Build', 'Check', 'Review', 'Health', 'Land'] as const;
+type Stage = typeof stages[number];
+const phases: Record<AttemptPhase | 'decision-recorded' | 'health' | 'repairing', Stage> = {
+  planning: 'Plan', preparing: 'Build', building: 'Build', repairing: 'Build', checking: 'Check',
+  reviewing: 'Review', 'awaiting-approval': 'Review', 'decision-recorded': 'Review',
+  'health-checking': 'Health', health: 'Health', landing: 'Land', 'rolling-back': 'Land',
+};
 const labels: Record<string,string> = { 'goal.deferred':'Build allowance exhausted', 'goal.landed':'Landed', 'goal.escalated':'Escalated', 'attempt.started':'Started',
   'attempt.failed':'Attempt failed', 'review.finished':'Review', 'check.finished':'Checks', 'health.finished':'Health',
-  'approval.requested':'Approval requested', 'engine.started':'Engine started', 'goal.queued':'Queued', 'action.applied':'Action applied' };
+  'approval.requested':'Approval requested', 'engine.started':'Engine started', 'goal.queued':'Queued','plan.finished':'Planning finished','plan.skipped':'Planning deferred','plan.failed':'Planning failed','proposal.admitted':'Commissioned','proposal.held':'Held', 'action.applied':'Action applied' };
 const byId = (id: string) => document.getElementById(id)!;
 const svgNS = 'http://www.w3.org/2000/svg';
 function el(tag: string, cls = '', text = '') {
@@ -29,8 +35,11 @@ function instrument(title: string, value: string, note: string, fraction: number
   if (title === 'Supervisor') {
     dial.append(svg('path',{d:'M30 17V30L39 35',stroke:color,'stroke-linecap':'round'}));
   } else {
-    dial.append(svg('use',{href:title === 'Worker' ? '#build' : '#review',x:17,y:17,width:26,height:26,
-      stroke:color,'stroke-width':1.6,class:moving ? 'rotor' : ''}));
+    // Rotate the dial's coordinate system, never the offset <use> instance.
+    const icon = svg('g',{class:moving ? 'rotor' : ''});
+    icon.append(svg('use',{href:title === 'Worker' ? '#build' : '#review',x:17,y:17,width:26,height:26,
+      stroke:color,'stroke-width':1.6}));
+    dial.append(icon);
   }
   const text = el('div');
   text.append(el('div','eyebrow',title),el('strong','',value),el('small','',note));
@@ -39,34 +48,55 @@ function instrument(title: string, value: string, note: string, fraction: number
 }
 
 function readyForIdeas(lane: Lane) {
-  return !lane.error && lane.total > 0 && lane.total === lane.landed && !lane.attempt && !lane.job &&
+  return !lane.autonomous && !lane.error && !lane.pendingVerification && lane.total > 0 && lane.total === lane.landed && !lane.attempt && !lane.job &&
     !lane.selected && !lane.queued && !lane.hold && !lane.paused && !lane.draining && !lane.attention.length &&
     (!lane.worker || lane.worker === 'no-ready-goal');
 }
 
-function describe(lane: Lane): [string,number,string,string] {
-  if (lane.error) return ['stop',-1,'Unavailable','Check the target in the agent'];
+function describe(lane: Lane): [string,Stage | null,string,string] {
+  if (lane.error) return ['stop',null,'Unavailable','Check the target in the agent'];
   const a = lane.attempt;
-  if (a?.live && a.phase === 'awaiting-approval') return ['stop',3,'Approval needed',a.goal ?? 'Review in the agent'];
-  if (a?.live && a.baseline) return ['run',4,'Baseline health',a.goal ?? 'Checking the target'];
-  if (a?.live) return ['run',phases[a.phase ?? ''] ?? -1,a.phase === 'health-checking' ? 'Health check' :
+  if (a?.live && a.phase === 'awaiting-approval') return ['stop','Review','Approval needed',a.goal ?? 'Review in the agent'];
+  if (a?.live && a.phase === 'decision-recorded') return ['wait','Review','Decision recorded','Waiting for the engine'];
+  if (a?.live && a.baseline) return ['run','Health','Baseline health',a.goal ?? 'Checking the target'];
+  if (a?.live && a.phase === 'rolling-back') return ['run','Land','Rolling back',a.goal ?? 'Restoring the previous tree'];
+  if (a?.live) return ['run',phases[a.phase as keyof typeof phases] ?? null,a.phase === 'health-checking' ? 'Candidate health' :
     a.phase ? a.phase[0].toUpperCase()+a.phase.slice(1) : 'Active attempt',a.goal ?? 'Engine running'];
-  if (lane.job === 'local') return ['run',-1,'Local work',lane.tools.join(' · ') || (lane.hold ? 'Worker on hold' : lane.throttled ? 'Running at lower priority' : 'Operator process running')];
-  if (lane.job === 'live' && !a) return ['run',0,'Engine running','Between attempt phases'];
-  if (a) return ['stop',-1,'Stale attempt','Heartbeat unconfirmed'];
+  if (lane.job === 'local') return ['run',null,'Local work',lane.tools.join(' · ') || (lane.hold ? 'Worker on hold' : lane.throttled ? 'Running at lower priority' : 'Operator process running')];
+  if (lane.checkLauncher) return ['wait',null,'Check launcher','No recent engine event or active attempt'];
+  if (lane.job === 'live' && !a) return ['run',null,'Launcher active','No active attempt · '+lane.ready+' ready'];
+  if (a) return ['stop',null,'Stale attempt','Heartbeat unconfirmed'];
   const waiting = lane.tickets.map(t=>(t.kind==='live'?'Live':'Local')+' #'+t.position).join(' · ');
-  if (lane.queued && lane.hold) return ['wait',0,'Worker on hold',waiting];
-  if (lane.hold || lane.paused || lane.draining) return ['stop',0,lane.hold ? 'On hold' : lane.paused ? 'Paused' : 'Draining','New work stopped'];
-  if (lane.queued) return ['wait',0,'Waiting for capacity',waiting];
-  if (lane.selected) return ['wait',0,'Selected','Waiting for a launch'];
-  if (lane.worker === 'PROVIDER-HOLD') return ['stop',0,'Provider on hold','New provider calls stopped'];
+  if (lane.queued && lane.hold) return ['wait',null,'Worker on hold',waiting];
+  if (lane.hold || lane.paused || lane.draining) return ['stop',null,lane.hold ? 'On hold' : lane.paused ? 'Paused' : 'Draining','New work stopped'];
+  if (lane.queued) return ['wait',null,'Waiting for capacity',waiting];
+  if (lane.selected) return ['wait',null,'Selected','Waiting for a launch'];
+  if (lane.worker === 'PROVIDER-HOLD') return ['stop',null,'Provider on hold','New provider calls stopped'];
+  if (lane.worker === 'registry-unavailable') return ['wait',null,'Project list unavailable','Worker will recheck membership'];
+  if (lane.worker === 'status-unavailable') return ['wait',null,'Status unavailable','Worker will retry the status check'];
+  if (lane.worker === 'inspect-attempt') return ['wait',null,'Attempt needs inspection','Verify the last attempt before retrying'];
+  const wake = lane.wakeAt ? 'Recheck ' + new Date(lane.wakeAt).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : 'Automatic recheck';
   if (lane.budgetUntil && (!lane.worker || lane.worker === 'retry-wait'))
-    return ['wait',-1,'Build allowance exhausted','Available ' + new Date(lane.budgetUntil).toLocaleString([], {weekday:'short',hour:'2-digit',minute:'2-digit'})];
-  if (lane.worker === 'retry-wait') return ['wait',0,'Retry pending','Waiting for backoff'];
-  if (lane.engine === 'backoff' || lane.worker === 'provider-cooldown') return ['wait',0,'Cooling down','Waiting for provider'];
-  if (lane.attention.length) return ['stop',lane.attention.some(n=>n.kind==='approval') ? 3 : 0,'Needs review',lane.attention[0].goal ?? 'Check the agent'];
-  if (lane.ready) return ['wait',0,'Ready',lane.next ?? 'Waiting for dispatch'];
-  return ['',-1,'Idle',lane.worker === 'operator-owned' ? 'Operator managed' : readyForIdeas(lane) ? 'Ready for new ideas' : 'No ready goals'];
+    return ['wait',null,'Build allowance exhausted','Available ' + new Date(lane.budgetUntil).toLocaleString([], {weekday:'short',hour:'2-digit',minute:'2-digit'})];
+  if (lane.worker === 'retry-wait') return ['wait',null,'Retry pending',wake];
+  if (lane.engine === 'backoff' || lane.worker === 'provider-cooldown') return ['wait',null,'Provider cooldown',wake];
+  if (lane.worker === 'planner-cooldown') return ['wait','Plan','Planning cooldown',wake];
+  if (lane.worker === 'rest' || lane.worker === 'empty-pass-limit') return ['wait','Plan','Resting','Waiting for a new goal, revision or direction'];
+  if (lane.worker === 'escalations-pending') return ['stop',null,'Recovery stopped','Resolve parked work before planning'];
+  if (lane.worker === 'startup-wait' || lane.worker === 'socket-wait') return ['wait',null,'Launch deferred',wake];
+  if (lane.worker === 'plan') return ['wait','Plan','Discovery ready',lane.capacity ?? 'Waiting for capacity'];
+  if (lane.worker === 'recover') return ['wait',null,'Recovery ready',lane.capacity ?? 'Bounded retry'];
+  if (lane.pendingVerification) return ['wait',null,'Verify landing','Private change awaiting integration checks'];
+  if (lane.worker === 'bootstrap-pending') return ['wait',null,'Setup pending','Waiting for verified project handoff'];
+  if (lane.worker === 'decision') return ['stop','Plan','Decision needed','Review held proposal'];
+  if (lane.worker?.startsWith('inspect-')) return ['wait',null,'Recovery stopped','Worker inspection pending'];
+  const decision = lane.attention.find(n=>n.kind==='approval');
+  if (decision) return ['stop','Review','Approval needed',decision.goal ?? 'Review candidate'];
+  if (lane.attention.length && !lane.ready) return ['wait',null,'Parked',lane.attention[0].goal ?? 'No ready goals'];
+  if (lane.parked?.length && !lane.ready) return ['',null,'Idle',lane.parked.length+' parked · no ready goals'];
+  if (lane.ready && lane.capacity) return ['wait',null,'Waiting for capacity',lane.capacity!];
+  if (lane.ready) return ['wait',null,'Ready',lane.next ?? 'Waiting for dispatch'];
+  return ['',null,'Idle',lane.worker === 'operator-owned' ? 'Operator managed' : readyForIdeas(lane) ? 'Ready for new ideas' : 'No ready goals'];
 }
 
 function threadLink(thread: NonNullable<Lane['thread']>) {
@@ -85,17 +115,29 @@ function alerts(data: Portfolio) {
   const ideas: Notice[] = [];
   const supervisor = data.lanes.find(l=>l.project==='maxxing')?.thread ?? null;
   const system = (text: string) => notes.push({text,thread:supervisor});
-  if (data.visits.started && data.time - data.visits.started > 3600000) system('No supervisor visit in the last hour.');
-  if (!data.visits.started) system('Supervisor timing unavailable.');
+  const native = data.lanes.some(l=>l.autonomous || l.handoff);
+  if (!native && data.visits.started && data.time - data.visits.started > 3600000) system('No supervisor visit in the last hour.');
+  if (!native && !data.visits.started) system('Supervisor timing unavailable.');
+  if (data.photos?.state === 'permission' && !data.photos.local && data.photos.at && data.time-data.photos.at<=3900000) {
+    decisions.push({text:'Japan · Check Photos automation access on Wasp. Local Favorites are unavailable.',thread:data.lanes.find(l=>l.project==='japan')?.thread ?? supervisor});
+  } else if (data.photos && (['permission','unavailable','timeout','changed-inputs'].includes(data.photos.state ?? '') || (data.photos.at && data.time-data.photos.at>3900000))) {
+    notes.push({text:'Japan · Photo check incomplete.',thread:data.lanes.find(l=>l.project==='japan')?.thread ?? supervisor});
+  }
   if (!data.online) system('Worker signal missing. Check the agent before restarting.');
   for (const lane of data.lanes) {
     const name = lane.name;
     const notice = (text: string) => ({text,thread:lane.thread ?? supervisor});
     if (lane.error) { notes.push(notice(name+' status is unavailable.')); continue; }
+    if (lane.worker === 'bootstrap-pending') notes.push(notice(name+' is waiting for its verified project handoff.'));
+    if (lane.worker === 'escalations-pending') decisions.push(notice(name+' stopped planning. Review its parked goals.'));
+    if (lane.worker === 'decision') decisions.push(notice(name+' has a proposal awaiting judgment.'));
     if (lane.worker === 'PROVIDER-HOLD') notes.push(notice(name+' has a provider hold.'));
     if (lane.hold) holds.push(notice(name+' · worker on hold'));
     else if (lane.paused || lane.draining) holds.push(notice(name+(lane.paused ? ' · paused' : ' · draining')));
-    if (readyForIdeas(lane)) ideas.push(notice('Suggest the next goal for '+name+' in the agent.'));
+    if (lane.checkLauncher) decisions.push(notice(name+' · Check launcher progress and capacity.'));
+    if (lane.pendingVerification && !lane.job && !lane.attempt && !lane.hold && !lane.paused && !lane.draining)
+      notes.push(notice(name+' · Project operator to verify and integrate the private landing.'));
+    if (readyForIdeas(lane)) ideas.push(notice('Ask MAXXING to queue the next goal for '+name+'.'));
     if (lane.attempt && !lane.attempt.live) notes.push(notice(name+' has a stale attempt.'));
     if (lane.attempt?.live && lane.attempt.phase === 'awaiting-approval' && !lane.attention.some(n=>n.kind==='approval')) {
       decisions.push(notice(name+' is waiting for approval.'));
@@ -105,8 +147,10 @@ function alerts(data: Portfolio) {
       if (task.kind === 'approval') decisions.push(notice(name+' needs a decision on '+goal+'.'));
       else if (!lane.hold) notes.push(notice(name+' · '+goal+' is blocked.'));
     }
-    if (data.visits.github[lane.project] === 'diverged') notes.push(notice(name+' has diverged from GitHub.'));
-    if (lane.worker && /^(inspect|changed|await-review)/.test(lane.worker)) notes.push(notice(name+' needs a worker review.'));
+    if (data.visits.github[lane.project] === 'diverged' && data.visits.finished && data.time-data.visits.finished <= 3600000)
+      notes.push(notice(name+' differed from GitHub at the last check.'));
+    if (lane.worker === 'inspect-recovery') notes.push(notice(name+' · Automatic recovery stopped. Worker inspection pending.'));
+    else if (lane.worker && /^(inspect|changed|await-review)/.test(lane.worker)) notes.push(notice(name+' · Worker verification pending.'));
   }
   return { decisions, notes, holds, ideas };
 }
@@ -117,7 +161,7 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
   const existing = byId(id) as HTMLDetailsElement | null;
   const row = existing ?? document.createElement('details');
   row.id = id;
-  row.className = 'lane '+tone;
+  row.className = 'lane '+tone+(!lane.error && lane.attempt?.live && lane.attempt.phase==='rolling-back' ? ' rollback' : '');
   const head = row.querySelector('summary') ?? document.createElement('summary');
   const title = el('div','identity');
   const badge = el('div','pill',state);
@@ -126,29 +170,21 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
   const rail = el('div','track');
   const github = data.visits.github[lane.project] ?? 'unknown';
 
-  for (const [i,label] of stages.entries()) {
-    const past = !lane.error && tone === 'run' && i < position && lane.attempt?.live && !lane.attempt.baseline && lane.attempt.phase !== 'rolling-back';
-    const station = el('div','station'+(i===position ? ' hot' : past ? ' past' : ''));
+  for (const label of stages) {
+    const station = el('div','station'+(label===position ? ' hot' : ''));
     const disc = el('span','disc');
     const icon = svg('svg',{viewBox:'0 0 24 24',fill:'none',stroke:'currentColor','stroke-width':1.65,
-      'stroke-linecap':'round','stroke-linejoin':'round',class:i===1 ? 'wheel' : '', 'aria-hidden':'true'});
+      'stroke-linecap':'round','stroke-linejoin':'round',class:label==='Build' ? 'wheel' : '', 'aria-hidden':'true'});
     icon.append(svg('use',{href:'#'+label.toLowerCase()}));
     disc.append(icon);
     station.append(disc,el('b','',label));
-    if (i===6) {
-      station.title = 'Last supervisor report · '+github;
-      const tone = github === 'current' || github === 'pushed' ? 'live' : github === 'held' || github === 'diverged' ? 'amber' : 'muted';
-      const report = el('span','report '+tone);
-      report.setAttribute('aria-label', station.title);
-      disc.append(report);
-    }
     rail.append(station);
   }
-  const track = el('span','return'+(tone === 'run' && position < 0 ? ' local' : ''));
+  const track = el('span','return'+(tone === 'wait' ? ' waiting' : ''));
   const arrow = svg('svg',{viewBox:'0 0 20 12','aria-hidden':'true'});
   arrow.append(svg('path',{d:'M9 2 5 6l4 4M5 6h11',fill:'none',stroke:'currentColor',
     'stroke-width':1.6,'stroke-linecap':'round','stroke-linejoin':'round'}));
-  track.append(arrow);
+  track.append(arrow,el('span','',tone === 'wait' ? 'Waiting' : 'Next goal'));
   rail.append(track);
   head.replaceChildren(title,rail,el('span','chev'));
   if (!existing) row.append(head);
@@ -159,13 +195,27 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
     detail.append(line);
   };
   if (!lane.error) {
+    if (lane.worker === 'rest' || lane.worker === 'empty-pass-limit') {
+      field('Planning paused','Three passes produced no runnable goal. New work can run immediately. A new revision or change in direction reopens planning.');
+    }
     field('Queue',lane.landed+' of '+lane.total+' landed · '+lane.ready+' ready'+(lane.next?' · '+lane.next:''));
     field('Last local landing',lane.last ? [lane.last.goal,lane.last.commit,age(now,lane.last.time)].filter(Boolean).join(' · ') : 'No landing observed');
+    if (lane.project==='japan' && data.photos) field('Photo checks',data.photos.state==='hold' ? 'On hold' :
+      'Favorites '+(data.photos.local?'checked':'unavailable')+' · shared album '+(data.photos.shared?'checked':'unavailable')+' · '+age(now,data.photos.at));
+    const work = lane.attribution;
+    field('Queue owner',lane.autonomous ? 'MAXXING · planning enabled' : lane.handoff ? 'MAXXING · pending verified handoff' : lane.worker==='operator-owned' ? 'Operator' : lane.enrolled ? 'MAXXING · reviewed queue' : 'External steering');
+    field('Local landings · 24h',work ? work.landed+' total · '+work.planned+' planned by MAXXING · '+work.supplied+' supplied · '+work.unknown+' unknown' : 'Evidence unavailable');
+    if (work) {
+      field('Execution · 24h',work.verified+' with build, checks, review and health events · '+work.actions+' operator actions');
+      field('T3 records · 24h',!work.reported ? 'No attribution records' : work.t3Commits+' direct commits · '+work.t3Integrations+' integrations · reported only');
+      field('Latest in window',work.last ? [work.last.origin,work.last.verified?'verified events':'incomplete evidence',work.last.assisted?'operator action':'no action recorded'].join(' · ') : 'No engine landing');
+    }
     field('Process', [...lane.tools, lane.job === 'local' ? 'Local operator job' : lane.attempt?.live ? 'Engine attempt' : lane.job ? 'Live launcher' : 'No confirmed job',
       lane.attempt?.live && lane.attempt.since ? 'started '+age(now,lane.attempt.since) : '',lane.hold ? 'Worker on hold' : '',
       ...lane.tickets.map(t=>t.kind+' #'+t.position), lane.throttled ? 'Reduced priority' : ''].filter(Boolean).join(' · '));
+    if (lane.parked?.length) field('Parked goals',lane.parked.join(', ')+' · attempt history retained');
     const pending = data.visits.pending[lane.project];
-    field('Follow-up', [lane.attention.map(n=>n.kind+' · '+(n.goal ?? 'goal')).join(', '), pending === undefined ? 'Discovery unavailable' : pending+' open '+(pending===1 ? 'opportunity' : 'opportunities')].filter(Boolean).join(' · '));
+    field('Follow-up', [lane.attention.map(n=>n.kind+' · '+(n.goal ?? 'goal')).join(', '), pending === undefined ? 'Discovery unavailable' : pending+' '+(pending===1 ? 'opportunity' : 'opportunities')+' at last visit'].filter(Boolean).join(' · '));
     field('GitHub · '+(lane.project==='maxxing'?'maxxing/landings':'main'), github==='unknown'?'No confirmed report':github+' at last visit · '+age(now,data.visits.finished));
   }
   if (lane.thread) {
@@ -189,8 +239,17 @@ let last = 0;
 let confirmed = 0;
 let motion = !matchMedia('(prefers-reduced-motion: reduce)').matches;
 const motionButton = byId('motion') as HTMLButtonElement;
+function syncGears() {
+  // Rebuilt gears share the document clock across snapshots.
+  document.querySelectorAll('.rotor,.wheel').forEach(gear=>{
+    for (const spin of gear.getAnimations()) spin.startTime = 0;
+  });
+}
 function motionState(stale: boolean) {
-  document.body.classList.toggle('motion',motion && !stale);
+  const enabled = motion && !stale;
+  const starting = enabled && !document.body.classList.contains('motion');
+  document.body.classList.toggle('motion',enabled);
+  if (starting) syncGears();
   motionButton.textContent = motion ? 'Pause motion' : 'Enable motion';
 }
 motionButton.onclick = () => { motion = !motion; motionState(document.body.classList.contains('stale')); };
@@ -199,20 +258,22 @@ motionState(true);
 function render(data: Portfolio, now: number) {
   const running = data.lanes.filter(l => describe(l)[0] === 'run').length;
   const engines = data.lanes.filter(l => describe(l)[0] === 'run' && l.job !== 'local').length;
-  const load = running > engines ? (running-engines)+' local' : engines+' live';
+  const load = running > engines ? 'Exclusive local work' : engines+'/'+data.maxLive+' live';
   const v = data.visits;
   const open = Object.values(v.pending).reduce((a,b)=>a+b,0);
   const visiting = v.started && v.started > (v.finished ?? 0);
   const since = v.started ? (now-v.started)/1800000 : null;
   const { decisions, notes, holds, ideas } = alerts(data);
   const box = byId('message');
-  box.className = decisions.length || notes.length ? '' : 'clear';
-  const heading = decisions.length ? 'Decision needed in the agent' : notes.length ? 'Check in with the agent'
+  box.className = decisions.length ? '' : notes.length ? 'operations' : 'clear';
+  const heading = decisions.length ? 'Needs you' : notes.length ? 'No decisions waiting'
     : ideas.length ? 'Ready for new ideas' : running ? 'Work is moving' : 'No decisions waiting';
   const fingerprint = JSON.stringify([heading,decisions,notes,ideas,holds]);
   if (box.getAttribute('data-alerts') !== fingerprint || document.body.classList.contains('stale')) {
     const lines = [el('h2','',heading)];
     for (const entry of [...decisions,...notes,...ideas,...holds]) {
+      if (entry === notes[0]) lines.push(el('h3','ops','Operations'));
+      if (entry === ideas[0] && (notes.length || decisions.length)) lines.push(el('h3','ops','Optional feedback'));
       const row = el('p',holds.includes(entry) ? 'notice holds' : 'notice');
       row.append(el('span','',entry.text));
       if (entry.thread) row.append(threadLink(entry.thread));
@@ -221,9 +282,17 @@ function render(data: Portfolio, now: number) {
     box.replaceChildren(...lines);
     box.setAttribute('data-alerts',fingerprint);
   }
+  const observed = data.lanes.flatMap(l=>!l.error && l.attribution ? [l.attribution] : []);
+  const total = observed.reduce((n,w)=>n+w.landed,0);
+  const solo = observed.reduce((n,w)=>n+w.unassisted,0);
+  const native = data.lanes.filter(l=>l.autonomous).length;
   byId('hub').replaceChildren(
-    instrument('Supervisor',visiting ? 'Visit open' : 'Every 30 min', (visiting ? 'Started ' : 'Last ')+age(now,visiting ? v.started : v.finished),since,'var(--blue)'),
-    instrument('Worker',data.online ? 'Online' : 'Unconfirmed',load+' · '+data.queueSize+' queued',engines/3,data.online?'var(--mint)':'var(--amber)',data.online && engines>0),
+    !native && data.lanes.some(l=>l.handoff) ? instrument('Supervision',data.online?'Handoff pending':'Unconfirmed',data.online?'Waiting for verification':'Worker signal missing',null,'var(--blue)') :
+    native ? instrument('Planning','Automatic',native+' of '+data.lanes.length+' projects',native/data.lanes.length,'var(--blue)') :
+    instrument('Supervisor',visiting ? 'Visit open' : 'Last visit', (visiting ? 'Started ' : 'Last ')+age(now,visiting ? v.started : v.finished),since,'var(--blue)'),
+    instrument('Worker',data.online ? 'Online' : 'Unconfirmed',load+' · '+data.queueSize+' queued',engines/data.maxLive,data.online?'var(--mint)':'var(--amber)',data.online && engines>0),
+    observed.length ? instrument('Unassisted · 24h',observed.length<data.lanes.length ? 'Partial data' : total ? Math.round(100*solo/total)+'% local' : 'No landings',
+      solo+' of '+total+' · '+observed.length+'/'+data.lanes.length+' reporting',total?solo/total:null,'var(--mint)') :
     instrument('Discovery',Object.keys(v.pending).length ? open+' open' : 'Unknown','At last visit',null,'var(--amber)'));
   const board = byId('lanes');
   const rows = data.lanes.map(l=>renderLane(l,data,now));
@@ -231,6 +300,7 @@ function render(data: Portfolio, now: number) {
   if (board.children.length !== rows.length || rows.some((row,i)=>board.children[i] !== row)) {
     board.replaceChildren(...rows);
   }
+  syncGears();
   const events = data.lanes.flatMap(l=>l.error ? [] : l.events.map(e=>({...e,name:l.name}))).sort((a,b)=>b.ts-a.ts);
   const entries = events.slice(0,6).map(e=>{
     const line = el('div','row');

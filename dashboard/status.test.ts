@@ -241,6 +241,36 @@ test('status, events, and detail endpoints stay bounded and validated', async ()
   }
 });
 
+test('attention follows valid actions from any client and reopens on a different attempt', async () => {
+  const item = fixture();
+  const goalId = 'example', commit = 'a'.repeat(40), ts = new Date().toISOString();
+  const needs = async () => (await collectStatus(item.repo, [item.target])).runs[0].needsYou.map(n=>n.kind);
+  const request = (attemptId:string) => JSON.stringify({version:1,ts,goalId,attemptId,commit,kind:'approval.requested'})+'\n';
+  try {
+    write(item, 'events.jsonl', request('first'));
+    const decision = {goalId,expectedAttemptId:'first',expectedCommit:commit,decision:'approve',decidedAt:ts};
+    write(item,'approvals/example.json',{...decision,expectedCommit:'b'.repeat(40)});
+    assert.deepEqual(await needs(),['approval']);
+    write(item,'approvals/example.json',decision);
+    assert.deepEqual(await needs(),[]);
+    write(item,'events.jsonl',request('first')+request('second'));
+    assert.deepEqual(await needs(),['approval']);
+    write(item,'events.jsonl','');
+    write(item,'escalations/example.json',{goalId,category:'patch-failed',attempts:[]});
+    write(item,'dismissed/example.json',{goalId:'other',dismissedAt:ts});
+    write(item,'retry-requests/example.json',{goalId,resetBudget:'false',requestedAt:ts});
+    assert.deepEqual(await needs(),['escalation']);
+    write(item,'retry-requests/example.json',{goalId,resetBudget:false,requestedAt:ts});
+    assert.deepEqual(await needs(),[]);
+    write(item,'retry-requests/example.json',{goalId,resetBudget:true,requestedAt:ts});
+    assert.deepEqual(await needs(),[]);
+    rmSync(join(item.target.state,'retry-requests/example.json'));
+    assert.deepEqual(await needs(),['escalation']);
+    item.land(goalId);
+    assert.deepEqual(await needs(),[]);
+  } finally { clean(item); }
+});
+
 test('steering is read only by default and every write is checked', async () => {
   const item = fixture();
   const commit = 'a'.repeat(40);
@@ -1739,6 +1769,7 @@ test('portfolio: separate live work, queue, holds and completed visit signals wi
     writeFileSync(join(dir,'state/active-attempt.json'),JSON.stringify({pid:process.pid,goalId:'example',phase:'building',updatedAt:'2020-01-01T00:00:00Z'}));
     const data = await collectPortfolio(f.root);
     assert.equal(data.queueSize,2);
+    assert.equal(data.maxLive,3);
     assert.deepEqual(data.lanes[0].thread,{title:'Supervisor',href:'https://app.t3.codes/threads/example/thread%3Aproject%3Atest%253A1'});
     assert.equal(data.lanes[1].thread,null);
     assert.equal(data.lanes[2].thread,null);
@@ -1755,10 +1786,109 @@ test('portfolio: separate live work, queue, holds and completed visit signals wi
     assert.equal(data.visits.github.maxxing,'held');
     assert.ok(data.visits.started! > data.visits.finished!);
     assert.ok(!JSON.stringify(data).includes(privateText));
+    for (const [discovery, expected] of [['x', false], ['a'.repeat(64), true]] as const) {
+      writeFileSync(join(f.root,'dispatch/maxxing.json'), JSON.stringify({discovery}));
+      writeFileSync(join(f.root,'dispatch/status.json'),JSON.stringify({pid:process.pid,at:new Date().toISOString(),
+        projects:{maxxing:'batch-one,batch-two'},enrolled:['maxxing']}));
+      const lane = (await collectPortfolio(f.root)).lanes[0];
+      assert.equal(lane.autonomous, expected);
+      assert.equal(lane.worker, null);
+      assert.ok(!lane.error);
+    }
+    const supervisedGoals = join(dir,'supervised/steering/.maxxing/goals');
+    mkdirSync(supervisedGoals, { recursive: true });
+    writeFileSync(join(supervisedGoals,'live.md'),'---\ntitle: Live goal\npaths: [live.ts]\nchecks: ["true"]\n---\nLive.\n');
+    for (const worker of ['empty-pass-limit','escalations-pending','startup-wait','socket-wait']) {
+      writeFileSync(join(f.root,'dispatch/status.json'),JSON.stringify({pid:process.pid,at:new Date().toISOString(),
+        projects:{maxxing:worker},supervised:['maxxing']}));
+      const lane = (await collectPortfolio(f.root)).lanes[0];
+      assert.ok(lane.autonomous, worker);
+      assert.ok(!lane.error && lane.total === 1 && lane.next === 'live');
+    }
+    const at = Date.now() + 60000;
+    for (const reason of ['planner-cooldown', 'rest', privateText]) {
+      writeFileSync(join(f.root,'dispatch/status.json'),JSON.stringify({pid:process.pid,at:new Date().toISOString(),
+        projects:{maxxing:'planner-cooldown'},maxxingWake:{kind:'timer',scope:'maxxing',reason,release:privateText,at}}));
+      const projection = await collectPortfolio(f.root);
+      assert.equal(projection.lanes[0].wakeAt, reason === 'planner-cooldown' ? at : null);
+      assert.ok(!JSON.stringify(projection).includes(privateText));
+    }
     writeFileSync(join(f.root,'slot-1.json'),JSON.stringify({...slot,at:0}));
     assert.equal((await collectPortfolio(f.root)).lanes[0].job,null);
     writeFileSync(join(f.root,'slot-1.json'),JSON.stringify({...slot,pid:0}));
     assert.equal((await collectPortfolio(f.root)).lanes[0].job,null);
+    writeFileSync(join(f.root,'slot-5.json'),JSON.stringify({...slot,kind:'live',at:Date.now()/1000}));
+    for (const maxLive of [5,4,0,1e9,'5']) {
+      writeFileSync(join(f.root,'dispatch/status.json'),JSON.stringify({maxLive}));
+      const view = await collectPortfolio(f.root);
+      assert.equal(view.maxLive,maxLive === 5 || maxLive === 4 ? maxLive : 3);
+      assert.equal(view.lanes[0].job,maxLive === 5 ? 'live' : null);
+    }
+  } finally { clean(f); }
+});
+
+test('portfolio: a finite private landing needs verification until the enrollment catches up', async () => {
+  const { collectPortfolio } = await import('./portfolio.ts');
+  const f = fixture();
+  const dir = join(f.root, 'demo');
+  try {
+    const before = f.git('-C',f.repo,'rev-parse','HEAD');
+    const tip = f.land('guide');
+    const goals = join(dir,'steering/.maxxing/goals');
+    mkdirSync(goals,{recursive:true});
+    mkdirSync(join(dir,'state'));
+    mkdirSync(join(f.root,'dispatch'));
+    writeFileSync(join(goals,'guide.md'),'---\nid: guide\ntitle: Guide\n---\nWrite guide.\n');
+    writeFileSync(join(f.root,'projects.json'),JSON.stringify([{slug:'demo',name:'Demo'}]),{mode:0o600});
+    writeFileSync(join(f.root,'dispatch/status.json'),JSON.stringify({pid:process.pid,at:new Date().toISOString(),enrolled:['demo']}));
+    f.git('init','--bare','--quiet','--initial-branch=main','--template=',join(dir,'target.git'));
+    f.git('--git-dir='+join(dir,'target.git'),'fetch','--quiet',f.repo,'main:main');
+    for (const base of [before,tip]) {
+      writeFileSync(join(f.root,'dispatch/demo.json'),JSON.stringify({base}));
+      const lane = (await collectPortfolio(f.root)).lanes[0];
+      assert.ok(!lane.error);
+      assert.equal(lane.pendingVerification,base===before);
+      assert.ok(!JSON.stringify(lane).includes(tip));
+    }
+    const at = new Date(Date.now()-20*60_000).toISOString();
+    const ticket = 'e'.repeat(32);
+    writeFileSync(join(f.root,'slot-1.json'), JSON.stringify({project:'demo',ticket,owner:process.pid,pid:process.pid,kind:'live',at:Date.now()/1000}));
+    writeFileSync(join(f.root,'admissions.jsonl'),JSON.stringify({event:'start',project:'demo',kind:'live',ticket,at})+'\n');
+    const beforeEngine = (await collectPortfolio(f.root)).lanes[0];
+    assert.ok(!beforeEngine.error && beforeEngine.checkLauncher);
+    for (const ts of [at,new Date().toISOString()]) {
+      writeFileSync(join(dir,'state/events.jsonl'),JSON.stringify({version:1,ts,kind:'engine.started',summary:'Started'})+'\n');
+      const lane = (await collectPortfolio(f.root)).lanes[0];
+      assert.ok(!lane.error);
+      assert.equal(lane.checkLauncher,ts===at);
+    }
+  } finally { clean(f); }
+});
+
+test('portfolio: an unrelated launch leaves parked work in details and dependencies surface it', async () => {
+  const { collectPortfolio } = await import('./portfolio.ts');
+  const f = fixture();
+  const dir = join(f.root,'demo');
+  const goals = join(dir,'steering/.maxxing/goals');
+  try {
+    writeFileSync(join(f.root,'projects.json'),JSON.stringify([{slug:'demo',name:'Demo'}]),{mode:0o600});
+    mkdirSync(goals,{recursive:true});
+    mkdirSync(join(dir,'state/escalations'),{recursive:true});
+    f.git('clone','--bare','--quiet','--template=',f.repo,join(dir,'target.git'));
+    writeFileSync(join(dir,'state/escalations/guide.json'), JSON.stringify({goalId:'guide',attempts:[]}));
+    writeFileSync(join(goals,'guide.md'),'---\nid: guide\ntitle: Guide\n---\nWrite guide.\n');
+    const project = async () => {
+      const lane = (await collectPortfolio(f.root)).lanes[0];
+      assert.ok(!lane.error);
+      return lane;
+    };
+    assert.deepEqual((await project()).parked,['guide']);
+    writeFileSync(join(dir,'state/active-attempt.json'),JSON.stringify({pid:process.pid,goalId:'other',phase:'building',updatedAt:new Date().toISOString()}));
+    assert.deepEqual((await project()).parked,['guide']);
+    rmSync(join(dir,'state/active-attempt.json'));
+    assert.deepEqual((await project()).parked,['guide']);
+    writeFileSync(join(goals,'next.md'),'---\nid: next\ntitle: Next\ndependsOn: [guide]\n---\nRead guide.\n');
+    assert.deepEqual((await project()).attention,[{kind:'escalation',goal:'guide'}]);
   } finally { clean(f); }
 });
 
@@ -1805,20 +1935,57 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   const stream = FakeStream.all[0];
   assert.equal(stream.url,'https://private.example.invalid/maxxing/events');
   const lane = {project:'maxxing', name:'MAXXING', selected:true, events:[], attention:[], tools:[], tickets:[]};
-  const data = {online:true, visits:{started:now.time,finished:now.time,pending:{},github:{}},queueSize:0,lanes:[lane]};
+  const data = {online:true, maxLive:5, visits:{started:now.time,finished:now.time,pending:{},github:{}},queueSize:0,lanes:[lane]};
   const text = (el:ShellNode):string => [el.textContent,...el.children.map(text)].join(' ');
   stream.emit('snapshot',{...data,time:now.time});
   const row = elements.get('lanes')!.children[0];
   assert.equal(row.className,'lane wait');
   assert.match(text(row),/Selected/);
+  const stations = () => row.children[0].children[1].children.filter(n => n.className.startsWith('station'));
+  const hot = () => stations().filter(n => n.className.includes('hot')).map(n => text(n).trim());
+  assert.deepEqual(stations().map(n => text(n).trim()), ['Plan','Build','Check','Review','Health','Land']);
+  assert.deepEqual(hot(), []);
+  for (const [phase, label] of Object.entries({ planning:'Plan',preparing:'Build',building:'Build',checking:'Check',
+    reviewing:'Review','awaiting-approval':'Review','health-checking':'Health',landing:'Land','rolling-back':'Land' })) {
+    stream.emit('snapshot',{...data,lanes:[{...lane,attempt:{phase,live:true}}],time:++now.time});
+    assert.deepEqual(hot(), [label]);
+    assert.ok(!stations().some(n => n.className.includes('past')));
+    if (phase==='health-checking') assert.match(text(row),/Candidate health/);
+  }
+  stream.emit('snapshot',{...data,lanes:[{...lane,attempt:{phase:'health-checking',live:true,baseline:true}}],time:++now.time});
+  assert.match(text(row),/Baseline health/);
+  stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'rest'}],time:++now.time});
+  assert.deepEqual(hot(), ['Plan']);
+  assert.match(text(row),/Resting.*new goal, revision or direction/);
+  for (const [worker, detail] of [['registry-unavailable',/recheck membership/],['status-unavailable',/retry the status check/],['inspect-attempt',/Verify the last attempt/]] as const) {
+    stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker}],time:++now.time});
+    assert.match(text(row),detail);
+    assert.deepEqual(hot(),[]);
+  }
   stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'retry-wait',budgetUntil:now.time+60000}],time:++now.time});
   assert.match(text(row),/Build allowance exhausted.*Available/);
-
+  assert.deepEqual(hot(), []);
+  stream.emit('snapshot',{...data,lanes:[{...lane,job:'local'}],time:++now.time});
+  assert.deepEqual(hot(), []);
+  stream.emit('snapshot',{...data,lanes:[{...lane,job:'live',ready:0,parked:['demo']}],time:++now.time});
+  assert.match(text(row),/Launcher active.*No active attempt · 0 ready/);
+  assert.deepEqual(hot(), []);
+  stream.emit('snapshot',{...data,lanes:[{...lane,job:'live',checkLauncher:true}],time:++now.time});
+  assert.match(text(row),/Check launcher/);
+  stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,pendingVerification:true,landed:1,total:1}],time:++now.time});
+  assert.match(text(row),/Verify landing/);
+  assert.doesNotMatch(text(elements.get('message')!),/queue the next goal/);
   const active = {...lane,attempt:{phase:'reviewing',live:true,goal:'demo'}};
   stream.emit('snapshot',{...data,lanes:[active],time:++now.time});
   assert.equal(row.className,'lane run');
   assert.match(text(row),/Reviewing/);
   assert.ok(classes.has('motion'));
+  const dial = elements.get('hub')!.children[1].children[0];
+  assert.match(text(elements.get('hub')!),/1\/5 live/);
+  const rotor = dial.children.find(child=>child.getAttribute('class')==='rotor')!;
+  assert.equal(rotor.tag,'g');
+  assert.equal(rotor.children[0].getAttribute('href'),'#build');
+  assert.equal(rotor.children[0].getAttribute('x'),'17');
   now.time+=19000;
   stream.emit('beat',{time:now.time-19000});
   tick();
@@ -1836,7 +2003,7 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,hold:true,queued:3,tickets}]});
   assert.match(text(row),/Worker on hold.*Live #3 · Local #4/);
   stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,hold:true,attention:[{kind:'approval',goal:'demo'}]}]});
-  assert.match(message(),/Decision needed in the agent.*demo/);
+  assert.match(message(),/Needs you.*demo/);
   stream.emit('snapshot',{...data,time:++now.time,lanes:[done]});
   assert.match(message(),/Ready for new ideas.*MAXXING/);
   const thread = {title:'Supervisor',href:'https://app.t3.codes/threads/example/supervisor'};
@@ -1844,10 +2011,26 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   const held = {...done,project:'japan',name:'Japan',hold:true,thread:{title:'Project owner',href:'https://app.t3.codes/threads/example/owner'}};
   stream.emit('snapshot',{...data,time:++now.time,lanes:[blocked,held]});
   assert.match(message(),/MAXXING · demo is blocked.*Supervisor.*Japan.*worker on hold.*Project owner/);
-  const link = elements.get('message')!.children[1].children[1];
+  const link = elements.get('message')!.children[2].children[1];
   assert.equal(link.getAttribute('href'),thread.href);
   assert.equal(link.getAttribute('rel'),'noopener noreferrer');
-  assert.equal(elements.get('message')!.children[2].children[1].getAttribute('href'),held.thread.href);
+  assert.equal(elements.get('message')!.children[3].children[1].getAttribute('href'),held.thread.href);
+  assert.match(message(),/No decisions waiting.*Operations/);
+  assert.doesNotMatch(message(),/Needs you/);
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,worker:'escalations-pending',autonomous:true}]});
+  assert.match(message(),/Needs you.*MAXXING stopped planning.*parked goals/);
+  const issue = {...done,worker:'inspect-recovery',landed:1,handoff:true};
+  const photos = {state:'unavailable',local:false,shared:true,at:now.time};
+  stream.emit('snapshot',{...data,time:++now.time,photos,lanes:[issue]});
+  assert.match(message(),/Operations.*Photo check incomplete/);
+  assert.doesNotMatch(message(),/Needs you/);
+  stream.emit('snapshot',{...data,time:++now.time,photos:{...photos,state:'permission'},lanes:[issue]});
+  assert.match(message(),/Needs you.*Photos.*Operations.*recovery/);
+  stream.emit('snapshot',{...data,time:++now.time,photos:{...photos,local:true,state:'checked'},lanes:[done]});
+  assert.doesNotMatch(message(),/Needs you|Photos|recovery|Operations/);
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,worker:'bootstrap-pending'}]});
+  assert.match(message(),/Operations.*handoff/);
+  assert.doesNotMatch(message(),/Needs you|new ideas/);
   const added = {...done,project:'events',name:'New project',events:[{kind:'engine.started',ts:now.time}]};
   stream.emit('snapshot',{...data,time:++now.time,lanes:[added,done]});
   const board = elements.get('lanes')!;
