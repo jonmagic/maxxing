@@ -342,8 +342,8 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     states[goal.id] = landedIds.has(goal.id) ? 'landed'
       : dismissed.has(goal.id) ? 'dismissed'
         : approvals.has(goal.id) ? 'awaiting-approval'
-          : escalated.has(goal.id) && !retries.has(goal.id) ? 'escalated'
-            : active?.state === 'running' && active.goalId === goal.id ? 'running'
+          : active?.state === 'running' && active.goalId === goal.id ? 'running'
+            : escalated.has(goal.id) && !retries.has(goal.id) ? 'escalated'
               : parked ? 'parked'
                 : blocked ? 'blocked' : 'ready';
   }

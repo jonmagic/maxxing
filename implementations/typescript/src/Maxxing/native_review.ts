@@ -77,7 +77,15 @@ export async function reviewWithRetry(request: string,
   for (let round = 0; round < 2; round++) {
     const prompt = round === 1 && Buffer.byteLength(request + retryInstruction) <= reviewCap
       ? request + retryInstruction : request;
-    const verdict = parse(await ask(prompt, round === 0 ? 'review.json' : 'review-retry.json'));
+    let raw: string;
+    try {
+      raw = await ask(prompt, round === 0 ? 'review.json' : 'review-retry.json');
+    } catch (error) {
+      if (!(error instanceof Error && 'category' in error && error.category === 'review-invalid')) throw error;
+      if (round === 0) report('Malformed reviewer response; retrying once on the same candidate');
+      continue;
+    }
+    const verdict = parse(raw);
     if (verdict.approved || verdict.reason !== undefined) return verdict;
     if (round === 0) report('Malformed independent verdict; retrying reviewer once on the same candidate');
   }

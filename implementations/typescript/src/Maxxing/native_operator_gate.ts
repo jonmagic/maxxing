@@ -12,6 +12,8 @@ export type GoalExecution = Readonly<{
   steering?: Steering;
   markdown?: MarkdownGoal;
   guidance?: string;
+  once?: boolean;
+  onCounted?: (error: unknown) => void;
   triageCurrent?: () => boolean;
 }>;
 
@@ -26,7 +28,11 @@ export function needsApproval(paths: readonly string[], goalApproval: 'auto' | '
   return mode === 'human';
 }
 
-export function openOperatorGate(state: string, events: EngineEvents, signal?: AbortSignal) {
+export class QueueChanged extends EngineFailure {
+  constructor() { super('superseded', 'Queue changed while waiting for approval'); }
+}
+
+export function openOperatorGate(state: string, events: EngineEvents, signal?: AbortSignal, refresh?: () => boolean) {
   const controls = ['engine.paused', 'engine.resumed', 'engine.draining'] as const;
   const journal = readEvents(state);
   let transition = journal.findLast(event => controls.some(kind => event.kind === kind))?.kind;
@@ -58,20 +64,25 @@ export function openOperatorGate(state: string, events: EngineEvents, signal?: A
       }
       return { stop, dismissed: new Set(actions.dismissed.map(item => item.goalId)), retries: new Set(actions.retries.map(item => item.goalId)) };
     },
-    retry(goalId: string): string | undefined {
+    retry(goalId: string) {
       const request = read(goalId).retries.find(item => item.goalId === goalId);
       if (!request) return undefined;
+      // A one-shot consumes only the request. Keep the incident available
+      // if the engine exits before the attempt produces a new verdict.
       const path = join(state, stateFiles.failures);
       const failures = readJsonFile(path);
       if (failures !== undefined && !isRecord(failures)) throw new Error('Invalid failures.json');
-      if (failures && Object.hasOwn(failures, goalId)) {
+      if (request.resetBudget && failures && Object.hasOwn(failures, goalId)) {
         delete failures[goalId];
         writeJsonAtomic(path, failures);
       }
-      removeFile(join(state, stateFiles.escalations, `${goalId}.json`));
-      removeFile(join(state, stateFiles.escalations, `${goalId}.md`));
+      if (request.resetBudget) {
+        removeFile(join(state, stateFiles.escalations, `${goalId}.json`));
+        removeFile(join(state, stateFiles.escalations, `${goalId}.md`));
+      }
       const rejection = readRejectionFeedback(state, goalId).at(-1)?.feedback;
-      return [request.guidance, rejection && `Previous operator rejection: ${rejection}`].filter(Boolean).join('\n') || undefined;
+      const guidance = [request.guidance, rejection && `Previous operator rejection: ${rejection}`].filter(Boolean).join('\n') || undefined;
+      return { guidance, once: !request.resetBudget };
     },
     async approve(goalId: string, attemptId: string, commit: string, activity?: AttemptEvents): Promise<void> {
       const summary = 'Verified candidate is waiting for operator approval';
@@ -82,6 +93,7 @@ export function openOperatorGate(state: string, events: EngineEvents, signal?: A
       try {
         for (;;) {
           if (signal?.aborted) throw new EngineFailure('interrupted', 'Approval wait interrupted');
+          if (refresh?.()) throw new QueueChanged();
           const actions = read();
           const decision = actions.approvals.find(item => item.goalId === goalId);
           decided = decision !== undefined;

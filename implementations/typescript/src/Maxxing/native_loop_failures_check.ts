@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { CommandStalledError } from './native_command.ts';
 import { requestGoalRetry } from './native_actions.ts';
 import { openEngineEvents } from './native_events.ts';
-import { openFailureHistory } from './native_failures.ts';
+import { EngineFailure, goalAttempts, openFailureHistory } from './native_failures.ts';
 import { NativeInferenceError } from './native_inference.ts';
 import { parseFailures, recordFailure, repositoryLoopState, runLoop } from './native_loop.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
@@ -13,6 +14,148 @@ import { readEvents } from './native_operator_state.ts';
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
 
 export async function validateLoopFailuresFixture(): Promise<void> {
+  // The last transport error and the counted candidate are independent.
+  // A new dispatch cannot inherit or double-count the previous rejection.
+  for (const cause of ['budget-exhausted', 'network'] as const) {
+    let saved: string | null = null;
+    let builds = 0, dispatches = 0;
+    for (const expected of [0, 1, 1, 2, 2]) {
+      const result = await runLoop([goal('repair')], {
+        readLanded: () => new Set(),
+        runGoal() {
+          dispatches++;
+          const attempt = goalAttempts({}, 'repair', 'contract', 'base');
+          if (expected > builds) {
+            attempt.begin(String(++builds), 'direct', { provider: 'fixture', model: 'builder' });
+            attempt.fail(new EngineFailure('review-rejected', 'candidate rejected'));
+          }
+          throw attempt.dispatchFailure(new EngineFailure(cause, 'repair unavailable'));
+        },
+        retryAt(category) { assert.equal(category, cause); return 123456; },
+        reportFailure(_id, error) { assert.equal((error as EngineFailure).category, cause); },
+      }, undefined, {
+        readFailures: () => saved, readState: () => undefined,
+        writeState(file, value) { assert.equal(file, 'failures.json'); saved = JSON.stringify(value); },
+      });
+      assert.equal(parseFailures(saved).repair?.count ?? 0, expected);
+      if (expected) assert.equal(parseFailures(saved).repair.reason, 'candidate rejected');
+      assert.equal(result.wakeAt, expected === 2 ? undefined : 123456);
+    }
+    assert.equal(builds, 2);
+    assert.equal(dispatches, 4);
+  }
+  // Reconstruct a new owner from exactly the durable bytes visible inside
+  // repair, before the old dispatch has returned or run its catch block.
+  {
+    let saved: string | null = null, interrupted: string | null = null, builds = 0;
+    const landed = new Set<string>();
+    const pass = (recover: boolean) => runLoop([goal('repair')], {
+      readLanded: () => landed,
+      runGoal(id, _goal, _guidance, _final, _once, onCounted) {
+        builds++;
+        const attempt = goalAttempts({}, id, 'contract', 'base', onCounted);
+        attempt.begin('first', 'direct', { provider:'fixture', model:'builder' });
+        attempt.fail(new EngineFailure('review-rejected', 'reject'));
+        interrupted = saved;
+        attempt.begin('second', 'diagnose', { provider:'fixture', model:'builder' });
+        if (recover) { landed.add(id); attempt.succeed('tip'); return; }
+        const error = new EngineFailure('check-failed', 'repair rejected');
+        attempt.fail(error);
+        throw error;
+      }, reportFailure() {},
+    }, undefined, {
+      readFailures: () => saved, readState: () => undefined,
+      writeState(file, value) { assert.equal(file, 'failures.json'); saved = JSON.stringify(value); },
+    });
+    await pass(true);
+    assert.equal(parseFailures(saved).repair, undefined);
+    landed.clear();
+    saved = interrupted;
+    assert.equal(parseFailures(saved).repair.count, 1);
+    await pass(false);
+    assert.equal(parseFailures(saved).repair.count, 2);
+    saved = interrupted;
+    await pass(false);
+    assert.equal(builds, 2);
+    const dir = mkdtempSync(join(tmpdir(), 'maxxing-restart-'));
+    try {
+      const events = openEngineEvents(dir);
+      const files = repositoryLoopState(dir);
+      files.writeState('failures.json', parseFailures(saved));
+      const history = openFailureHistory(dir, events);
+      for (let i = 0; i < 2; i++) {
+        await runLoop([goal('repair')], {
+          readLanded: () => new Set(), runGoal() { assert.fail('unexpected dispatch'); }, reportFailure() {},
+        }, undefined, files, { events, history });
+      }
+      assert.equal(readEvents(dir, { kind:'goal.escalated' }).length, 1);
+      assert.equal(requestGoalRetry(dir, 'repair', undefined, { once:true }).resetBudget, false);
+    } finally { rmSync(dir, { recursive:true, force:true }); }
+  }
+  // A final command timeout is known to precede landing. Re-pinning a large
+  // target only to return idle can hold shared admission long after escalation.
+  for (const scenario of ['terminal', 'sibling', 'retry', 'uncertain'] as const) {
+    const work = [goal('done'), goal('stalled')];
+    if (scenario === 'sibling') work.push(goal('other'));
+    const completed = new Set(['done']);
+    const attempts: string[] = [];
+    let scans = 0;
+    const retries = new Set<string>();
+    const result = await runLoop(work, {
+      readLanded() { scans++; return new Set(completed); },
+      runGoal(id) {
+        attempts.push(id);
+        if (attempts.length === 1) {
+          if (scenario === 'retry') retries.add(id);
+          if (scenario === 'uncertain') throw new Error('uncertain ref update');
+          throw new CommandStalledError('timeout');
+        }
+        completed.add(id);
+      },
+      reportFailure() {},
+    }, undefined, undefined, undefined, {
+      boundary: () => ({ stop: undefined, retries, dismissed: new Set<string>() }),
+      retry(id) { retries.delete(id); return undefined; }, async approve() { assert.fail('unexpected approval'); },
+    }, () => 1);
+    assert.equal(result.status, scenario === 'retry' ? 0 : 1);
+    assert.deepEqual(attempts, scenario === 'retry' ? ['stalled', 'stalled'] :
+      scenario === 'sibling' ? ['stalled', 'other'] : ['stalled']);
+    assert.equal(scans, scenario === 'terminal' ? 1 : attempts.length + 1, scenario);
+  }
+
+  const retryDir = mkdtempSync(join(tmpdir(), 'maxxing-single-retry-'));
+  try {
+    const files = repositoryLoopState(retryDir);
+    const gate = openOperatorGate(retryDir, openEngineEvents(retryDir));
+    const retry = () => requestGoalRetry(retryDir, 'invalid', 'fresh review', { once: true });
+    assert.throws(retry);
+    files.writeState('failures.json', { invalid: { count: 2, reason: 'invalid' } });
+    mkdirSync(join(retryDir, 'escalations'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(retryDir, 'escalations/invalid.json'), JSON.stringify({ goalId: 'invalid', category: 'review-invalid' }), { mode: 0o600 });
+    assert.equal(retry().resetBudget, false);
+    assert.throws(retry);
+    let calls = 0;
+    for (let pass = 0; pass < 2; pass++) {
+      await runLoop([goal('invalid')], {
+        readLanded: () => new Set(),
+        runGoal(_id, _goal, guidance, final, once) {
+          assert.equal(once, true);
+          assert.equal(guidance, 'fresh review');
+          assert.equal(final, true);
+          calls++;
+          throw new Error('Review rejected');
+        },
+        reportFailure(_id, error) { assert.match(String(error), /Review rejected/); },
+      }, undefined, files, undefined, gate);
+    }
+    assert.equal(calls, 1);
+    assert.equal(parseFailures(files.readFailures()).invalid.count, 3);
+    assert.equal(retry().resetBudget, false);
+    assert.equal(gate.retry('invalid')?.once, true);
+    assert.equal(gate.retry('invalid'), undefined);
+    assert.equal(retry().resetBudget, false); // a crash did not consume the incident
+  } finally { rmSync(retryDir, { recursive: true, force: true }); }
+
   const state = mkdtempSync(join(tmpdir(), 'maxxing-planner-evidence-'));
   try {
     const events = openEngineEvents(state);
@@ -295,7 +438,12 @@ export async function validateLoopFailuresFixture(): Promise<void> {
         assert.equal(id, 'provider');
         assert.equal(error, unavailable);
       },
+      retryAt: () => 123456,
     }, undefined, providerIO);
+    if (firstRun) {
+      assert.equal(result.wakeAt, 123456);
+      assert.equal(result.line, 'plan skipped: retry-pending');
+    }
     assert.equal(result.status, firstRun ? 1 : 0);
     assert.equal(resumed.has('unrelated'), true);
     assert.equal(resumed.has('provider'), !firstRun);

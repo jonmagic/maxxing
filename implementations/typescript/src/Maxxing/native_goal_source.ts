@@ -24,12 +24,17 @@ function readSiblingRoutes(goalsDir: string, read: (path: string) => Buffer): Ro
   return Object.hasOwn(fields, 'routes') ? parseRouteOverrides(fields.routes) : undefined;
 }
 
-export function loadQueueSteering(source: string): Steering | undefined {
+export function steeringRoot(source: string): string | undefined {
   for (let root = dirname(resolve(source)); ; root = dirname(root)) {
     if (['.maxxing', 'maxxing.json', 'maxxing/ambition.md', 'maxxing/hills.md', 'maxxing/constraints.md']
-      .some(path => lstatSync(join(root, path), { throwIfNoEntry: false }))) return loadSteering(root);
+      .some(path => lstatSync(join(root, path), { throwIfNoEntry: false }))) return root;
     if (dirname(root) === root || lstatSync(join(root, '.git'), { throwIfNoEntry: false })) return undefined;
   }
+}
+
+export function loadQueueSteering(source: string): Steering | undefined {
+  const root = steeringRoot(source);
+  return root ? loadSteering(root) : undefined;
 }
 
 export type GoalSource = Readonly<{

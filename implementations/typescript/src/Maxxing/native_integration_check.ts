@@ -12,7 +12,7 @@ import { appendEvent, pendingApprovals, readEvents, stateFiles, writeJsonAtomic 
 import { loadScorecard, scorecardEvents } from './native_scorecard.ts';
 import type { OperatorStatus } from './native_status.ts';
 import type { Story } from './native_story.ts';
-import { runTargetLoop } from './native_target_loop.ts';
+import { runTargetLoop, watchTarget } from './native_target_loop.ts';
 
 export async function validateIntegrationFixture(): Promise<void> {
   const root = mkdtempSync(join(realpathSync(tmpdir()), 'maxxing-integration-'));
@@ -344,6 +344,51 @@ export async function validateIntegrationFixture(): Promise<void> {
     assert.equal(local('remote'), '');
     assert.equal(git('-C', repo, 'rev-parse', 'HEAD'), initial);
     assert.deepEqual(readFileSync(join(privateState, stateFiles.events)), journalBefore);
+    // A single watch owns successive batches. No external goal, wake or clock advance.
+    const watched = join(root, 'watch.git');
+    const watchedState = join(root, 'watch-state');
+    const watchedRules = join(root, 'watch-settings.json');
+    git('init', '-q', '--bare', '--template=', '--initial-branch=main', watched);
+    git(`--git-dir=${watched}`, 'fetch', '-q', '--no-tags', '--no-write-fetch-head', repo, 'main:main');
+    const drain = () => writeJsonAtomic(join(watchedState, 'drain.json'), { requestedAt: new Date().toISOString() });
+    writeFileSync(watchedRules, '{');
+    const correct = setTimeout(() => writeFileSync(watchedRules, readFileSync(rules)), 100);
+    // Bound inactivity between calls, allowing for slow sandboxed Git reads.
+    // A ten-minute cooldown between productive passes must still fail.
+    const watchdog = setTimeout(drain, 180_000);
+    let batch = 0;
+    try {
+      const status = await watchTarget(watched, watchedState, manifest, watchedRules, async (route, prompt) => {
+        watchdog.refresh();
+        if (prompt.startsWith('{')) {
+          const lock = spawnSync('/usr/bin/lockf', ['-k', '-s', '-t', '0', join(watchedState, 'queue.lock'), '/usr/bin/true'], command);
+          assert.equal(lock.status, 75, 'a competing launch cannot acquire the active queue lease');
+          const plan = JSON.parse(prompt);
+          assert.deepEqual(plan.recentLandings, steps.slice(0, batch).reverse().map(s => s.id));
+          if (batch === steps.length) {
+            drain();
+            return '{"goals":[],"reason":"Both changes landed."}';
+          }
+          const { id, title, path } = steps[batch++];
+          return JSON.stringify({ goals: [{ id, title, acceptance: title, whyNow: 'Finish conversion',
+            nonGoals: [], dependsOn: batch === 2 ? ['conversion'] : [], editableFiles: [path], contextFiles: [], checks: [] }] });
+        }
+        const { path, old, value } = steps[batch - 1];
+        if (route.model === 'builder') return JSON.stringify({ edits: [{ path, old, new: value }] });
+        assert.equal(route.model, 'judge');
+        return '{"accept":true,"reason":"Verified."}';
+      });
+      assert.equal(status, 0);
+      assert.equal(batch, 2);
+      assert.equal(readEvents(watchedState, { kind: 'engine.started' }).length, 3);
+      assert.deepEqual(readEvents(watchedState, { kind: 'plan.finished' }).map(e => e.category), ['proposed', 'proposed', 'empty']);
+      assert.equal(git(`--git-dir=${watched}`, 'rev-parse', 'main^{tree}'), local('rev-parse', 'main^{tree}'));
+      assert.match(cli('run-target', watched, watchedState, manifest, watchedRules, '--watch'), /wait draining/,
+        'a new CLI watch can acquire the released lease and respects a persistent drain');
+    } finally {
+      clearTimeout(correct);
+      clearTimeout(watchdog);
+    }
 
     const replayManifest = join(root, 'units-replay.json');
     writeFileSync(join(root, 'units-hills.md'), '# Hills\n\n## another-direction\n');

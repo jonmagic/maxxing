@@ -206,6 +206,34 @@ export async function validateLoopPlannerFixture(): Promise<void> {
   ]);
   const last = (emptyPasses: number): PassRecord => ({ ...view, finishedAt: 1000, emptyPasses });
   const wake = 601000;
+  // A watch can get past parked work, but must not buy an endless stream
+  // of failing proposals on an unchanged tip. A new verified tip wakes it.
+  {
+    const state = new Map<string, unknown>();
+    const parked = ['stuck-a', 'stuck-b', 'stuck-c'].map(id => goal(id));
+    state.set('failures.json', Object.fromEntries(parked.map(({ id }) => [id, { count: 2, reason: 'stuck' }])));
+    let calls = 0, current = view.landingTip;
+    const pass = (now: number) => runLoop(parked, {
+      readLanded: () => new Set(),
+      runGoal(id) { assert.match(id, /^new-/); throw new Error('bad patch'); },
+      reportFailure() {},
+    }, {
+      objective, continuous: true, watch: true, reviewer, manifestGoals: [],
+      target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
+      readTip: () => current, readObjective: () => objective,
+      readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
+      infer: async () => JSON.stringify({ goals: [{ ...first, id: `new-${++calls}`, dependsOn: [],
+        editableFiles: [readOnly], contextFiles: [], checks: [] }] }),
+      now: () => now, readFailures: () => JSON.stringify(state.get('failures.json')),
+      readState: file => state.get(file), writeState(file, value) { state.set(file, value); },
+    }, undefined, undefined, undefined, () => 1);
+    for (let i = 0; i < 3; i++) await pass(i * wake);
+    assert.equal(calls, 3);
+    assert.equal((await pass(3 * wake)).line, 'plan skipped: empty-pass-limit');
+    current = movedTip;
+    await pass(3 * wake);
+    assert.equal(calls, 4);
+  }
   for (const workspace of [false, true]) {
     const state = new Map<string, unknown>();
     const landed = new Set<string>();

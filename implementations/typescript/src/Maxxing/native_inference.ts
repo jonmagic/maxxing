@@ -438,7 +438,7 @@ function commandFailure({ termination, code, signal }: CommandResult): string | 
 }
 
 function inferenceWith(seams: InferenceSeams) {
-  return async function runInference(route: Route, prompt: string, observe?: (report: InferenceReport) => void): Promise<string> {
+  return async function runInference(route: Route, prompt: string, observe?: (report: InferenceReport) => void, purpose?: 'review'): Promise<string> {
     const { provider, model, effort } = route;
     if ((provider !== 'openai' && provider !== 'copilot' && provider !== 'claude') ||
         typeof model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]*$/.test(model) ||
@@ -493,10 +493,22 @@ function inferenceWith(seams: InferenceSeams) {
       failure = commandFailure(result);
       if (result.termination === 'hung' || result.termination === 'livelock' || result.termination === 'timeout') {
         category = result.termination;
-      } else if (result.termination === 'signal') {
+      } else if (result.termination === 'signal' || result.signal !== null && result.termination === 'exit') {
         category = 'interrupted';
-      } else if (failure !== null) {
-        category = providerFailure(result.stderr.toString('utf8')) ?? 'provider-outage';
+      } else {
+        // A failed command is not a candidate. Successful but malformed
+        // replies and output overflows do consume a candidate attempt.
+        category = purpose === 'review' ? 'review-invalid' : 'patch-failed';
+        if (result.termination === 'exit' && result.code !== 0) {
+          category = providerFailure(result.stderr.toString() + '\n' + result.stdout.toString()) ?? 'provider-outage';
+        } else if (provider === 'claude' && !failure) {
+          let envelope;
+          try { envelope = JSON.parse(result.stdout.toString()); } catch { /* invalid reply */ }
+          if (envelope?.type === 'result' && envelope.is_error === true) {
+            category = providerFailure(String(envelope.result)) ?? 'provider-outage';
+            failure = 'provider reported an error';
+          }
+        }
       }
       requireReply(failure === null);
       const answer = provider === 'claude' ? parseClaudeReply(decoder.decode(result.stdout))
@@ -795,7 +807,7 @@ async function validateClaudeFixture(): Promise<void> {
   assert.deepEqual(emptyEnv, {});
 
   const reply = { type: 'result', subtype: 'success', is_error: false, result: ' \u00e9 answer\n', extra: 1 };
-  let stdout = JSON.stringify(reply);
+  let stdout = JSON.stringify(reply), code = 0;
   let sourceEnv: Readonly<NodeJS.ProcessEnv> = parent;
   let created = 0;
   const removed: string[] = [];
@@ -808,7 +820,7 @@ async function validateClaudeFixture(): Promise<void> {
     readAnswer: async () => assert.fail('Unexpected answer file for Claude'),
     command: async (...args) => {
       calls.push(args);
-      return { termination: 'exit', code: 0, signal: null, stdout: Buffer.from(stdout, 'utf8'), stderr: Buffer.alloc(0) };
+      return { termination: 'exit', code, signal: null, stdout: Buffer.from(stdout, 'utf8'), stderr: Buffer.alloc(0) };
     },
   });
   const atLimit = '\u00e9'.repeat(36000);
@@ -834,11 +846,12 @@ async function validateClaudeFixture(): Promise<void> {
 
   const invalidReplies = ['{', `${JSON.stringify(reply)}\n${JSON.stringify(reply)}`, 'null', '[]', '"result"', 'false', '1',
     ...[{ result: undefined }, { result: 1 }, { type: undefined }, { type: 'message' },
-      { subtype: undefined }, { subtype: 'error' }, { is_error: true }, { is_error: undefined }, { is_error: 'false' }]
+      { subtype: undefined }, { subtype: 'error' }, { is_error: undefined }, { is_error: 'false' }]
       .map(fields => JSON.stringify({ ...reply, ...fields }))];
   for (stdout of invalidReplies) {
     assert.equal(parseClaudeReply(stdout), null, stdout);
-    await assert.rejects(infer(route, prompt), { message: 'Native inference failed: claude invalid reply' });
+    await assert.rejects(infer(route, prompt), { message: 'Native inference failed: claude invalid reply', category: 'patch-failed' });
+    await assert.rejects(infer(route, prompt, undefined, 'review'), { category: 'review-invalid' });
   }
   sourceEnv = parent;
   for (const credential of [env.ANTHROPIC_API_KEY, env.CLAUDE_CODE_OAUTH_TOKEN]) {
@@ -847,6 +860,14 @@ async function validateClaudeFixture(): Promise<void> {
     assert.equal(parseClaudeReply(stdout), result);
     await assert.rejects(infer(route, prompt), { message: 'Native inference failed: claude reply contained a credential' });
   }
-  assert.equal(calls.length, 4 + invalidReplies.length);
+  assert.equal(calls.length, 4 + 2 * invalidReplies.length);
+  stdout = JSON.stringify({ ...reply, is_error: true, result: 'API error 429' });
+  await assert.rejects(infer(route, prompt), { category: 'rate-limit' });
+  code = 1;
+  await assert.rejects(infer(route, prompt, undefined, 'review'), { category: 'rate-limit' });
+  stdout = 'expired credentials';
+  await assert.rejects(infer(route, prompt), { category: 'provider-outage' });
+  code = 0;
+
   assert.deepEqual(removed, calls.map(([, options]) => options.cwd));
 }

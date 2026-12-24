@@ -9,7 +9,7 @@ import { openEngineEvents, type EngineEvents } from './native_events.ts';
 import { openFailureHistory } from './native_failures.ts';
 
 export type QueueState = {
-  reserve(limit: number): boolean;
+  reserve(limit: number, blocked?: (at: number) => void): boolean;
   newAttempt(): { id: string; write(name: string, bytes: Buffer): void };
   repair: RepairState;
   events: EngineEvents;
@@ -38,14 +38,22 @@ function timestamp(line: string): bigint {
   return BigInt(date.getTime()) * ticksPerMs + BigInt(fraction.padEnd(7, '0'));
 }
 
-function reservation(bytes: Buffer, limit: number, now: number): Buffer | undefined {
+function reservation(bytes: Buffer, limit: number, now: number, blocked?: (at: number) => void): Buffer | undefined {
   if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError('Invalid reservation limit');
   if (bytes.length > bound) throw new Error('Reservation ledger exceeds 1 MiB');
   const text = bytes.toString('utf8');
   if (text && !text.endsWith('\n')) throw new Error('Incomplete reservation ledger line');
   const cutoff = BigInt(now) * ticksPerMs - windowTicks;
   const retained = text ? text.slice(0, -1).split('\n').filter(line => timestamp(line) > cutoff) : [];
-  if (retained.length >= limit) return undefined;
+  if (retained.length >= limit) {
+    if (limit && blocked) {
+      // A lowered limit can require several expirations. Round fractional
+      // milliseconds up so the next pass actually has a free slot.
+      const times = retained.map(timestamp).sort((a, b) => Number(a - b));
+      blocked(Number((times[times.length - limit] + windowTicks + ticksPerMs - 1n) / ticksPerMs));
+    }
+    return undefined;
+  }
   retained.push(new Date(now).toISOString());
   const next = Buffer.from(`${retained.join('\n')}\n`);
   if (next.length > bound) throw new Error('Reservation ledger exceeds 1 MiB');
@@ -225,11 +233,11 @@ export async function withQueueState<T>(directory: string, action: (state: Queue
               persist(repair, bytes, readLedger(repair).identity);
             },
           },
-          reserve(limit) {
+          reserve(limit, blocked) {
             verify();
             const ledger = join(root, 'openai-reservations');
             const { bytes, identity } = readLedger(ledger);
-            const next = reservation(bytes, limit, Date.now());
+            const next = reservation(bytes, limit, Date.now(), blocked);
             if (!next) return false;
             persist(ledger, next, identity);
             return true;
@@ -289,6 +297,12 @@ export function validateStateFixture(): void {
   }
   assert.equal(timestamp('2000-02-29T00:00:00.1Z'), timestamp('2000-02-29T00:00:00.1000000+00:00'));
   assert.equal(reservation(Buffer.alloc(0), 0, now), undefined);
+  let wakeAt: number | undefined;
+  const full = Buffer.from('2024-02-29T00:00:03Z\n' + inside + '\n');
+  assert.equal(reservation(full, 2, now, at => wakeAt = at), undefined);
+  assert.equal(wakeAt, now + 1);
+  assert.equal(reservation(full, 1, now, at => wakeAt = at), undefined);
+  assert.equal(wakeAt, now + 3000);
   assert.equal(reservation(Buffer.from(`${exact}\n${inside}\n`), 1, now), undefined);
   assert.equal(reservation(Buffer.from(`${exact}\n${inside}\n`), 2, now)?.toString(),
     `${inside}\n2024-03-01T00:00:00.000Z\n`);

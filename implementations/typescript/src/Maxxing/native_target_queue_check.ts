@@ -486,6 +486,8 @@ export async function validateTargetQueueFixture(): Promise<void> {
     landing: 'local', builderMode: 'workspace',
   }));
   for (const [name, reserved, claude, openAiDown, expected, inferenceFails, reasons] of [
+    ['single', false, false, false, ['copilot'], false, ['first-attempt-copilot-route']],
+    ['reviewer-down', true, false, false, [], false, []],
     ['reserved', true, false, false, ['openai', 'copilot'], false, ['first-attempt-openai-reservation', 'retry-copilot-route']],
     ['fallback', false, false, false, ['copilot', 'copilot'], false, ['first-attempt-copilot-route', 'retry-copilot-route']],
     ['reserved-claude-retry', true, true, false, ['openai', 'claude'], false, ['first-attempt-openai-reservation', 'retry-claude-route']],
@@ -515,6 +517,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
           connectivity: {
             assertAvailable(route: { provider: string }) {
               log.push(`available:${route.provider}`);
+              if (name === 'reviewer-down' && route === copilotReviewer) throw new Error('Provider unavailable: reviewer');
               if (openAiDown && route.provider === 'openai') throw new Error('Provider unavailable: openai is cooling down');
             },
             call(route: { provider: string }, use: () => unknown) { log.push(`call:${route.provider}`); return use(); },
@@ -539,11 +542,13 @@ export async function validateTargetQueueFixture(): Promise<void> {
         if (attempt === 2) throw new Error('stop after the retry');
         return { tree: base, diff: Buffer.alloc(0) };
       },
-    }, { control: {
+    }, { once: name === 'single', control: {
       boundary: () => ({ stop: undefined, dismissed: new Set<string>(), retries: new Set<string>() }),
       retry: () => undefined,
       async approve() { assert.fail('Unexpected approval'); },
-    } } as never), /stop after the retry/, name);
+    } } as never), name === 'single' ? /no effective changes/ :
+      name === 'reviewer-down' ? /Provider unavailable: reviewer/ : /stop after the retry/, name);
+    assert.equal(attempt, expected.length, name);
     assert.deepEqual(routes, expected, name);
     const routeOf = (provider: string) => [openAiBuilder, claudeBuilder, copilotBuilder].find(route => route.provider === provider)!;
     assert.deepEqual(workspaceUsage.map(event => [event.inference.provider, event.inference.model]),
@@ -559,7 +564,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
     assert.deepEqual(workspaceUsage.map(event => (event.inference as { fallback?: object }).fallback),
       expected.map((_, index) => openAiDown && index === 0 ? receiptTo('outage')
         : inferenceFails && index === 1 ? receiptTo('inference-failure') : undefined), name);
-    assert.deepEqual(log.filter(entry => entry === 'reserve'), openAiDown ? [] : ['reserve'], name);
+    assert.deepEqual(log.filter(entry => entry === 'reserve'), openAiDown || name === 'reviewer-down' ? [] : ['reserve'], name);
     assert.deepEqual(log.filter(entry => entry.startsWith('call:')), expected.map(provider => `call:${provider}`), name);
   }
 

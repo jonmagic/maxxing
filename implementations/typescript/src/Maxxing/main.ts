@@ -235,9 +235,8 @@ async function main(args: string[]): Promise<number> {
       pendingLaunch = { token, entry: { path, bytes: readFileSync(path) } };
       return token;
     };
-    const { runRepositoryLoop, watchRepository } = await import('./native_loop.ts');
-    const run = (signal?: AbortSignal) => runRepositoryLoop(store, state, manifest, launch, signal);
-    return watch ? watchRepository(run, state) : run();
+    const { runRepositoryLoop, watchSelf } = await import('./native_loop.ts');
+    return (watch ? watchSelf : runRepositoryLoop)(store, state, manifest, launch);
   }
   const { dispatch } = await import('./cli.ts');
   if (!args.includes('--json') || args.includes('--follow')) return dispatch(args);

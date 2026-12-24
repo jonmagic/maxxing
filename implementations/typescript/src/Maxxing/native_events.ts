@@ -13,7 +13,7 @@ export type ActiveAttempt = Readonly<{
 export type EventKind = 'engine.started' | 'engine.paused' | 'engine.resumed' | 'engine.draining' |
   'approval.requested' | 'approval.decided' | 'approval.cancelled' | 'approval.stale' |
   'attempt.started' | 'attempt.phase' | 'attempt.failed' | 'attempt.succeeded' |
-  'check.finished' | 'review.finished' | 'health.finished' | 'goal.queued' | 'goal.landed' | 'goal.parked' |
+  'check.finished' | 'review.finished' | 'health.finished' | 'goal.queued' | 'goal.deferred' | 'goal.landed' | 'goal.parked' |
   'goal.escalated' | 'goal.improved' | 'rollback.applied' | 'plan.finished' | 'plan.skipped' | 'plan.failed' |
   'provider.outage' | 'action.applied' | 'proposal.held' | 'proposal.admitted' |
   'triage.retry' | 'triage.escalate' | 'triage.failed' | 'inference.usage';
@@ -29,7 +29,7 @@ export type ProposalProvenance = Readonly<{
 }>;
 export type EngineEvent = Readonly<{
   kind: EventKind; goalId?: string; contractHash?: string; attemptId?: string; strategy?: Strategy;
-  outcome?: string; category?: string; firstTry?: boolean; commit?: string; summary: string;
+  outcome?: string; category?: string; retryAt?: number; firstTry?: boolean; commit?: string; summary: string;
   provenance?: ProposalProvenance; inference?: InferenceUsageEvent;
 }>;
 
@@ -133,6 +133,7 @@ export function openEngineEvents(stateDir: string) {
   function emit(event: EngineEvent) {
     const { kind, strategy, firstTry, summary, goalId, contractHash, attemptId, category, outcome, commit, provenance, inference } = event;
     const row = { version: 1, ts: timestamp(), kind, strategy, firstTry, summary: sanitizeSummary(summary),
+      retryAt: kind === 'goal.deferred' && Number.isSafeInteger(event.retryAt) ? event.retryAt : undefined,
       provenance: boundProvenance(provenance),
       inference: kind === 'inference.usage' || inference !== undefined ? boundInferenceUsage(inference) : undefined,
       goalId: goalId && identifier(goalId), contractHash: digest(contractHash), attemptId: attemptId && identifier(attemptId),

@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { EngineFailure } from './native_failures.ts';
 import { createHash } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import { isEditableSourcePath, isSourcePath, sourceProfiles } from './native_profile.ts';
@@ -294,7 +295,9 @@ export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<stri
   const proposal = object(parseContractJson(unwrapJsonFence(reply), 'edit proposal'), ['edits']);
   const language = sourceLanguage(goal.language);
   const authorized = new Set(paths(language, goal.editableFiles, 1, new Set(), true));
-  const edits = array(proposal.edits, 1, maxPaths, 'edit').map((input): Edit => {
+  const items = array(proposal.edits, 0, maxPaths, 'edit');
+  if (!items.length) throw new EngineFailure('no-change', 'Builder returned no edits');
+  const edits = items.map((input): Edit => {
     const deleting = input !== null && typeof input === 'object' && Object.hasOwn(input, 'delete');
     const fields = object(input, deleting ? ['path', 'delete'] : ['path', 'old', 'new']);
     const target = path(language, fields.path);
@@ -306,7 +309,7 @@ export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<stri
     const old = fields.old === null ? null : text(fields.old, maxSourceBytes, 'old', true);
     if (old === '') invalid(`empty old text for ${target}`);
     const replacement = text(fields.new, maxSourceBytes, 'new', true);
-    if ((old === null && replacement === '') || old === replacement) invalid(`no-op edit for ${target}`);
+    if ((old === null && replacement === '') || (old === replacement && items.length > 1)) invalid(`no-op edit for ${target}`);
     return Object.freeze({ path: target, old, new: replacement });
   });
 
@@ -361,7 +364,10 @@ export function planEdits(goal: Goal, reply: string, originals: ReadonlyMap<stri
     if (length > maxSourceBytes) invalid(`result exceeds source byte limit for ${target}`);
     chunks.push(original.subarray(cursor));
     const result = Buffer.concat(chunks, length);
-    if (result.equals(original)) invalid(`no-op result for ${target}`);
+    if (result.equals(original)) {
+      if (groups.size === 1 && !planned.size) throw new EngineFailure('no-change', `Builder returned a no-op result for ${target}`);
+      invalid(`no-op result for ${target}`);
+    }
     planned.set(target, result);
   }
   return planned;

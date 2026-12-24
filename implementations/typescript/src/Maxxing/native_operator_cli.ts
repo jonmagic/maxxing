@@ -217,7 +217,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
     pause: { min: 1, max: 1, options: { reason: text } },
     resume: { min: 1, max: 1, options: {} },
     drain: { min: 1, max: 1, options: { reason: text } },
-    retry: { min: 2, max: 2, options: { guidance: text } },
+    retry: { min: 2, max: 2, options: { guidance: text, once: flag } },
     dismiss: { min: 2, max: 2, options: { reason: text } },
     approve: { min: 2, max: 2, options: { attempt: text, commit: text, note: text } },
     reject: { min: 2, max: 2, options: { attempt: text, commit: text, reason: text } },
@@ -299,7 +299,7 @@ export async function dispatchOperator(command: string, args: readonly string[])
       case 'pause': actions.pauseEngine(first, value('reason')); break;
       case 'resume': actions.resumeEngine(first); break;
       case 'drain': actions.drainEngine(first, value('reason')); break;
-      case 'retry': actions.requestGoalRetry(first, second, value('guidance')); break;
+      case 'retry': actions.requestGoalRetry(first, second, value('guidance'), { once: values.once === true }); break;
       case 'dismiss': actions.dismissGoal(first, second, value('reason')); break;
       case 'approve':
       case 'reject': {

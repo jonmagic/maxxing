@@ -19,6 +19,24 @@ export class EngineFailure extends Error {
   }
 }
 
+export class BudgetExhausted extends EngineFailure {
+  readonly retryAt?: number;
+  constructor(retryAt?: number) {
+    super('budget-exhausted', 'Codex build allowance exhausted for the rolling 24-hour window');
+    this.retryAt = retryAt;
+  }
+}
+
+// A failed repair can leave two distinct facts: a rejected candidate spent
+// one dispatch, while the provider or budget now determines when to wake.
+export class DeferredRepair extends EngineFailure {
+  readonly candidate: unknown;
+  constructor(candidate: unknown, interruption: unknown) {
+    super(classifyFailure(interruption), failureMessage(interruption), interruption);
+    this.candidate = candidate;
+  }
+}
+
 export function classifyFailure(error: unknown): FailureCategory {
   if (error instanceof Error && 'category' in error) {
     const category = [...counted, ...uncounted].find(value => value === error.category);
@@ -179,12 +197,16 @@ export function openFailureHistory(stateDir: string, events: EngineEvents) {
         }
       }
     },
-    escalate(goalId: string, contractHash: string | undefined, category: FailureCategory) {
+    escalate(goalId: string, contractHash: string | undefined, category?: FailureCategory) {
       if (!/^[a-z0-9][a-z0-9_.-]{0,255}$/i.test(goalId)) throw new Error('Invalid escalation goal ID');
+      // On restart, reconcile a durable final charge whose repair was
+      // interrupted before the incident could be written. Do this only once.
+      const directory = privateDirectory(join(stateDir, 'escalations'));
+      if (!category && readLocalState(join(directory, `${goalId}.json`)) !== undefined) return;
       const attempts = Object.entries(load()).filter(([hash, entry]) => contractHash ? hash === contractHash : entry.goalId === goalId)
         .flatMap(([, entry]) => entry.history.attempts).sort((a, b) => a.timestamp.localeCompare(b.timestamp)).slice(-16);
       const actions = ['Clarify the contract', 'Retry with guidance', 'Dismiss'];
-      const directory = privateDirectory(join(stateDir, 'escalations'));
+      category ??= attempts.findLast(row => row.category && isCounted(row.category))?.category ?? 'interrupted';
       save(join(directory, `${goalId}.json`), { goalId, contractHash, category, attempts, actions });
       const rows = attempts.map(row => `| ${row.attempt} | ${row.strategy} | ${row.outcome} | ${row.category ?? '-'} | ${row.timestamp} |`);
       writeAtomic(join(directory, `${goalId}.md`), [`# Goal ${goalId}`, '', `Parked: ${category}`, '',
@@ -203,13 +225,19 @@ export function openFailureHistory(stateDir: string, events: EngineEvents) {
 
 export type AttemptState = { events?: EngineEvents; history?: ReturnType<typeof openFailureHistory> };
 
-export function goalAttempts(state: AttemptState, goalId: string, contractHash: string, baseCommit: string) {
+export function goalAttempts(state: AttemptState, goalId: string, contractHash: string, baseCommit: string, onCounted?: (error: unknown) => void) {
   const prior = state.history?.read(contractHash);
   let number = prior?.total ?? 0;
   let history = prior?.attempts ?? [];
   let diagnostic = prior?.diagnostic;
+  // Dispatch-local only. A later outage must never recharge a previous run.
+  let countedFailure: unknown;
   let active: { id: string; strategy: Strategy; events?: AttemptEvents } | undefined;
   return {
+    dispatchFailure(error: unknown) {
+      return countedFailure !== undefined && !isCounted(classifyFailure(error))
+        ? new DeferredRepair(countedFailure, error) : error;
+    },
     strategy: () => nextStrategy(history),
     previous: () => history.at(-1),
     diagnostic: () => diagnostic,
@@ -235,10 +263,14 @@ export function goalAttempts(state: AttemptState, goalId: string, contractHash: 
       const row: AttemptRecord = { attempt: id, strategy, outcome: 'failed', category, tree,
         timestamp: new Date().toISOString(), signature: failureSignature(category, message) };
       try {
+        if (countedFailure === undefined && isCounted(category)) onCounted?.(error);
         events?.emit({ kind: 'attempt.failed', outcome: 'failed', category, summary: `Attempt failed: ${category}` });
         state.history?.record(goalId, contractHash, row, message);
         history = [...history, row].slice(-16);
-        if (isCounted(category)) diagnostic = message;
+        if (isCounted(category)) {
+          countedFailure = error;
+          diagnostic = message;
+        }
         if (category !== 'oscillation' && oscillates(history)) {
           throw new EngineFailure('oscillation', 'Repair stalled: failure or candidate oscillates', error);
         }

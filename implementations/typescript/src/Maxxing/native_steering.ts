@@ -112,6 +112,8 @@ function within(root: string, path: string): boolean {
   return suffix === '' || (suffix !== '..' && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix));
 }
 
+export class UnsafeSteeringPath extends Error {}
+
 // Resolves a validated repository path and rejects anything whose real location escapes the repository root,
 // including a symlink in any parent directory.
 export function resolveRepoPath(root: string, path: string): string | undefined {
@@ -121,10 +123,10 @@ export function resolveRepoPath(root: string, path: string): string | undefined 
   if (!lstatSync(absolute, { throwIfNoEntry: false })) {
     let parent = absolute;
     while (parent !== realRoot && !lstatSync(parent, { throwIfNoEntry: false })) parent = join(parent, '..');
-    if (!within(realRoot, realpathSync.native(parent))) throw new Error(`Path escapes the repository: ${path}`);
+    if (!within(realRoot, realpathSync.native(parent))) throw new UnsafeSteeringPath(`Path escapes the repository: ${path}`);
     return undefined;
   }
-  if (!within(realRoot, realpathSync.native(absolute))) throw new Error(`Path escapes the repository: ${path}`);
+  if (!within(realRoot, realpathSync.native(absolute))) throw new UnsafeSteeringPath(`Path escapes the repository: ${path}`);
   return absolute;
 }
 
@@ -132,7 +134,7 @@ function readDoc(root: string, path: string): SteeringDoc | undefined {
   const absolute = resolveRepoPath(root, path);
   if (absolute === undefined) return undefined;
   const info = lstatSync(absolute);
-  if (!info.isFile()) throw new Error(`Steering doc is not a regular file: ${path}`);
+  if (!info.isFile()) throw new UnsafeSteeringPath(`Steering doc is not a regular file: ${path}`);
   const raw = readTextFile(absolute, 4 * 1024 * 1024) ?? '';
   const text = sanitizeText(raw, maxDocBytes).trim();
   return Object.freeze({ path, text, truncated: Buffer.byteLength(raw.trim(), 'utf8') > maxDocBytes });

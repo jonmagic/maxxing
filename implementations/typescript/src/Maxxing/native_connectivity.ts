@@ -1,8 +1,8 @@
 import { join } from 'node:path';
 import { readLocalState, writeAtomic, type EngineEvents } from './native_events.ts';
 import { classifyFailure, EngineFailure, type FailureCategory } from './native_failures.ts';
+import type { Provider } from './native_contracts.ts';
 
-type Provider = 'openai' | 'copilot' | 'claude';
 type Route = { provider: Provider };
 type ProviderCategory = Extract<FailureCategory, 'provider-outage' | 'rate-limit' | 'network'>;
 type Health = {
@@ -34,6 +34,11 @@ export function openConnectivity(stateDir: string, events: EngineEvents, now = D
   }
   return {
     assertAvailable,
+    nextRetry() {
+      const time = now();
+      const until = Object.values(read()).map(entry => Date.parse(entry?.backoffUntil ?? '')).filter(at => at > time);
+      return until.length ? Math.min(...until) : undefined;
+    },
     async call<T>(route: Route, work: () => Promise<T>): Promise<T> {
       assertAvailable(route);
       const { provider } = route;

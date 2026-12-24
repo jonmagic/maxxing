@@ -10,7 +10,7 @@ const usage = `Usage: maxxing-typescript --help | --version | selfcheck
   telemetry STATE [--json]
   improvements STATE [--json]
   pause STATE [--reason TEXT] | resume STATE | drain STATE [--reason TEXT]
-  retry STATE ID [--guidance TEXT] | dismiss STATE ID [--reason TEXT]
+  retry STATE ID [--once] [--guidance TEXT] | dismiss STATE ID [--reason TEXT]
   approve STATE ID --attempt ATTEMPT --commit SHA [--note TEXT]
   reject STATE ID --attempt ATTEMPT --commit SHA [--reason TEXT]
   hypothesis STATE ID --claim TEXT --baseline TEXT --comparison TEXT --rule TEXT [--replay-study retry-analysis]
@@ -53,11 +53,9 @@ async function run(args: readonly string[]): Promise<number> {
 
 async function runTarget(args: readonly string[]): Promise<number> {
   try {
-    const { runTargetLoop } = await import('./native_target_loop.ts');
-    const run = (signal?: AbortSignal) => runTargetLoop(args[1], args[2], args[3], args[4], signal);
-    if (args[5] !== '--watch') return await run();
-    const { watchRepository } = await import('./native_loop.ts');
-    return await watchRepository(run, args[2]);
+    const { runTargetLoop, watchTarget } = await import('./native_target_loop.ts');
+    const run = args[5] === '--watch' ? watchTarget : runTargetLoop;
+    return await run(args[1], args[2], args[3], args[4]);
   } catch (error) {
     console.error(`Target queue failed: ${error instanceof Error ? error.message : String(error)}`);
     return 1;

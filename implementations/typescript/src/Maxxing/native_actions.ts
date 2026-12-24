@@ -11,7 +11,7 @@ import type { PendingApproval } from './native_operator_state.ts';
 // consumePendingActions, so no action ever waits on or blocks the engine.
 export type PauseRecord = Readonly<{ pausedAt: string; reason?: string }>;
 export type DrainRecord = Readonly<{ requestedAt: string; reason?: string }>;
-export type RetryRequest = Readonly<{ goalId: string; requestedAt: string; guidance?: string; resetBudget: true }>;
+export type RetryRequest = Readonly<{ goalId: string; requestedAt: string; guidance?: string; resetBudget: boolean }>;
 export type DismissRecord = Readonly<{ goalId: string; dismissedAt: string; reason?: string }>;
 export type ApprovalDecision = 'approve' | 'reject';
 export type ApprovalRecord = Readonly<{
@@ -91,14 +91,23 @@ export function drainEngine(stateDir: string, reason?: string, options: Clock = 
   return record;
 }
 
-export function requestGoalRetry(stateDir: string, goalId: string, guidance?: string, options: Clock = {}): RetryRequest {
+export function requestGoalRetry(stateDir: string, goalId: string, guidance?: string, options: Clock & { once?: boolean } = {}): RetryRequest {
   requireDirectory(stateDir);
   assertGoalId(goalId);
   const text = bounded(guidance, maxGuidanceBytes);
-  const record: RetryRequest = Object.freeze({ goalId, requestedAt: timestamp(options), ...(text ? { guidance: text } : {}), resetBudget: true });
-  writeJsonAtomic(goalFile(stateDir, stateFiles.retryRequests, goalId), record);
-  removeFile(goalFile(stateDir, stateFiles.dismissed, goalId));
-  appendEvent(stateDir, { kind: 'action.applied', category: 'retry', goalId, summary: text ? 'Retry requested with guidance' : 'Retry requested', ts: record.requestedAt });
+  if (options.once) {
+    const escalation = readJsonFile(goalFile(stateDir, stateFiles.escalations, goalId));
+    const failures = readJsonFile(join(stateDir, stateFiles.failures));
+    if (!isRecord(escalation) || escalation.goalId !== goalId || !isRecord(failures) || !Object.hasOwn(failures, goalId) ||
+        readJsonFile(goalFile(stateDir, stateFiles.dismissed, goalId)) ||
+        readJsonFile(goalFile(stateDir, stateFiles.retryRequests, goalId))) {
+      throw new Error('A single retry requires an escalated goal without a dismissal or pending retry');
+    }
+  }
+  const record: RetryRequest = Object.freeze({ goalId, requestedAt: timestamp(options), ...(text ? { guidance: text } : {}), resetBudget: !options.once });
+  writeJsonAtomic(goalFile(stateDir, stateFiles.retryRequests, goalId), record, options.once === true);
+  if (!options.once) removeFile(goalFile(stateDir, stateFiles.dismissed, goalId));
+  appendEvent(stateDir, { kind: 'action.applied', category: 'retry', goalId, summary: options.once ? 'Single retry requested without resetting budget' : text ? 'Retry requested with guidance' : 'Retry requested', ts: record.requestedAt });
   return record;
 }
 
@@ -185,9 +194,9 @@ export function readRejectionFeedback(stateDir: string, goalId: string): Rejecti
 }
 
 export function parseRetryRequest(value: unknown, goalId: string): RetryRequest {
-  if (!isRecord(value) || value.goalId !== goalId || typeof value.requestedAt !== 'string' || value.resetBudget !== true ||
+  if (!isRecord(value) || value.goalId !== goalId || typeof value.requestedAt !== 'string' || typeof value.resetBudget !== 'boolean' ||
     (value.guidance !== undefined && typeof value.guidance !== 'string')) throw new Error('invalid retry request');
-  return Object.freeze({ goalId, requestedAt: value.requestedAt, ...(typeof value.guidance === 'string' ? { guidance: sanitizeText(value.guidance, maxGuidanceBytes) } : {}), resetBudget: true });
+  return Object.freeze({ goalId, requestedAt: value.requestedAt, ...(typeof value.guidance === 'string' ? { guidance: sanitizeText(value.guidance, maxGuidanceBytes) } : {}), resetBudget: value.resetBudget });
 }
 
 export function parseDismissRecord(value: unknown, goalId: string): DismissRecord {
