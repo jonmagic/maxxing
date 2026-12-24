@@ -2,10 +2,45 @@ import assert from 'node:assert/strict';
 import { finishLoop, loopSnapshot, readLandedTrailers, runLoop, singleGoalManifest, splitLoopManifest } from './native_loop.ts';
 import { validateLoopFailuresFixture } from './native_loop_failures_check.ts';
 import { validateLoopPlannerFixture } from './native_loop_planner_check.ts';
+import { nextAction } from './native_scheduler.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
 
+// Exhaust small dependency graphs against the original goals and receipts,
+// independent of the scheduler's derived readiness states.
+function checkProgress(): void {
+  const ids = ['a', 'b', 'c'];
+  const dependencies = [[], ['a'], ['b'], ['a', 'c'], ['missing']];
+  const flags = [false, true];
+  let count = 0;
+  for (const a of dependencies) for (const b of dependencies) for (const c of dependencies) {
+    const goals = [goal('a', ...a), goal('b', ...b), goal('c', ...c)];
+    // Each goal can be unfinished, landed or parked.
+    for (let assignment = 0; assignment < 27; assignment++) {
+      const states = ids.map((_, i) => Math.floor(assignment / 3 ** i) % 3);
+      const landed = new Set(ids.filter((_, i) => states[i] === 1));
+      const parked = new Set(ids.filter((_, i) => states[i] === 2));
+      const eligible = goals.find((g, i) => states[i] === 0 && g.dependsOn.every(id => landed.has(id)));
+      for (const planning of flags) {
+        const snapshot = loopSnapshot(goals, landed, parked, planning ? 'keep improving' : undefined);
+        for (const paused of flags) for (const tipHealthy of flags) for (const slots of [0, 1]) {
+          const action = nextAction({ ...snapshot, paused, tipHealthy, slots });
+          if (paused) assert.deepEqual(action, { kind: 'wait', reason: 'paused', wakeOn: 'resume' });
+          else if (!tipHealthy) assert.equal(action.kind, 'repair');
+          else if (!slots) assert.deepEqual(action, { kind: 'wait', reason: 'no-slot', wakeOn: 'slot-released' });
+          else if (eligible) assert.deepEqual(action, { kind: 'dispatch', taskId: eligible.id });
+          else if (planning) assert.equal(action.kind, 'plan');
+          else assert.deepEqual(action, { kind: 'wait', reason: 'idle', wakeOn: 'new-goal' });
+          count++;
+        }
+      }
+    }
+  }
+  assert.equal(count, 54_000);
+}
+
 export async function validateLoopFixture(): Promise<void> {
+  checkProgress();
   const { goals, objective, queue } = splitLoopManifest({
     label: 'preserved',
     goals: [{ id: 'child', dependsOn: ['parent'], body: 'unchanged' }, { id: 'parent' }],
