@@ -412,6 +412,19 @@ export async function validateResilienceFixture(): Promise<void> {
       rmSync(duplicateState, { recursive: true });
     }
 
+    for (const history of [undefined, '{}']) {
+      const emptyState = mkdtempSync(join(tmpdir(), 'maxxing-empty-journal-'));
+      try {
+        if (history) writeFileSync(join(emptyState, 'attempt-history.json'), history);
+        assert.deepEqual(findImprovementProposals(emptyState).proposals, []);
+        assert.deepEqual(derivePreventionTasks(emptyState), []);
+        writeFileSync(join(emptyState, 'events.jsonl'), '{"version":1,');
+        assert.throws(() => findImprovementProposals(emptyState), /Incomplete event journal/);
+      } finally {
+        rmSync(emptyState, { recursive: true });
+      }
+    }
+
     const legacyState = mkdtempSync(join(tmpdir(), 'maxxing-legacy-'));
     try {
       const signature = failureSignature('check-failed', 'shared failure');

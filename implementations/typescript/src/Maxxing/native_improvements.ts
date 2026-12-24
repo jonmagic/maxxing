@@ -420,7 +420,7 @@ export function findImprovementProposals(stateDir: string): ImprovementReport {
     }
   }
 
-  const trials = replayRetries(attempts.size ? readEvidenceJournal(stateDir) ?? [] : [], attempts);
+  const trials = replayRetries(readEvidenceJournal(stateDir) ?? [], attempts);
   const byId = new Map<string, ImprovementProposal>();
   for (const group of groups.values()) {
     if (group.goals.size < 2) continue;
