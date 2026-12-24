@@ -755,6 +755,8 @@ export async function runLoop(
       if (operator) failures = parseFailures(state?.readFailures() ?? null);
       const count = Object.hasOwn(failures, action.taskId) ? failures[action.taskId].count : 0;
       const id = action.taskId;
+      // A retry can disappear between scheduling and claiming it.
+      if (operator && !request && count >= maxAttempts(id)) continue;
       // The lease has a single writer. Persist a provisional charge before
       // repair so a hard restart cannot buy another free dispatch. On failure
       // failGoal computes the final charge from the same pre-dispatch state.

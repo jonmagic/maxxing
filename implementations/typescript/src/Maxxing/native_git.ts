@@ -432,7 +432,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
     const options = config ? [] : [`--git-dir=${store}`, '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', '-c', 'core.attributesFile=/dev/null', '-c', 'core.quotePath=true', '-c', 'core.ignorecase=false', '-c', 'core.precomposeUnicode=false'];
     return io.runCommand([executable, '--no-replace-objects', ...options, ...args], {
       cwd: config ? '/' : store, env: index ? { ...env, GIT_INDEX_FILE: index } : env,
-      stdin, timeoutMs: 10000, maxOutputBytes: config ? 16384 : cap,
+      stdin, timeoutMs: 30000, maxOutputBytes: config ? 16384 : cap,
     });
   }
   // One extra read across target pinning, history and builder input reads.

@@ -156,6 +156,23 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     writeFileSync(join(retryDir, 'escalations/invalid.json'), JSON.stringify({ goalId: 'invalid', category: 'review-invalid' }), { mode: 0o600 });
     assert.equal(retry().resetBudget, false);
     assert.throws(retry);
+    // Withdraw the request after the scheduler sees it but before the claim.
+    let claims = 0;
+    await runLoop([goal('invalid')], {
+      readLanded: () => new Set(),
+      runGoal() { assert.fail('dispatched without a retry'); },
+      reportFailure() { assert.fail('unexpected failure'); },
+    }, undefined, files, undefined, {
+      ...gate,
+      retry(id) {
+        claims++;
+        rmSync(join(retryDir, 'retry-requests', id + '.json'));
+        return gate.retry(id);
+      },
+    });
+    assert.equal(claims, 1);
+    assert.equal(parseFailures(files.readFailures()).invalid.count, 2);
+    assert.equal(retry().resetBudget, false);
     let calls = 0;
     for (let pass = 0; pass < 2; pass++) {
       await runLoop([goal('invalid')], {
