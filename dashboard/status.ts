@@ -26,7 +26,7 @@ export type ActiveAttempt = {
 export type EngineEvent = {
   ts: number; kind: string; goalId: string | null; attemptId: string | null; strategy: string | null;
   outcome: string | null; category: string | null; firstTry: boolean | null; commit: string | null; summary: string;
-  contractHash?: string | null;
+  contractHash?: string | null; retryAt?: number;
   inference?: InferenceCall | null;
 };
 // A null count means the provider did not report it.
@@ -373,6 +373,8 @@ function parseEvent(line: string): EngineEvent | undefined {
   return {
     ts, kind, goalId: idPattern.test(goal) ? goal : null, attemptId: label(value.attemptId) || null,
     strategy: label(value.strategy) || null, outcome: safeCategory(value.outcome), category: safeCategory(value.category),
+    ...(kind === 'goal.deferred' && typeof value.retryAt === 'number' && Number.isSafeInteger(value.retryAt) &&
+      value.retryAt > ts && value.retryAt <= ts + 86400000 && { retryAt: value.retryAt }),
     firstTry: typeof value.firstTry === 'boolean' ? value.firstTry : null,
     commit: /^[a-f0-9]{7,64}$/.test(commit) ? commit : null, summary: scrub(value.summary),
     contractHash: /^[a-f0-9]{64}$/.test(text(value.contractHash)) ? text(value.contractHash) : null,
@@ -1139,7 +1141,9 @@ export function buildPlanning(input: PlanningInput): Planning {
   if (engine.active?.live && engine.active.goalId === 'planner') readiness.push({ kind: 'planning-active', count: null, detail: 'A planning attempt is running' });
   if (skip === 'cooldown' && !stale) readiness.push({ kind: 'cooldown', count: null, detail: 'Planner is waiting out its cooldown' });
   if (held > 0) readiness.push({ kind: 'needs-human', count: held, detail: 'Proposals are held for a human admission decision' });
-  else if (skip === 'escalations-pending' || skip === 'retry-pending') readiness.push({ kind: 'needs-human', count: null, detail: `Planning skipped: ${skip}` });
+  else if (skip === 'budget-exhausted' && !stale) readiness.push({ kind: 'cooldown', count: null, detail: 'Waiting for the rolling build allowance' });
+  else if (skip === 'retry-pending' && !stale) readiness.push({ kind: 'cooldown', count: null, detail: 'Planning waits for unfinished work to retry' });
+  else if (skip === 'escalations-pending') readiness.push({ kind: 'needs-human', count: null, detail: `Planning skipped: ${skip}` });
   if (engine.paused) readiness.push({ kind: 'paused', count: null, detail: 'The engine is paused' });
   const exhausted = skip === 'empty-pass-limit' || (input.planner?.emptyPasses ?? 0) >= 3;
   if (exhausted) readiness.push({ kind: 'exhausted', count: input.planner?.emptyPasses ?? null, detail: 'Planner stopped after empty passes for this direction' });

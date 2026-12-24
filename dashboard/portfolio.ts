@@ -161,7 +161,10 @@ export async function collectPortfolio(root: string) {
     const paused = stopped || await present(join(base,'PAUSE')) || !!run.engine.paused;
     const last = run.landings[0];
     const observed = Date.now();
-    return { ...common, error: false as const, hold, paused, draining: !!run.engine.draining, engine: run.engine.state,
+    const [latest, deferred] = run.engine.events;
+    const budgetUntil = latest?.kind === 'plan.skipped' && latest.category === 'budget-exhausted' &&
+      deferred?.kind === 'goal.deferred' && deferred.retryAt && deferred.retryAt > observed ? deferred.retryAt : null;
+    return { ...common, budgetUntil, error: false as const, hold, paused, draining: !!run.engine.draining, engine: run.engine.state,
       attempt: attempt && { live: attempt.live && !!attempt.updatedAt && observed >= attempt.updatedAt && observed - attempt.updatedAt < 35000,
         baseline: attempt.phase === 'health-checking' && !run.engine.events.some(e => e.attemptId === attempt.attemptId && e.kind === 'review.finished' && e.outcome === 'approved'), goal: slug(attempt.goalId), since: attempt.startedAt,
         phase: fixed(attempt.phase, ['building','checking','reviewing','health-checking','health','landing','planning','repairing','preparing','awaiting-approval','rolling-back']) },
@@ -171,7 +174,8 @@ export async function collectPortfolio(root: string) {
       next: slug(run.goals.find(g => g.state === 'ready')?.id),
       last: last ? { commit: last.commit, time: last.time, goal: slug(last.goal) } : null,
       events: run.engine.events.flatMap(e => {
-        const kind = fixed(e.kind, ['goal.landed','goal.escalated','attempt.started','attempt.failed','review.finished',
+        if (e.kind === 'plan.skipped' && e.category === 'budget-exhausted') return [];
+        const kind = fixed(e.kind, ['goal.deferred','goal.landed','goal.escalated','attempt.started','attempt.failed','review.finished',
           'check.finished','health.finished','approval.requested','engine.started','goal.queued','action.applied']);
         return kind ? [{ kind, ts: e.ts, goal: slug(e.goalId), outcome: fixed(e.outcome, ['rejected','approved','passed','failed']) }] : [];
       }).slice(0, 7),

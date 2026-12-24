@@ -3,7 +3,7 @@ import type { Portfolio } from './portfolio.ts';
 type Lane = Portfolio['lanes'][number];
 const stages = ['Queue', 'Build', 'Check', 'Review', 'Health', 'Land', 'GitHub'];
 const phases: Record<string, number> = { planning: 0, preparing: 0, 'rolling-back': 5, building: 1, repairing: 1, checking: 2, reviewing: 3, 'health-checking': 4, health: 4, landing: 5 };
-const labels: Record<string,string> = { 'goal.landed':'Landed', 'goal.escalated':'Escalated', 'attempt.started':'Started',
+const labels: Record<string,string> = { 'goal.deferred':'Build allowance exhausted', 'goal.landed':'Landed', 'goal.escalated':'Escalated', 'attempt.started':'Started',
   'attempt.failed':'Attempt failed', 'review.finished':'Review', 'check.finished':'Checks', 'health.finished':'Health',
   'approval.requested':'Approval requested', 'engine.started':'Engine started', 'goal.queued':'Queued', 'action.applied':'Action applied' };
 const byId = (id: string) => document.getElementById(id)!;
@@ -60,6 +60,8 @@ function describe(lane: Lane): [string,number,string,string] {
   if (lane.queued) return ['wait',0,'Waiting for capacity',waiting];
   if (lane.selected) return ['wait',0,'Selected','Waiting for a launch'];
   if (lane.worker === 'PROVIDER-HOLD') return ['stop',0,'Provider on hold','New provider calls stopped'];
+  if (lane.budgetUntil && (!lane.worker || lane.worker === 'retry-wait'))
+    return ['wait',-1,'Build allowance exhausted','Available ' + new Date(lane.budgetUntil).toLocaleString([], {weekday:'short',hour:'2-digit',minute:'2-digit'})];
   if (lane.worker === 'retry-wait') return ['wait',0,'Retry pending','Waiting for backoff'];
   if (lane.engine === 'backoff' || lane.worker === 'provider-cooldown') return ['wait',0,'Cooling down','Waiting for provider'];
   if (lane.attention.length) return ['stop',lane.attention.some(n=>n.kind==='approval') ? 3 : 0,'Needs review',lane.attention[0].goal ?? 'Check the agent'];

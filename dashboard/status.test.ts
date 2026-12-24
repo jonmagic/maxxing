@@ -838,6 +838,10 @@ test('unit: planning keeps empty queues, outages and stale records from implying
   const active = plan([], { engine: { state: 'active', paused: null, active: { live: true, goalId: 'planner' } } as never });
   assert.deepEqual(kinds(active), ['planning-active']);
   assert.equal(active.recommendation.kind, 'none');
+  const retry = plan([planGoal('pending','ready')], { events: [planEvent('plan.skipped', { category:'retry-pending' })] });
+  assert.ok(kinds(retry).includes('cooldown') && !kinds(retry).includes('needs-human'));
+  const limited = plan([planGoal('limited','ready')], { events: [planEvent('plan.skipped', { category:'budget-exhausted' })] });
+  assert.ok(kinds(limited).includes('cooldown') && !kinds(limited).includes('needs-human'));
   const exhaustedState = { planner: { finishedAt: NOW, emptyPasses: 3 } };
   const outage = plan([], { engine: { state: 'error', paused: null, active: null }, ...exhaustedState });
   assert.equal(outage.health, 'outage');
@@ -1807,6 +1811,9 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   const row = elements.get('lanes')!.children[0];
   assert.equal(row.className,'lane wait');
   assert.match(text(row),/Selected/);
+  stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'retry-wait',budgetUntil:now.time+60000}],time:++now.time});
+  assert.match(text(row),/Build allowance exhausted.*Available/);
+
   const active = {...lane,attempt:{phase:'reviewing',live:true,goal:'demo'}};
   stream.emit('snapshot',{...data,lanes:[active],time:++now.time});
   assert.equal(row.className,'lane run');
