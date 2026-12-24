@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { CommandStalledError } from './native_command.ts';
 import { requestGoalRetry } from './native_actions.ts';
 import { openEngineEvents } from './native_events.ts';
-import { EngineFailure, goalAttempts, openFailureHistory } from './native_failures.ts';
+import { BudgetExhausted, EngineFailure, goalAttempts, openFailureHistory } from './native_failures.ts';
 import { NativeInferenceError } from './native_inference.ts';
 import { parseFailures, recordFailure, repositoryLoopState, runLoop } from './native_loop.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
@@ -92,35 +92,57 @@ export async function validateLoopFailuresFixture(): Promise<void> {
       assert.equal(requestGoalRetry(dir, 'repair', undefined, { once:true }).resetBudget, false);
     } finally { rmSync(dir, { recursive:true, force:true }); }
   }
-  // A final command timeout is known to precede landing. Re-pinning a large
+  // A terminal candidate rejection precedes landing. Re-pinning a large
   // target only to return idle can hold shared admission long after escalation.
-  for (const scenario of ['terminal', 'sibling', 'retry', 'uncertain'] as const) {
-    const work = [goal('done'), goal('stalled')];
-    if (scenario === 'sibling') work.push(goal('other'));
-    const completed = new Set(['done']);
-    const attempts: string[] = [];
-    let scans = 0;
-    const retries = new Set<string>();
-    const result = await runLoop(work, {
-      readLanded() { scans++; return new Set(completed); },
+  for (const rejection of [new CommandStalledError('timeout'), new EngineFailure('check-failed', 'format'),
+    new EngineFailure('review-rejected', 'rejected')]) {
+    for (const scenario of ['terminal', 'sibling', 'retry', 'uncertain', 'blocked', 'dismissed', 'exhausted', 'pause'] as const) {
+      const work = [goal('done'), goal('stalled')];
+      if (scenario === 'blocked') work.push(goal('child', 'stalled'));
+      if (scenario === 'sibling' || scenario === 'dismissed' || scenario === 'exhausted') work.push(goal('other'));
+      const dismissed = new Set(scenario === 'dismissed' ? ['other'] : []);
+      const saved = scenario === 'exhausted' ? JSON.stringify({ other: { count: 1, reason: 'spent' } }) : null;
+      const completed = new Set(['done']);
+      const attempts: string[] = [];
+      let scans = 0;
+      const retries = new Set<string>();
+      const result = await runLoop(work, {
+        readLanded() { scans++; return new Set(completed); },
+        runGoal(id) {
+          attempts.push(id);
+          if (attempts.length === 1) {
+            if (scenario === 'retry') retries.add(id);
+            if (scenario === 'uncertain') throw new Error('checks rejected after uncertain ref update');
+            throw rejection;
+          }
+          completed.add(id);
+        },
+        reportFailure() {},
+      }, undefined, { readFailures: () => saved, readState: () => undefined, writeState() {} }, undefined, {
+        boundary: () => ({ stop: scenario === 'pause' && attempts.length ? 'paused' : undefined, retries, dismissed }),
+        retry(id) { retries.delete(id); return undefined; }, async approve() { assert.fail('unexpected approval'); },
+      }, () => 1);
+      assert.equal(result.status, scenario === 'retry' ? 0 : 1);
+      assert.deepEqual(attempts, scenario === 'retry' ? ['stalled', 'stalled'] :
+        scenario === 'sibling' ? ['stalled', 'other'] : ['stalled']);
+      if (scenario === 'pause') assert.equal(result.line, 'wait paused resume');
+      const rescan = scenario === 'sibling' || scenario === 'retry' || scenario === 'uncertain';
+      assert.equal(scans, rescan ? attempts.length + 1 : 1, scenario);
+    }
+  }
+
+  // A terminal failure on the second goal must preserve the first goal's wake.
+  for (const watch of [false, true]) {
+    const result = await runLoop([goal('deferred'), goal('terminal')], {
+      readLanded: () => new Set(),
       runGoal(id) {
-        attempts.push(id);
-        if (attempts.length === 1) {
-          if (scenario === 'retry') retries.add(id);
-          if (scenario === 'uncertain') throw new Error('uncertain ref update');
-          throw new CommandStalledError('timeout');
-        }
-        completed.add(id);
+        if (id === 'deferred') throw watch ? new EngineFailure('network', 'offline') : new BudgetExhausted(123456);
+        throw new EngineFailure('check-failed', 'format');
       },
+      retryAt: watch ? () => 123456 : undefined,
       reportFailure() {},
-    }, undefined, undefined, undefined, {
-      boundary: () => ({ stop: undefined, retries, dismissed: new Set<string>() }),
-      retry(id) { retries.delete(id); return undefined; }, async approve() { assert.fail('unexpected approval'); },
-    }, () => 1);
-    assert.equal(result.status, scenario === 'retry' ? 0 : 1);
-    assert.deepEqual(attempts, scenario === 'retry' ? ['stalled', 'stalled'] :
-      scenario === 'sibling' ? ['stalled', 'other'] : ['stalled']);
-    assert.equal(scans, scenario === 'terminal' ? 1 : attempts.length + 1, scenario);
+    }, undefined, undefined, undefined, undefined, () => 1);
+    assert.equal(result.wakeAt, 123456);
   }
 
   const retryDir = mkdtempSync(join(tmpdir(), 'maxxing-single-retry-'));

@@ -644,11 +644,14 @@ export async function runLoop(
   let plannedThisRun = false;
   let landedThisRun = false;
   let dispatched: string | undefined;
+  let afterRejection: ReadonlySet<string> | undefined;
   for (;;) {
     const stop = operator?.boundary().stop;
     if (stop) return { line: `wait ${stop} ${stop === 'stopped' ? 'signal' : 'resume'}`, status: stop === 'paused' ? 1 : 0 };
     const landingTip = planner === undefined ? undefined : await planner.readTip();
-    const landed = await io.readLanded(landingTip, known, admitted);
+    const previous = afterRejection;
+    afterRejection = undefined;
+    const landed: ReadonlySet<string> = previous ?? await io.readLanded(landingTip, known, admitted);
     if (dispatched !== undefined) {
       if (landed.has(dispatched)) landedThisRun = true;
       else failGoal(dispatched, new Error('goal did not land on main'));
@@ -671,6 +674,9 @@ export async function runLoop(
     // Keep the order among peers, but finish ready automatic siblings before
     // opening an approval wait on a candidate pinned to the current parent.
     let action = nextAction(snapshot);
+    // Reuse a scan only to decide how to wait. A new dispatch always
+    // needs fresh history, health and a verified pin.
+    if (previous && action.kind === 'dispatch') continue;
     const approval = io.approvalLast;
     if (approval && action.kind === 'dispatch' && approval(action.taskId, admitted.get(action.taskId))) {
       const automatic = snapshot.tasks.find(task => task.state === 'ready' && !approval(task.id, admitted.get(task.id)));
@@ -766,12 +772,11 @@ export async function runLoop(
       if ((error instanceof DeferredRepair ? error.cause : error) instanceof QueueChanged) {
         return { line: 'reload changed queue', status: 1, again: true };
       }
-      // Command stalls precede landing. Release the lease without re-pinning
-      // the whole repository when a finite queue has no work left.
-      if (!planner && error instanceof CommandStalledError && (!io.retryAt || failures[action.taskId]?.count >= maxAttempts(action.taskId)) &&
-          scheduled.every(({ id }) => landed.has(id) || failedThisRun.has(id))) {
-        const controls = operator?.boundary();
-        if (!controls?.stop && !controls?.retries.size) return { line: 'wait idle new-goal', status: 1 };
+      // These typed failures precede the ref update. Let the scheduler
+      // settle the finite queue without another full history walk.
+      if (!planner && (error instanceof CommandStalledError || (error instanceof EngineFailure &&
+          (error.category === 'check-failed' || error.category === 'review-rejected')))) {
+        afterRejection = landed;
       }
     }
   }
