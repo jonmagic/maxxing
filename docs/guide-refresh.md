@@ -1,6 +1,6 @@
 # Bring Maxxing up to the updated engine guide
 
-The guide update turns lessons from a running continuous software engine into specific proofs. Each Maxxing implementation runs those proofs before taking on more responsibility. The baseline is guide commit `7e7bcf8`, and the requirements below track the changes through `8f2299f`. [Guide comparison](https://github.com/jonmagic/thisistheway.to/compare/7e7bcf8d01c5009d65015541d67b7eda7aa6be41...8f2299f45d4237b10210ab59735c898002079dee)
+The guide update turns lessons from a running continuous software engine into specific proofs. Only TypeScript is running these proofs while the [multilingual roadmap](../AMBITION.md) is paused. The baseline is guide commit `7e7bcf8`, and the requirements below track the changes through `8f2299f`. [Guide comparison](https://github.com/jonmagic/thisistheway.to/compare/7e7bcf8d01c5009d65015541d67b7eda7aa6be41...8f2299f45d4237b10210ab59735c898002079dee)
 
 ## Shared goals
 
@@ -17,7 +17,9 @@ The guide update turns lessons from a running continuous software engine into sp
 
 Translate each shared goal into small native contracts. Each contract names its writable files and a runnable check. Start each turn from a verified Git tip in a dedicated bare target. Run the native selfcheck, let that runner build and independently review the change, then verify the gate and health receipts. Rebuild from the new tip and replay the same goal to confirm the ref stays fixed and the builder and reviewer do no new work. Replay may record a fresh local health receipt. Keep raw provider receipts in local state and record the commit and proof outcome in Git.
 
-The first pass starts with TypeScript, whose review adapter and focused fixture fit one editable file. Ruby follows using its native queue and fixture. C#'s protected selfcheck and Swift's scripted provider need maintainer edits with this protocol change. Rotate through C#, Swift, Ruby, and TypeScript one runnable contract at a time. When a lane fails a check or review, keep it at its last verified tip and move to the next ready lane. Resume the parked lane once the failure has a specific fix.
+## Historical results
+
+The records below describe earlier runs. Keep all non-TypeScript contracts and verification commands paused.
 
 The first pass sets the OpenAI call allowance to zero. GitHub Copilot supplies the builder and a distinct reviewer model. Each language uses its own disposable target and state for the pilot. Later passes can enable OpenAI when the runners use one shared reservation ledger.
 
@@ -28,7 +30,7 @@ The first pass sets the OpenAI call allowance to zero. GitHub Copilot supplies t
 | C# | Reasoned review passed the protected landing selfcheck and historical replay at `a3f0345`. The native [local status contract](../implementations/csharp/goals/guide-status.json) landed and replayed at `af9cf89`. It reports the exact target tip without inference. |
 | Swift | [Reasoned review](../implementations/swift/goals/guide-review.json) landed and replayed at `816eecf` after the first attempt stopped during health. |
 | Go | [Native landing and cold replay](../implementations/go/README.md#replay-the-self-host-proof) proved on the planner inventory contract. |
-| Java, Python | Use the shared goals while bootstrapping. Join the rotation after the native runner proves its own landing and replay. |
+| Java, Python | Deferred. |
 
 The first pass verifies the verdict format. Durable outage parking belongs to the continuous-work goal.
 
@@ -39,7 +41,7 @@ The first pass verifies the verdict format. Durable outage parking belongs to th
 - Ruby's [credential-free selfcheck](../implementations/ruby/src/Maxxing/queue_fixture.rb) exercises real Git, sandboxed gates, the local `status` command, and separate accepted, malformed and negative verdicts. It kills the queue after ref advance in one target and removes local state after a clean landing in another. Both recover at the landed commit without inference or a new attempt. Ruby's replay currently uses matching Git trailers and leaves any existing evidence in place.
 - Swift's [credential-free queue verification](../implementations/swift/verify-queue.sh) checks a real landing, malformed and negative reviews, and exact local `status`. It also moves the state directory away after a clean landing and uses LLDB to kill a second queue after Git advances `main`, before the outcome receipt. Both cases replay without calling a provider or changing the ref. Swift records a new `already-landed` outcome on replay.
 
-The C# fixture controls all writes to its target. Run `sh implementations/csharp/verify-recovery.sh` on macOS to kill the real queue process after Git advances the ref. The restart replayed without inference or a ref update. The abandoned worktree was still present, so restart cleanup remains open.
+The C# fixture controls all writes to its target. The macOS fixture `implementations/csharp/verify-recovery.sh` killed the real queue process after Git advances the ref. The restart replayed without inference or a ref update. The abandoned worktree was still present, so restart cleanup remains open.
 
 C#, Swift, Ruby, TypeScript and Go recognize previous landings from Git trailers. A disposable C# test confirmed that matching trailers alone can also be recognized as a landing. Recovery from mixed-trust history needs authenticated landing records.
 
@@ -47,7 +49,7 @@ Ruby's native queue landed [TypeScript health compatibility](../implementations/
 
 ## Go state handoff
 
-Run three bounded contracts in order. First admit private queue storage and hold its [canonical lock](../implementations/go/goals/state-lock.json). The first state adapter runs on macOS, where the predecessor runs the Go verifier. The Linux CLI still cross-builds and its state entry point refuses I/O. The existing Go subprocess adapter uses Unix APIs, so Windows is a separate port. Then use the verified lock for [reservation publication and attempt receipts](../implementations/go/goals/state-followups.json), with a separate landing and replay for each. Run the real filesystem check for each boundary before asking for independent review. The executable can join the rotation after the native queue lands and replays a change.
+The handoff used three bounded contracts in order. First admit private queue storage and hold its [canonical lock](../implementations/go/goals/state-lock.json). The first state adapter runs on macOS, where the predecessor runs the Go verifier. The Linux CLI still cross-builds and its state entry point refuses I/O. The existing Go subprocess adapter uses Unix APIs, so Windows is a separate port. Then use the verified lock for [reservation publication and attempt receipts](../implementations/go/goals/state-followups.json), with a separate landing and replay for each. Run the real filesystem check for each boundary before asking for independent review. The executable can join the rotation after the native queue lands and replays a change.
 
 The queue state directory belongs to the local operator. Participating runners use the same lock and keep its file in place while any runner holds it. Each review checks the current contract and rechecks earlier guarantees affected by the diff. A blocked Go contract leaves the other languages free to work on their next guide proof.
 

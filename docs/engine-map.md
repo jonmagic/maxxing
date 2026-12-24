@@ -6,7 +6,7 @@ For cadence, ownership and the path from an observation to a GitHub push, see [H
 
 A queue is an ordered list of goals. Each goal describes a change, the source it may touch, and checks for the result. Maxxing reads the target Git commit, asks for an edit, tests the candidate in a disposable workspace, and gets an independent verdict. After a fresh health check it advances the branch only if the original commit is still current. That final check is called compare-and-swap. The next run can recognize work already landed from commit trailers.
 
-You can [run that sequence in the TypeScript or C# walkthrough](first-queue.md) or follow the code for one step below. The [full architecture and proof specification](https://thisistheway.to/engine/llms-full.txt) covers the broader system we're building toward.
+You can [run that sequence in the TypeScript walkthrough](first-queue.md). Only the TypeScript column is under active development and testing. The other columns document earlier implementations. The [full architecture and proof specification](https://thisistheway.to/engine/llms-full.txt) covers the broader system we're building toward.
 
 | Start here in the engine guide | C# | Swift | Ruby | TypeScript |
 | --- | --- | --- | --- | --- |

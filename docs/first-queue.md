@@ -1,6 +1,6 @@
 # Run your first queue
 
-This page lands one small change with the lead TypeScript engine, then shows how to read its evidence and replay it. The [original C# walkthrough](#c-walkthrough) is kept below. Run the [offline selfcheck in the README](../README.md#1-run-the-offline-selfcheck) first if you want to see a run without provider credentials.
+This page lands one small change with the TypeScript engine, then shows how to read its evidence and replay it. Run the [offline selfcheck in the README](../README.md#1-run-the-offline-selfcheck) first if you want to see a run without provider credentials.
 
 ## TypeScript walkthrough
 
@@ -109,7 +109,7 @@ To try your own goal, add another Markdown file under `.maxxing/goals/` with its
 
 ## C# walkthrough
 
-We'll use Maxxing to add an `about` command to its C# CLI. One file is editable and the expected output is a single line.
+> Historical reference only. C# development and testing are paused. The [TypeScript walkthrough](#typescript-walkthrough) is the active exercise.
 
 For the live C# walkthrough, use macOS with `sandbox-exec`, Git, the .NET 10 SDK, and an authenticated GitHub Copilot CLI on your PATH. The [example manifest](../implementations/csharp/goals/first-queue.json) has an OpenAI allowance of zero and uses distinct Copilot models for building and review. If your account offers different models, copy the manifest and choose two distinct ones available to you. See the [C# provider setup](../implementations/csharp/README.md#live-queues).
 

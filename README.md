@@ -2,7 +2,7 @@
 
 **A local-first autonomous software engine that lands verified commits, not unreviewed AI output.** Deterministic code owns execution, isolation, verification, and Git history. AI models only propose changes and independently review them.
 
-Maxxing is also a set of reference implementations that complement the [Build a Continuous Software Engine guide](https://thisistheway.to/engine/). Pick a language to see how the guide works in code and get a starting point for building an engine of your own.
+MAXXING accompanies the [Build a Continuous Software Engine guide](https://thisistheway.to/engine/). TypeScript is the only implementation under active development and testing.
 
 ![How Maxxing turns goals into verified commits](docs/diagrams/overview.svg)
 
@@ -61,17 +61,9 @@ Next, [run your first queue](docs/first-queue.md) for a step-by-step walkthrough
 
 ## Implementations
 
-The v1 handoffs start with C#. Each later implementation is bootstrapped by its predecessor, then proves it can land a verified improvement to its own code. The [multilingual ambition](AMBITION.md) tracks the handoffs and proof requirements.
+Use the [TypeScript engine](implementations/typescript/README.md) for development and validation. The [roadmap](AMBITION.md) pauses all ports and new language implementations.
 
-| Implementation | Status | Start here |
-| --- | --- | --- |
-| [TypeScript](implementations/typescript/README.md) (lead) | Continuous `--watch` loop, Markdown steering, live dashboard, workspace builder, `doctor`, sync and intake, and rollback | `node --no-addons implementations/typescript/src/Maxxing/main.ts selfcheck` |
-| [C#](implementations/csharp/README.md) | Completed self-hosted v1 engine | `dotnet run --project implementations/csharp/src/Maxxing -- selfcheck` |
-| [Swift](implementations/swift/README.md) | Completed self-hosted v1 engine | See the [Swift README](implementations/swift/README.md) |
-| [Ruby](implementations/ruby/README.md) | Completed self-hosted v1 engine | See the [Ruby README](implementations/ruby/README.md) |
-| [Go](implementations/go/README.md) | Native finite queue, verified self-landing and replay after state loss | See the [Go README](implementations/go/README.md) |
-| Java | Planned | |
-| Python | Planned | |
+The [C#](implementations/csharp/README.md), [Swift](implementations/swift/README.md), [Ruby](implementations/ruby/README.md) and [Go](implementations/go/README.md) implementations remain available as historical references.
 
 ## Dig deeper
 

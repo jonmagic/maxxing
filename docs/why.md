@@ -8,7 +8,7 @@ The [engine guide](https://thisistheway.to/engine/) describes this design in pro
 
 ## Why several languages
 
-A pattern proven in only one runtime or repository is a coincidence, not a design. Each implementation is bootstrapped by its predecessor and must land a verified improvement to its own source before handing off. One implementation leads new milestones while the others port proven guarantees. See [the multilingual ambition](../AMBITION.md).
+The earlier implementations explored how the same guarantees work across runtimes. Development and testing now focus exclusively on TypeScript. The [multilingual roadmap](../AMBITION.md) is paused.
 
 ## What each goal protects
 
