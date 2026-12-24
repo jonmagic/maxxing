@@ -450,6 +450,29 @@ export async function validateResilienceFixture(): Promise<void> {
       rmSync(legacyState, { recursive: true });
     }
 
+    const ambiguousState = mkdtempSync(join(tmpdir(), 'maxxing-ambiguous-'));
+    try {
+      const signature = failureSignature('check-failed', 'shared failure');
+      const row = (attempt: string) => ({ attempt, strategy: 'direct', outcome: 'failed', category: 'check-failed',
+        timestamp: '2026-01-01T00:00:00Z', signature });
+      const goals = [['a', '5', ['a-1', 'a-2']], ['b', '6', ['dup', 'dup']]] as const;
+      writeFileSync(join(ambiguousState, 'attempt-history.json'), JSON.stringify(Object.fromEntries(goals.map(
+        ([goalId, digit, ids]) => [digit.repeat(64), { goalId, history: { attempts: ids.map(row) } }]))));
+      for (const [goalId, digit, ids] of goals) {
+        for (const id of ids) {
+          const common = { goalId, contractHash: digit.repeat(64), summary: 'Fixture' };
+          appendEvent(ambiguousState, { ...common, kind: 'attempt.started', attemptId: id });
+          appendEvent(ambiguousState, { ...common, kind: 'attempt.failed', attemptId: id, category: 'check-failed' });
+        }
+      }
+      const [proposal] = findImprovementProposals(ambiguousState).proposals;
+      assert.ok(proposal.retryReplay && proposal.retryReplay.unscored > 0);
+      assert.equal(proposal.retryReplay.repeated, 0);
+      assert.equal(proposal.retryReplay.recommendation, 'insufficient-evidence');
+    } finally {
+      rmSync(ambiguousState, { recursive: true });
+    }
+
     for (const [between, expected, other] of [
       [undefined, { repeated: 1, unscored: 0 }, undefined],
       ['approval.stale', { repeated: 0, unscored: 1 }, undefined],

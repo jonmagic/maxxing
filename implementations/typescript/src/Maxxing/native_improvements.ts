@@ -338,7 +338,8 @@ function replayRetries(events: readonly EventRecord[], failures: ReadonlyMap<str
 }
 
 function summarizeReplay(cases: ReadonlyMap<string, RetryResult> | undefined, goalCount: number): RetryReplay | undefined {
-  if (!cases || cases.size < 2) return;
+  // A lone scorable goal still reports the other goals as unscored.
+  if (!cases || cases.size < 1 || goalCount < 2) return;
   const [discoveryGoal] = cases.keys();
   const result: RetryReplay = { discoveryGoal, repeated: 0, changed: 0, successesAtRisk: 0,
     unscored: goalCount - cases.size, recommendation: 'insufficient-evidence' };
