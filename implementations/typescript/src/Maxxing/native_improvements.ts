@@ -12,7 +12,17 @@ export type ImprovementProposal = {
   id: string; signature: string; category: string; goals: string[]; occurrences: number;
   evidencePaths: string[]; markdownDraft: string; retryReplay?: RetryReplay;
 };
-export type PreventionTask = { id: string; failureClass: string; question: string; comparison: string; disproof: string };
+export type PreventionOutcome = 'pending' | 'recovered' | 'failed-again' | 'interrupted';
+export type PreventionTask = {
+  id: string; failureClass: string; question: string; comparison: string; disproof: string; outcome?: PreventionOutcome;
+};
+
+const outcomeNotes: Record<PreventionOutcome, string> = {
+  pending: 'No outcome has been observed after the guided retry yet; treat its usefulness as unknown.',
+  recovered: 'The guided retry on the same contract then succeeded; this is assisted progress, not proof of unassisted recovery.',
+  'failed-again': 'The guided retry on the same contract then failed again, so the guidance did not resolve the condition.',
+  interrupted: 'Unrelated activity intervened after the guided retry, so its outcome is ambiguous and should not be credited.',
+};
 export type ImprovementReport = { proposals: ImprovementProposal[]; admission?: AdmissionReport; preventionTasks?: PreventionTask[] };
 
 const preventionClasses = new Set<string>([
@@ -22,17 +32,19 @@ const preventionClasses = new Set<string>([
 ]);
 const maxPreventionTasks = 32;
 
-function preventionTask(goalId: string, attemptId: string, contractHash: string, failureClass: string): PreventionTask {
+function preventionTask(goalId: string, attemptId: string, contractHash: string, failureClass: string,
+  outcome: PreventionOutcome = 'pending'): PreventionTask {
   const id = `prevent-${createHash('sha256').update(JSON.stringify([goalId, attemptId, contractHash])).digest('hex').slice(0, 16)}`;
   return {
-    id, failureClass,
+    id, failureClass, outcome,
     question: `Which condition behind the ${failureClass} failure made a guided operator retry necessary, and what small change would let the next such attempt succeed without guidance?`,
-    comparison: `Control: compare later ${failureClass} failures that recovered without guidance against this guided rescue, holding the goal contract fixed, to find what differed.`,
+    comparison: `Control: compare later ${failureClass} failures that recovered without guidance against this guided rescue, holding the goal contract fixed, to find what differed. Observed after retry: ${outcomeNotes[outcome]}`,
     disproof: `Disproved by a counterexample: a later attempt in the ${failureClass} class that succeeds unassisted without the proposed change, or one that still fails with it. An assisted success alone proves nothing about prevention.`,
   };
 }
 
 // Derived on read from ordered events; only an unambiguous failed attempt followed by a guided retry yields a task.
+// The task records what the journal shows after that retry: same-contract success, failure, or interruption.
 export function derivePreventionTasks(stateDir: string): PreventionTask[] {
   let events: EventRecord[] | undefined;
   try {
@@ -48,6 +60,15 @@ export function derivePreventionTasks(stateDir: string): PreventionTask[] {
   const started = new Map<string, EventRecord>();
   const failed = new Map<string, { attemptId: string; contractHash: string; failureClass: string }>();
   const tasks = new Map<string, PreventionTask>();
+  const following = new Map<string, { task: PreventionTask; goalId: string; contractHash: string; attemptId?: string }>();
+  const settle = (goalId: string, outcome: PreventionOutcome): void => {
+    const watch = following.get(goalId);
+    if (!watch) return;
+    following.delete(goalId);
+    const { id, failureClass } = watch.task;
+    const base = preventionTask('', '', '', failureClass, outcome);
+    if (tasks.get(id) === watch.task) tasks.set(id, { ...watch.task, outcome, comparison: base.comparison });
+  };
   for (const event of events) {
     const { kind, goalId, attemptId, contractHash } = event;
     if (kind === 'engine.started') {
@@ -56,9 +77,19 @@ export function derivePreventionTasks(stateDir: string): PreventionTask[] {
     }
     if (!goalId) continue;
     if (kind === 'attempt.started') {
+      const watch = following.get(goalId);
+      if (watch) {
+        if (!watch.attemptId && attemptId && contractHash === watch.contractHash) watch.attemptId = attemptId;
+        else settle(goalId, 'interrupted');
+      }
       started.set(goalId, event);
       failed.delete(goalId);
     } else if (kind === 'attempt.failed' || kind === 'attempt.succeeded') {
+      const watch = following.get(goalId);
+      if (watch) {
+        const matches = watch.attemptId !== undefined && attemptId === watch.attemptId && contractHash === watch.contractHash;
+        settle(goalId, !matches ? 'interrupted' : kind === 'attempt.succeeded' ? 'recovered' : 'failed-again');
+      }
       const start = started.get(goalId);
       started.delete(goalId);
       failed.delete(goalId);
@@ -68,12 +99,14 @@ export function derivePreventionTasks(stateDir: string): PreventionTask[] {
         failed.set(goalId, { attemptId, contractHash, failureClass: event.category });
       }
     } else if (kind === 'action.applied' || kind === 'approval.decided' || kind === 'approval.stale' || kind === 'rollback.applied') {
+      settle(goalId, 'interrupted');
       const prior = failed.get(goalId);
       failed.delete(goalId);
       if (prior && kind === 'action.applied' && event.category === 'retry' && event.summary === 'Retry requested with guidance') {
         const task = preventionTask(goalId, prior.attemptId, prior.contractHash, prior.failureClass);
         tasks.delete(task.id);
         tasks.set(task.id, task);
+        following.set(goalId, { task, goalId, contractHash: prior.contractHash });
       }
     }
   }

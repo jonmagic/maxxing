@@ -6,7 +6,7 @@ import { openConnectivity, providerFailure } from './native_connectivity.ts';
 import { openEngineEvents } from './native_events.ts';
 import { canRepairCandidate, classifyFailure, EngineFailure, failureSignature, goalAttempts, isCounted,
   nextStrategy, openFailureHistory, oscillates, strategyInstruction, type AttemptRecord } from './native_failures.ts';
-import { findImprovementProposals } from './native_improvements.ts';
+import { derivePreventionTasks, findImprovementProposals } from './native_improvements.ts';
 import { runLoop } from './native_loop.ts';
 import { planTargetProposals, targetProposal } from './native_planner.ts';
 import { buildTriagePrompt, canRunTriage, parseTriageReply } from './native_triage.ts';
@@ -467,6 +467,35 @@ export async function validateResilienceFixture(): Promise<void> {
         rmSync(interventionState, { recursive: true });
       }
     }
+
+    const outcomes = new Map<string, string>();
+    for (const [name, after, expected] of [
+      ['control', [], 'pending'],
+      ['same', [['attempt.started', 'p-2', 'a'], ['attempt.succeeded', 'p-2', 'a']], 'recovered'],
+      ['again', [['attempt.started', 'p-2', 'a'], ['attempt.failed', 'p-2', 'a']], 'failed-again'],
+      ['other', [['action.applied', 'p-1', 'a'], ['attempt.started', 'p-2', 'a'], ['attempt.succeeded', 'p-2', 'a']], 'interrupted'],
+      ['newcontract', [['attempt.started', 'p-2', 'b'], ['attempt.succeeded', 'p-2', 'b']], 'interrupted'],
+    ] as const) {
+      const preventionState = mkdtempSync(join(tmpdir(), 'maxxing-prevention-'));
+      try {
+        const common = { goalId: 'p', contractHash: 'a'.repeat(64), summary: 'Fixture' };
+        appendEvent(preventionState, { ...common, kind: 'attempt.started', attemptId: 'p-1' });
+        appendEvent(preventionState, { ...common, kind: 'attempt.failed', attemptId: 'p-1', category: 'check-failed' });
+        appendEvent(preventionState, { ...common, kind: 'action.applied', category: 'retry', summary: 'Retry requested with guidance' });
+        for (const [kind, attemptId, hash] of after) {
+          appendEvent(preventionState, { ...common, contractHash: hash.repeat(64), kind, attemptId,
+            ...(kind === 'action.applied' && { category: 'other', summary: 'Unrelated' }) });
+        }
+        const tasks = derivePreventionTasks(preventionState);
+        assert.equal(tasks.length, 1);
+        assert.equal(tasks[0].outcome, expected);
+        outcomes.set(name, tasks[0].comparison);
+      } finally {
+        rmSync(preventionState, { recursive: true });
+      }
+    }
+    assert.equal(new Set(outcomes.values()).size, 4);
+    assert.equal(outcomes.get('other'), outcomes.get('newcontract'));
 
     let now = Date.UTC(2026, 0, 1);
     const health = openConnectivity(root, events, () => now);
