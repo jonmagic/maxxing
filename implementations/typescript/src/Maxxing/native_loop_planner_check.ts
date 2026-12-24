@@ -234,6 +234,34 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     await pass(3 * wake);
     assert.equal(calls, 4);
   }
+  // An exhausted plan can become feasible at the same tip after a reviewed
+  // change to the builder allowance. Ordinary restarts must still stay idle.
+  {
+    const state = new Map<string, unknown>([['planner.json', last(3)]]);
+    const landed = new Set<string>();
+    let calls = 0;
+    const pass = (sourceBudget: number) => runLoop([], {
+      readLanded: () => landed, runGoal(id) { landed.add(id); },
+      reportFailure(_id, error) { throw error; },
+    }, {
+      objective, reviewer, manifestGoals: [],
+      target: { scope: path => path === readOnly, checks: [['true']], sourceBudget },
+      readTip: () => view.landingTip, readObjective: () => objective,
+      readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 45826]]) }),
+      async infer(_route, prompt) {
+        calls++;
+        assert.ok(prompt.includes('65536-byte'));
+        return JSON.stringify({ goals: [{ ...first, id: 'expanded', dependsOn: [], editableFiles: [readOnly], contextFiles: [], checks: [] }] });
+      },
+      now: () => wake, readFailures: () => null, readState: file => state.get(file),
+      writeState(file, value) { state.set(file, value); },
+    });
+    assert.equal((await pass(40000)).line, 'plan skipped: empty-pass-limit');
+    await pass(65536);
+    await pass(65536);
+    assert.equal(calls, 1);
+    assert.deepEqual([...landed], ['expanded']);
+  }
   for (const workspace of [false, true]) {
     const state = new Map<string, unknown>();
     const landed = new Set<string>();

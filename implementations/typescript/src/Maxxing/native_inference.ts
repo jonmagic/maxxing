@@ -57,6 +57,10 @@ export function claudeInvocation(model: string, prompt: string, workspace: strin
   };
 }
 
+export function openAiPromptLimit(): number {
+  return promptCaps.openai;
+}
+
 export function claudePromptFits(prompt: string): boolean {
   return Buffer.byteLength(prompt, 'utf8') <= 72000;
 }

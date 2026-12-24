@@ -3,10 +3,10 @@ import { join, resolve } from 'node:path';
 import { EngineFailure } from './native_failures.ts';
 import { pinTargetGit } from './native_git.ts';
 import { readGoalSource } from './native_goal_source.ts';
-import { runInference } from './native_inference.ts';
+import { openAiPromptLimit, runInference } from './native_inference.ts';
 import { approvalOrder, watchInputs, watchRetry, watchRepository, observeMarkdownQueue, parseFailures, readPlannerTree, recordFailure, repositoryLoopState, runLoop, singleGoalManifest, splitLoopManifest, type PlannerIO } from './native_loop.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
-import { targetHillIds } from './native_planner.ts';
+import { targetHillIds, targetSourceBudget } from './native_planner.ts';
 import { recoverBrokenLanding, RollbackApplied } from './native_rollback.ts';
 import { UnsafeSteeringPath } from './native_steering.ts';
 import { withQueueState } from './native_state.ts';
@@ -85,7 +85,8 @@ async function targetPass(repository: string, state: string, manifest: string, s
       reviewer,
       manifestGoals: [],
       ambitionId: source.steering?.hills || ambitions.size > 1 ? 'unassigned' : parsed.goals[0]?.ambitionId ?? 'target-objective',
-      target: { scope, checks: settings.checks, workspace: workspacePlanner, hillIds },
+      target: { scope, checks: settings.checks, workspace: workspacePlanner, hillIds,
+        sourceBudget: workspacePlanner ? undefined : targetSourceBudget(openAiPromptLimit(), parsed.copilotBuilder ? 72000 : undefined) },
       evidence(id, admitted) {
         const [goal] = parseTargetQueue(manifestFor(id, admitted), settings).goals;
         return lease.history.evidence(targetTrailers(goal, source.markdown.get(id)?.contractHash)['Contract-Hash']);

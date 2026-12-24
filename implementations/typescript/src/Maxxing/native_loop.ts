@@ -51,7 +51,7 @@ export type PlannerIO = StateIO & {
   reviewer: Parameters<typeof runInference>[0];
   manifestGoals: readonly GoalContract[];
   regressionChecks?: GoalContract['checks'];
-  target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[]; workspace?: boolean; hillIds?: readonly string[] };
+  target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[]; workspace?: boolean; sourceBudget?: number; hillIds?: readonly string[] };
   evidence?(id: string, admitted?: Fields): PlanningEvidence | undefined;
   planInWorkspace?(tip: string, prompt: string): Promise<string>;
   steering?: Steering;
@@ -281,7 +281,7 @@ function decideProposalAdmission(
   for (const path of combinedPaths) {
     if (!sizes.has(path) && paths.includes(path)) throw new Error(`Missing landing-tip byte count for ${path}`);
   }
-  const budgetReason = target?.workspace ? null : editableBudgetReason(combinedPaths, sizes);
+  const budgetReason = target?.workspace ? null : editableBudgetReason(combinedPaths, sizes, target?.sourceBudget);
   if (budgetReason !== null) return { contract: null, budgetReason };
   const body = `Acceptance: ${acceptance}\n\nNon-goals:\n${nonGoals.map(item => `- ${item}`).join('\n')}\n\nWhy now: ${whyNow}`;
   return {
@@ -294,9 +294,10 @@ function decideProposalAdmission(
   };
 }
 
-function hashObjective(objective: string, steering?: Steering): string {
-  // Preserve the original pass identity for manifests without steering documents.
+export function hashObjective(objective: string, steering?: Steering, sourceBudget = 40000): string {
+  // Preserve existing pass records unless the effective source allowance changed.
   const hash = createHash('sha256');
+  if (sourceBudget !== 40000) hash.update('target-source-bytes=' + sourceBudget + '\0');
   if (steering?.ambition || steering?.hills || steering?.constraints) hash.update(steering.steeringHash).update('\0');
   return hash.update(objective).digest('hex');
 }
@@ -466,7 +467,7 @@ async function runPlan(
     objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction,
     steering: planner.steering && buildPlannerSteeringBlock(planner.steering, { recentLandings: [...landed], friction }).text,
     ...data,
-    ...(target ? { targetChecks: describeTargetChecks(target.checks), workspace: target.workspace, hillIds: target.hillIds,
+    ...(target ? { targetChecks: describeTargetChecks(target.checks), workspace: target.workspace, sourceBudget: target.sourceBudget, hillIds: target.hillIds,
       held: pending.slice(-6).flatMap(item => isRecord(item) && typeof item.id === 'string'
         ? [{ id: sanitizeSummary(item.id), reason: typeof item.detail === 'string' ? sanitizeSummary(item.detail) : 'needs-human' }] : []),
     } : regressionChecks.length
@@ -474,7 +475,7 @@ async function runPlan(
   }, sizes));
   const after = {
     landingTip: await planner.readTip(),
-    ambitionHash: hashObjective(planner.readObjective() ?? '', planner.steering),
+    ambitionHash: hashObjective(planner.readObjective() ?? '', planner.steering, planner.target?.sourceBudget),
   };
   let outcome = settlePass(before, after, raw, known, target
     ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope, target.hillIds, landed) : undefined);
@@ -693,9 +694,9 @@ export async function runLoop(
       if (planner === undefined || landingTip === undefined) throw new Error('Planner is not configured');
       const saved = readList(planner.readState('proposals.json'), 'proposals.json');
       const last = readPassRecord(planner.readState('planner.json'));
-      const before = { ambitionHash: hashObjective(planner.objective, planner.steering), landingTip };
+      const before = { ambitionHash: hashObjective(planner.objective, planner.steering, planner.target?.sourceBudget), landingTip };
       const currentObjective = planner.readObjective();
-      const current = currentObjective !== undefined && last?.ambitionHash === hashObjective(currentObjective, planner.steering) &&
+      const current = currentObjective !== undefined && last?.ambitionHash === hashObjective(currentObjective, planner.steering, planner.target?.sourceBudget) &&
         last.landingTip === landingTip;
       let tree: Promise<PlannerTree> | undefined;
       const readTree = () => tree ??= Promise.resolve(planner.readTree(planner.target ? { tree: landingTip, prefix: '.' } : plannerTreeRequest(landingTip)))
