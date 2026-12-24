@@ -140,7 +140,8 @@ async function targetPass(repository: string, state: string, manifest: string, s
           await runTargetQueue(store, stateDir, manifest, settingsPath, {
             // Reuse the verified history from this scheduling decision only.
             // A changed store must go through a fresh scan and health check.
-            async pin() {
+            async pin(store, allowed, purpose) {
+              if (purpose === 'candidate') return pinTargetGit(store, allowed);
               const git = scanned;
               scanned = undefined;
               if (!git) throw new EngineFailure('superseded', 'Missing target scan before dispatch');

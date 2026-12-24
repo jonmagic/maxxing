@@ -538,6 +538,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   }
   return Object.freeze({
     commit,
+    repositoryId: `${root.dev}:${root.ino}`,
     tree: pinned.tree,
     async revalidate() {
       await transaction(async snapshot => {

@@ -79,7 +79,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
     ['dismiss-during-preparation', { category: 'interrupted' }], ['pause-during-preparation', { category: 'interrupted' }],
     ['gate', /Target checks/], ['reject', /Review rejected.*fixture defect/], ['health', /Target health/],
     ['repair-check', null], ['repair-review', null],
-    ['moved', /stale main/], ['stage-race', /differs from pinned base/], ['fallback', null],
+    ['moved', /stale main/], ['stage-race', { category: 'superseded' }], ['replaced', { category: 'superseded' }], ['fallback', null],
     ['oversized', { message: 'Review evidence exceeds the reviewer limit' }],
     ['oversized-diff', { message: 'Review evidence exceeds the reviewer limit' }],
     ['empty-link', unsafeLink, ''], ['absolute-link', unsafeLink, '/unrelated-asset.bin'],
@@ -166,15 +166,16 @@ export async function validateTargetQueueFixture(): Promise<void> {
           } }),
         } as never);
       },
-      async pin(store, allowed) {
-        calls.push('pin');
+      async pin(store, allowed, purpose) {
+        calls.push(purpose === 'candidate' ? 'repin' : 'pin');
         assert.equal(store, '/bare');
         assert.equal(allowed('src/file.txt'), true);
         assert.equal(allowed('src/secret.txt'), false);
         assert.equal(allowed('notes.txt'), false);
-        const pinned = branch;
-        const expected = goals[pins++];
+        const pinned = purpose === 'candidate' && scenario === 'stage-race' ? external : branch;
+        const expected = purpose === 'candidate' ? goal : goals[pins++];
         return {
+          repositoryId: purpose === 'candidate' && scenario === 'replaced' ? '1:3' : '1:2',
           commit: pinned,
           async completed(trailers) {
             calls.push(`trailers:${expected.id}`);
@@ -195,23 +196,27 @@ export async function validateTargetQueueFixture(): Promise<void> {
             return Buffer.from(path === 'src/file.txt' ? 'line before\n' : 'context\n');
           },
           async stage(edits, index) {
+            assert.equal(purpose, 'candidate');
             calls.push('pin-stage');
             assert.deepEqual(edits, expectedEdits);
             assert.equal(index, scratchCount === 1 ? '/fixture-index/index' : `/fixture-snapshot-${scratchCount}/index`);
             return tree;
           },
           async diff(candidate) {
+            assert.equal(purpose, 'candidate');
             calls.push('diff');
             assert.equal(candidate, tree);
             return diff;
           },
           async candidateCommit(candidate, message) {
+            assert.equal(purpose, 'candidate');
             calls.push('commit');
             assert.equal(candidate, tree);
             assert.equal(message, `Apply target goal target-one\n\nGoal-Id: target-one\nContract-Hash: ${hash(goal)}\nAttempt-Id: attempt-${attempts}\nAmbition-Id: target-work\n`);
             return commit;
           },
           async compareAndSwap(old, next) {
+            assert.equal(purpose, 'candidate');
             calls.push('cas:main');
             assert.equal(old, base);
             assert.equal(next, commit);
@@ -345,13 +350,6 @@ export async function validateTargetQueueFixture(): Promise<void> {
         calls.push('fallback');
         assert.equal(message, 'OpenAI proposal failed contract validation; switching to a fresh Copilot attempt');
       },
-      async stage(store, parsed, edits) {
-        calls.push('stage');
-        assert.equal(store, '/bare');
-        assert.equal(parsed, settings);
-        assert.deepEqual(edits, expectedEdits);
-        return { tree: scenario === 'stage-race' ? external : tree, diff: Buffer.from('independent pin diff') };
-      },
       async gate(options) {
         const phase = options.settings.checks.length ? 'checks' : 'health';
         calls.push(phase);
@@ -409,31 +407,30 @@ export async function validateTargetQueueFixture(): Promise<void> {
       assert.equal(receipts.size, 0);
       continue;
     }
-    const reachedCheckout = scenario !== 'stage-race';
+    const reachedCheckout = scenario !== 'stage-race' && scenario !== 'replaced';
     const reachedChecks = reachedCheckout && refusedTarget === undefined;
-    const reachedDiff = reachedChecks && scenario !== 'gate';
-    const reachedReview = reachedDiff && scenario !== 'oversized' && scenario !== 'oversized-diff';
+    const reachedDiff = reachedCheckout;
+    const reachedReview = reachedChecks && scenario !== 'gate' && scenario !== 'oversized' && scenario !== 'oversized-diff';
     const reachedHealth = reachedReview && scenario !== 'reject';
     assert.deepEqual(calls, [
       ...prefix, ...(scenario === 'land' ? ['pin', `trailers:${earlier.id}`] : []),
       'pin', `trailers:${goal.id}`, 'paths', 'blob:src/file.txt', 'blob:notes.txt', 'reserve', 'attempt-1',
       ...(scenario === 'fallback' ? ['builder:openai', 'builder-reply.txt', 'fallback', 'attempt-2', 'fallback.json'] : []),
       ...(repairs ? [
-        'builder:copilot', 'stage', 'pin-stage', 'checkout', 'temp', 'checks', 'gate.json',
-        ...(scenario === 'repair-review' ? ['diff', 'candidate.diff', 'reviewer', 'review.json'] : []),
+        'builder:copilot', 'repin', 'pin-stage', 'diff', 'candidate.diff', 'checkout', 'temp', 'checks', 'gate.json',
+        ...(scenario === 'repair-review' ? ['reviewer', 'review.json'] : []),
         'attempt-2',
       ] : []),
-      scenario === 'land' ? 'builder:openai' : scenario === 'repair-review' ? 'builder:claude' : 'builder:copilot', 'stage', 'pin-stage',
-      ...(reachedCheckout ? ['checkout'] : []),
+      scenario === 'land' ? 'builder:openai' : scenario === 'repair-review' ? 'builder:claude' : 'builder:copilot', 'repin',
+      ...(reachedCheckout ? ['pin-stage', 'diff', 'candidate.diff', 'checkout'] : []),
       ...(reachedChecks ? ['temp', 'checks', 'gate.json'] : []),
-      ...(reachedDiff ? ['diff', 'candidate.diff'] : []),
       ...(reachedReview ? ['reviewer', 'review.json'] : []),
       ...(reachedHealth ? ['checkout', 'temp', 'health', 'health.json'] : []),
       ...(didLand || scenario === 'moved' ? ['commit', 'cas:main'] : []),
       ...(didLand ? ['pin', `trailers:${later.id}`] : []),
     ]);
     const rejectedReceipts = scenario === 'fallback' ? ['builder-reply.txt'] :
-      scenario === 'repair-check' ? ['gate.json'] :
+      scenario === 'repair-check' ? ['candidate.diff', 'gate.json'] :
       scenario === 'repair-review' ? ['gate.json', 'candidate.diff', 'review.json'] : [];
     assert.equal(receipts.size, rejectedReceipts.length + Number(scenario === 'fallback') + Number(reachedChecks) + Number(reachedDiff) + Number(reachedReview) + Number(reachedHealth));
     for (const name of rejectedReceipts) assert.ok(receipts.has(`attempt-1/${name}`));
@@ -526,6 +523,10 @@ export async function validateTargetQueueFixture(): Promise<void> {
       },
       async pin() {
         return { commit: base, tree: base, async completed() { return false; },
+          async stage() {
+            if (attempt === 2) throw new Error('stop after the retry');
+            return base;
+          },
           async regularPaths() { return ['src/file.txt', 'notes.txt']; } } as never;
       },
       scratch: async (_store, _state, use) => use('/workspace-scratch'),
@@ -537,10 +538,6 @@ export async function validateTargetQueueFixture(): Promise<void> {
         assert.equal(options.route, [openAiBuilder, claudeBuilder, copilotBuilder].find(route => route.provider === options.route.provider));
         await options.builder!('/workspace-scratch/workspace', '/workspace-scratch/session', options.prompt, options.route);
         return [];
-      },
-      async stage(_store, _settings, _edits) {
-        if (attempt === 2) throw new Error('stop after the retry');
-        return { tree: base, diff: Buffer.alloc(0) };
       },
     }, { once: name === 'single', control: {
       boundary: () => ({ stop: undefined, dismissed: new Set<string>(), retries: new Set<string>() }),
