@@ -74,10 +74,12 @@ export async function runTargetLoop(repository: string, state: string, manifest:
       now: Date.now,
     };
     let healthyTip: string | undefined;
+    let scanned: Awaited<ReturnType<typeof pin>> | undefined;
     try {
       return await runLoop(goals, {
         async readLanded(landingTip, ids, admitted) {
           const git = await pin();
+          scanned = git;
           if (landingTip !== undefined && git.commit !== landingTip) throw new EngineFailure('superseded', 'Target changed while reading landed goals');
           if (git.commit !== healthyTip) {
             const landing = await git.landing();
@@ -104,7 +106,15 @@ export async function runTargetLoop(repository: string, state: string, manifest:
         async runGoal(id, admitted, guidance, finalAttempt) {
           const goalManifest = manifestFor(id, admitted);
           await runTargetQueue(store, stateDir, manifest, settingsPath, {
-            pin,
+            // Reuse the verified history from this scheduling decision only.
+            // A changed store must go through a fresh scan and health check.
+            async pin() {
+              const git = scanned;
+              scanned = undefined;
+              if (!git) throw new EngineFailure('superseded', 'Missing target scan before dispatch');
+              await git.revalidate();
+              return git;
+            },
             read: path => path === settingsPath ? settingsBytes : goalManifest,
             state: (_directory, use) => use(lease),
             infer,

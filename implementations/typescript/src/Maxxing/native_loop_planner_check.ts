@@ -230,11 +230,11 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.equal(landed.size, workspace ? 4 : 0);
     assert.equal((state.get('proposals.json') as unknown[]).length, workspace ? 0 : 3);
   }
-  {
+  for (const ids of [['batch-a', 'batch-b'], ['batch-a', 'batch-b', 'batch-c']]) {
     const state = new Map<string, unknown>();
     const landed = new Set<string>();
     let treeReads = 0;
-    await runLoop([], {
+    const pass = runLoop([], {
       readLanded: () => landed,
       runGoal(id) { landed.add(id); },
       reportFailure(_id, error) { throw error; },
@@ -245,12 +245,19 @@ export async function validateLoopPlannerFixture(): Promise<void> {
         treeReads++;
         return { paths: [readOnly], sizes: new Map([[readOnly, 100]]) };
       },
-      infer: async () => JSON.stringify({ goals: ['batch-a', 'batch-b', 'batch-c'].map(id =>
-        ({ ...first, id, dependsOn: [], editableFiles: [readOnly], contextFiles: [], checks: [] })) }),
+      infer: async () => JSON.stringify({ goals: ids.map((id, i) =>
+        ({ ...first, id, dependsOn: i ? [ids[i - 1]] : [], editableFiles: [readOnly], contextFiles: [], checks: [] })) }),
       now: () => wake, readFailures: () => null, readState: file => state.get(file),
       writeState(file, value) { state.set(file, value); },
     });
-    assert.deepEqual([...landed].sort(), ['batch-a', 'batch-b', 'batch-c']);
+    if (ids.length === 2) {
+      await pass;
+      assert.deepEqual([...landed], ids);
+    } else {
+      await assert.rejects(pass, /Invalid planner reply/);
+      assert.equal(landed.size, 0);
+      assert.equal(state.has('admitted.json'), false);
+    }
     assert.equal(treeReads, 1, 'target proposal admission reads the planner tree once for the batch');
   }
   const cases: {

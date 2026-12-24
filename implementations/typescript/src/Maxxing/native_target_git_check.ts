@@ -210,7 +210,7 @@ async function completedHistoryCacheScenario(): Promise<void> {
   let mtimeNs = 0n;
   let commitReads = 0;
   let trailerReads = 0;
-  let storeOpens = 0;
+  let storeOpens = 0, configReads = 0;
   let tamperOnStoreOpen: number | undefined;
   let tamperOnCommitId: string | undefined;
   const stat: GitIO['stat'] = p => {
@@ -241,6 +241,8 @@ async function completedHistoryCacheScenario(): Promise<void> {
       if (!config) assert.equal(argv[2], `--git-dir=${store}`);
       const [cmd, kind, id] = argv.slice(config ? 2 : argv.lastIndexOf('-c') + 2);
       if (cmd === 'config') {
+        configReads++;
+        if (options?.stdin?.includes('bare=no')) return { stdout: b('core.bare\nno\0'), stderr: empty, code: 0, signal: null, termination: 'exit' };
         return { stdout: b('core.repositoryformatversion\n0\0core.bare\ntrue\0'), stderr: empty, code: 0, signal: null, termination: 'exit' };
       }
       if (cmd === 'cat-file') {
@@ -274,6 +276,14 @@ async function completedHistoryCacheScenario(): Promise<void> {
   assert.equal(commitReads, 3);
   assert.equal(trailerReads, 3);
 
+  await pinned.revalidate();
+  assert.equal(configReads, 1);
+  const configFile = join(store, 'config');
+  const prior = fs.get(configFile)!;
+  fs.set(configFile, b('[core]\nbare=no\n'));
+  await assert.rejects(pinned.revalidate(), /unsafe local Git configuration/);
+  assert.equal(configReads, 2);
+  fs.set(configFile, prior);
   // Second unlanded call for different trailers reuses cached commit reads with zero subprocess reads.
   commitReads = 0;
   trailerReads = 0;
@@ -298,6 +308,7 @@ async function completedHistoryCacheScenario(): Promise<void> {
   assert.equal(trailerReads, 0);
   tamperOnStoreOpen = undefined;
 
+  await assert.rejects(pinned.revalidate(), { category: 'superseded' });
   // After snapshot changed (mtimeNs was bumped above), cache resets and re-verifies all commits.
   commitReads = 0;
   trailerReads = 0;

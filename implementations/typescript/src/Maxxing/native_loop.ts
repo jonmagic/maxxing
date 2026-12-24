@@ -465,7 +465,7 @@ export async function runLoop(
       let bounded: ProposedGoal | undefined;
       if (record && !(typeof entryId === 'string' && reserved.has(entryId))) {
         bounded = planner.target
-          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope, planner.target.hillIds, landed)
+          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope, planner.target.hillIds, available)
           : Object.hasOwn(entry, 'contextFiles') ? boundedProposal(entry, known, (await readTree()).paths) : boundedProposal(entry, known);
       }
       const proposal = bounded && !hasInvalidExpectedOutput(bounded.checks) ? bounded : undefined;

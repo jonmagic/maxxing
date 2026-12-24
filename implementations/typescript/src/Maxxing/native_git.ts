@@ -322,6 +322,13 @@ function inspect(store: string, io: GitIO) {
         walk(path, (namespace, ns) => {
           check(namespace === 'heads' || namespace === 'tags', 'unsupported ref namespace');
           walk(ns, (leaf, file) => {
+            if (namespace === 'heads' && leaf === 'main.lock') {
+              try { exact(file, 'file', io); }
+              catch (error) {
+                if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+              }
+              throw new EngineFailure('superseded', 'Native Git: main update in progress');
+            }
             check(namespace === 'heads' && leaf === 'main', 'unexpected ref');
             observe(file, 'file');
             tip = answer(smallFile(file, 41, io));
@@ -358,7 +365,7 @@ function inspect(store: string, io: GitIO) {
   const snapshot = createHash('sha256');
   seen.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
   for (const item of seen) {
-    check(stamp(exact(item.path, item.kind, io)) === item.value, 'repository changed during storage scan');
+    if (stamp(exact(item.path, item.kind, io)) !== item.value) throw new EngineFailure('superseded', 'Native Git: repository changed during storage scan');
     snapshot.update(`${item.path}\0${item.value}\0`);
   }
   return { tip: oid(tip), snapshot: snapshot.digest('hex') };
@@ -430,14 +437,20 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
     }
     return capture(result, cap, args[0]);
   }
+  // Parsing is deterministic with --file -, --no-includes and the fixed
+  // environment. Re-read the exact bytes and verify storage on every gate.
+  let validatedConfig: Buffer | undefined;
   async function gate() {
     const current = exact(store, 'directory', io);
     check(current.dev === root.dev && current.ino === root.ino, 'repository identity changed');
     const before = inspect(store, io);
     const config = smallFile(join(store, 'config'), 16384, io);
-    configOkay(capture(await invoke(['config', '--file', '-', '--no-includes', '--null', '--list'], config, undefined, true), 16384, 'config'));
+    if (!validatedConfig?.equals(config)) {
+      configOkay(capture(await invoke(['config', '--file', '-', '--no-includes', '--null', '--list'], config, undefined, true), 16384, 'config'));
+      validatedConfig = config;
+    }
     const after = inspect(store, io);
-    check(before.snapshot === after.snapshot, 'repository changed during configuration inspection');
+    if (before.snapshot !== after.snapshot) throw new EngineFailure('superseded', 'Native Git: repository changed during configuration inspection');
     return after;
   }
   async function verified(kind: 'commit' | 'blob', id: string, preflight = pinning): Promise<Buffer> {
@@ -446,7 +459,7 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   const readTree = (id: string) => git(['cat-file', 'tree', id]);
   const readEntries = (id: string, budget?: ObjectBudget) => treeEntries(id, readTree, budget, source);
   async function unchanged(snapshot: string): Promise<void> {
-    check((await gate()).snapshot === snapshot, 'repository changed during verified read');
+    if ((await gate()).snapshot !== snapshot) throw new EngineFailure('superseded', 'Native Git: repository changed during verified read');
   }
   const initial = await gate();
   const commit = initial.tip;
@@ -526,6 +539,11 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   return Object.freeze({
     commit,
     tree: pinned.tree,
+    async revalidate() {
+      await transaction(async snapshot => {
+        if (snapshot !== initial.snapshot) throw new EngineFailure('superseded', 'Native Git: repository changed before dispatch');
+      });
+    },
     async landing() {
       return transaction(landing);
     },
@@ -972,6 +990,13 @@ export async function validateGitFixture(): Promise<void> {
         return { ...success, stdout: await read(requested) };
       },
     };
+    const lock = join(store, ref + '.lock');
+    writeFileSync(lock, '', { mode: 0o600 });
+    await assert.rejects(pinTargetGit(store, () => true, fixtureIO), { category: 'superseded' });
+    await assert.rejects(pinTargetGit(store, () => true, {
+      ...fixtureIO,
+      stat(path) { if (path === lock) unlinkSync(lock); return fixtureIO.stat(path); },
+    }), { category: 'superseded' });
     failure = 'timeout';
     // Staging re-pins the same repository after a build. That default pin
     // must fail normally even when the failed command is a read.

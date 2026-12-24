@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
 import { goalHash, type Goal } from './native_contracts.ts';
+import { EngineFailure } from './native_failures.ts';
 import { executable, pinGit } from './native_git.ts';
 
 export async function readLandedTrailers(chunks: AsyncIterable<Buffer>, goalIds: ReadonlySet<string>) {
@@ -25,7 +26,7 @@ export async function readMainLanded(repository: string, goalIds: ReadonlySet<st
   landingTip?: string, contractHash: (goal: Goal) => string = goalHash): Promise<ReadonlySet<string>> {
   if (goalIds.size === 0) return new Set();
   const pinned = await pinGit(repository);
-  if (landingTip !== undefined && pinned.commit !== landingTip) throw new Error('Main changed while reading landed goals');
+  if (landingTip !== undefined && pinned.commit !== landingTip) throw new EngineFailure('superseded', 'Main changed while reading landed goals');
   const git = spawn(executable, [
     `--git-dir=${repository}`, 'log', '--no-notes', '--no-show-signature', '-z',
     '--format=%(trailers:key=Goal-Id,valueonly,separator=%x00)', pinned.commit, '--',
