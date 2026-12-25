@@ -383,7 +383,16 @@ function inspect(store: string, io: GitIO) {
     if (stamp(exact(item.path, item.kind, io)) !== item.value) throw new EngineFailure('superseded', 'Native Git: repository changed during storage scan');
     snapshot.update(`${item.path}\0${item.value}\0`);
   }
-  return { tip: oid(tip), snapshot: snapshot.digest('hex') };
+  // Between history commands guard refs, config and all Git control paths,
+  // including pack storage. Loose objects are authenticated by ID on read.
+  // Repeat the full storage scan before releasing any history result.
+  const controls = seen.filter(item => !/^objects\/[a-f0-9]{2}(?:\/|$)/.test(item.path.slice(store.length + 1)));
+  function checkControls() {
+    for (const item of controls) {
+      if (stamp(exact(item.path, item.kind, io)) !== item.value) throw new EngineFailure('superseded', 'Native Git: repository changed during verified read');
+    }
+  }
+  return { checkControls, tip: oid(tip), snapshot: snapshot.digest('hex') };
 }
 
 function configOkay(bytes: Buffer): void {
@@ -492,11 +501,12 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
   let historySnapshot: string | undefined;
   const historyCache = new Map<string, Readonly<{ commit: HistoryCommit; bytes: number }>>();
   let busy = false;
-  async function transaction<T>(operation: (snapshot: string) => Promise<T>): Promise<T> {
+  async function transaction<T>(operation: (snapshot: string, checkControls: () => void) => Promise<T>): Promise<T> {
     check(!busy, 'concurrent use of pinned transaction');
     busy = true;
     try {
-      return await operation((await gate()).snapshot);
+      const { snapshot, checkControls } = await gate();
+      return await operation(snapshot, checkControls);
     } finally {
       busy = false;
     }
@@ -519,11 +529,10 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
       check(!expected.has(copy['Goal-Id']), 'duplicate goal in history lookup');
       expected.set(copy['Goal-Id'], copy);
     }
-    return transaction(async snapshot => {
-      if (historySnapshot !== snapshot) {
-        historyCache.clear();
-        historySnapshot = snapshot;
-      }
+    return transaction(async (snapshot, checkControls) => {
+      if (historySnapshot !== snapshot) historyCache.clear();
+      // Until the closing gate succeeds, no partial walk can serve a later call.
+      historySnapshot = undefined;
       let bytes = 0;
       const visited = new Set<string>();
       async function read(id: string): Promise<HistoryCommit> {
@@ -538,15 +547,16 @@ async function pinRepository(store: string, authorize: (path: string) => void, s
         const body = await verified('commit', id, true);
         check((bytes += body.length) <= aggregate, 'history byte limit');
         const parsed = commitBody(body);
-        await unchanged(snapshot);
+        checkControls();
         const result: HistoryCommit = { tree: parsed.tree, parents: parsed.parents, trailers: await git(trailerArgs, parsed.message) };
-        await unchanged(snapshot);
+        checkControls();
         visited.add(id);
         historyCache.set(id, { commit: result, bytes: body.length });
         return result;
       }
       const completed = await activeContracts(commit, expected, read);
       await unchanged(snapshot);
+      historySnapshot = snapshot;
       return completed;
     });
   }

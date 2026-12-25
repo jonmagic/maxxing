@@ -272,8 +272,10 @@ async function completedHistoryCacheScenario(): Promise<void> {
   commitReads = 0;
   trailerReads = 0;
 
-  // First unlanded call walks all 3 commits and populates the snapshot-scoped cache.
+  // Each gate scans twice. An uncached walk needs only the entry and exit gates.
+  storeOpens = 0;
   assert.equal(await pinned.completed(missing1), false);
+  assert.equal(storeOpens, 4);
   assert.equal(commitReads, 3);
   assert.equal(trailerReads, 3);
 
@@ -338,7 +340,17 @@ async function completedHistoryCacheScenario(): Promise<void> {
   assert.equal(commitReads, 1);
   assert.equal(trailerReads, 0);
 
-  // Next call under the post-tamper snapshot re-reads cleanly and returns accurate results.
+  // Even restoring the original fixture timestamp must not resurrect a partial walk.
+  mtimeNs -= 1n;
+  commitReads = trailerReads = storeOpens = 0;
+  tamperOnStoreOpen = 3;
+  await assert.rejects(pinned.completed(missing1), /repository changed during verified read/);
+  assert.equal(commitReads, 3);
+  assert.equal(trailerReads, 3);
+  tamperOnStoreOpen = undefined;
+  mtimeNs -= 1n;
+
+  // A failed final gate invalidates every entry accumulated during the walk.
   commitReads = 0;
   trailerReads = 0;
   assert.equal(await pinned.completed(g1), true);
