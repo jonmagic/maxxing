@@ -418,6 +418,18 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
   try {
     assert.equal(status(false).lastProviderFailure, undefined);
     assert.deepEqual(status(true).lastProviderFailure, { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
+    const phased = (phase: string) => JSON.stringify({ version: 1, ts: '2026-01-01T00:00:00.000Z', kind: 'attempt.phase',
+      goalId: 'g', attemptId: 'a1', summary: `Attempt phase: ${phase}` });
+    const interleaved = (withPhase: boolean, phase = 'reviewing') => {
+      writeFileSync(join(dir, 'events.jsonl'), [event('attempt.started', 'a1'), ...(withPhase ? [phased(phase)] : []),
+        event('attempt.started', 'a2'), event('attempt.failed', 'a2', 'check-failed'), event('attempt.succeeded', 'a3'),
+        event('attempt.failed', 'a1', 'rate-limit'), event('attempt.failed', 'a4', 'check-failed')].join('\n') + '\n');
+      return buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+        landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now }).lastProviderFailure;
+    };
+    assert.deepEqual(interleaved(true, 'reviewing'), { goalId: 'g', category: 'rate-limit', phase: 'reviewing' });
+    assert.deepEqual(interleaved(true, 'building'), { goalId: 'g', category: 'rate-limit', phase: 'building' });
+    assert.deepEqual(interleaved(false), { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

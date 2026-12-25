@@ -261,9 +261,8 @@ export function lastProviderFailure(events: readonly EventRecord[], providerBack
   let phase: LastProviderFailure['phase'] = 'unknown';
   for (let i = index - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.kind === 'attempt.failed' || event.kind === 'attempt.succeeded') break;
     if (event.goalId !== goalId || event.attemptId !== attemptId) continue;
-    if (event.kind === 'attempt.started') break;
+    if (event.kind === 'attempt.failed' || event.kind === 'attempt.succeeded' || event.kind === 'attempt.started') break;
     if (event.kind === 'attempt.phase') {
       phase = Object.hasOwn(attemptPhases, event.summary) ? attemptPhases[event.summary] : 'unknown';
       break;
