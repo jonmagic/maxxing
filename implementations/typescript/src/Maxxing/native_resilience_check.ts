@@ -484,7 +484,9 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
       beta: 'corrupt' } }));
     assert.ok(mixedBadBackoff.warnings.includes('Invalid provider-health.json'));
     assert.equal(mixedBadBackoff.lastProviderFailure, undefined);
-    assert.match(formatOperatorStatus(mixedBadBackoff), /Provider recovery: unknown/);
+    assert.equal(mixedBadBackoff.providerBlockingUnknown, undefined);
+    assert.equal(mixedBadBackoff.providers.find(provider => provider.name === 'alpha')?.backingOff, true);
+    assert.doesNotMatch(formatOperatorStatus(mixedBadBackoff), /Provider recovery: unknown/);
     assert.equal(formatOperatorStatus(mixed).includes('Provider recovery: unknown'), false);
     assert.equal(mixed.providerBlockingUnknown, undefined);
     const healthyBuilt = unusable(JSON.stringify({ providers: { alpha:

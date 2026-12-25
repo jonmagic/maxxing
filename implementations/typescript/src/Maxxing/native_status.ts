@@ -571,6 +571,8 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     return category === undefined || category === null || (typeof category === 'string'
       && (category === '' || (['provider-outage', 'rate-limit', 'network'] as readonly string[]).includes(category)));
   });
+  const blockingKnown = usableBackoff || providers.some(provider =>
+    provider.backingOff && provider.backoffUntil !== undefined && Number.isFinite(Date.parse(provider.backoffUntil)) && isRecord(healthRows[provider.name]));
   const providerFailure = healthUnusable && !usableBackoff ? undefined
     : lastProviderFailure(events, providers.some(provider => provider.backingOff));
   return Object.freeze({
@@ -591,7 +593,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     }),
     providers: Object.freeze(providers),
     ...(providerFailure ? { lastProviderFailure: providerFailure } : {}),
-    ...(healthUnusable && !usableBackoff && lastProviderFailure(events) ? { providerBlockingUnknown: true as const } : {}),
+    ...(healthUnusable && !blockingKnown && lastProviderFailure(events) ? { providerBlockingUnknown: true as const } : {}),
     needsYou: Object.freeze(items.slice(0, limit)),
     needsYouOverflow: Math.max(0, items.length - limit),
     warnings: Object.freeze(warnings),
