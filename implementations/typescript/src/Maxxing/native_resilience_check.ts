@@ -376,6 +376,21 @@ function validateProviderHealthUnusableCategory(): void {
     delete omitted.lastCategory;
     assert.equal(status({ alpha: healthy, beta: omitted }).warnings.includes(warning), false);
     assert.equal(status({ alpha: healthy, beta: blocked(null) }).warnings.includes(warning), false);
+    // JSON.stringify turns NaN/Infinity into null, so write raw text for the Infinity case.
+    for (const bad of [null, 'three', {}, true]) {
+      const badCount = status({ alpha: healthy, beta: { ...blocked('rate-limit'), consecutiveFailures: bad } });
+      assert.ok(badCount.warnings.includes(warning));
+      assert.equal(badCount.providers.length, 2);
+      assert.equal(badCount.providers.find(provider => provider.name === 'alpha')?.backingOff, false);
+      assert.equal(badCount.warnings.some(text => text.includes('beta') || text.includes('three')), false);
+    }
+    writeFileSync(join(dir, 'provider-health.json'),
+      `{"providers":{"alpha":${JSON.stringify(healthy)},"beta":${JSON.stringify(blocked('rate-limit')).replace('"consecutiveFailures":3', '"consecutiveFailures":1e999')}}}`);
+    const infinite = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+    assert.ok(infinite.warnings.includes(warning));
+    assert.equal(infinite.providers.length, 2);
+    assert.equal(infinite.providers.every(provider => Number.isFinite(provider.consecutiveFailures)), true);
     const garbled = status({ alpha: healthy, beta: { ...blocked('rate-limit'), backoffUntil: 'not-a-time' } });
     assert.ok(garbled.warnings.includes(warning));
     assert.equal(garbled.providers.length, 2);

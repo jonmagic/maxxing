@@ -183,7 +183,7 @@ export function parseProviderHealth(value: unknown, now: Date): ProviderStatus[]
     const backoffUntil = optionalString(entry.backoffUntil);
     const until = backoffUntil ? Date.parse(backoffUntil) : Number.NaN;
     return [Object.freeze({
-      name, status: entry.status, consecutiveFailures: typeof entry.consecutiveFailures === 'number' ? entry.consecutiveFailures : 0,
+      name, status: entry.status, consecutiveFailures: typeof entry.consecutiveFailures === 'number' && Number.isFinite(entry.consecutiveFailures) ? entry.consecutiveFailures : 0,
       ...(backoffUntil ? { backoffUntil } : {}), ...(optionalString(entry.lastCategory) ? { lastCategory: entry.lastCategory as string } : {}),
       backingOff: Number.isFinite(until) && until > now.getTime(),
     })];
@@ -450,6 +450,9 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
       if (!isRecord(healthRoot) || !isRecord(healthRoot.providers) || providers.length < Object.keys(healthRoot.providers).length) {
         warnings.push('Invalid provider-health.json');
       } else if (providers.some(provider => provider.backoffUntil !== undefined && !Number.isFinite(Date.parse(provider.backoffUntil)))) {
+        warnings.push('Invalid provider-health.json');
+      } else if (Object.values(healthRoot.providers).some(raw => isRecord(raw) && raw.consecutiveFailures !== undefined
+        && !(typeof raw.consecutiveFailures === 'number' && Number.isFinite(raw.consecutiveFailures)))) {
         warnings.push('Invalid provider-health.json');
       } else if (Object.values(healthRoot.providers).some(raw => isRecord(raw) && raw.backoffUntil !== undefined
         && raw.backoffUntil !== null && typeof raw.backoffUntil !== 'string')) {
