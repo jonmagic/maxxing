@@ -11,7 +11,7 @@ import { sanitizeSummary, type EngineEvents, type ProposalProvenance } from './n
 import { boundDiagnostic, BudgetExhausted, classifyFailure, DeferredRepair, EngineFailure, failureMessage, isCounted, type openFailureHistory, type PlanningEvidence } from './native_failures.ts';
 import { executable, pinGit } from './native_git.ts';
 import { readGoalSource, steeringRoot, type GoalSource } from './native_goal_source.ts';
-import { runInference } from './native_inference.ts';
+import { NativeInferenceError, runInference } from './native_inference.ts';
 import { openOperatorGate, QueueChanged, type OperatorGate } from './native_operator_gate.ts';
 import { readEvents } from './native_operator_state.ts';
 import { readMainLanded } from './native_loop_git.ts';
@@ -776,7 +776,8 @@ export async function runLoop(
       }
       // These typed failures precede the ref update. Let the scheduler
       // settle the finite queue without another full history walk.
-      if (!planner && (error instanceof CommandStalledError || (error instanceof EngineFailure &&
+      if (!planner && (error instanceof CommandStalledError || error instanceof NativeInferenceError ||
+          (error instanceof EngineFailure &&
           (error.category === 'check-failed' || error.category === 'review-rejected')))) {
         afterRejection = landed;
       }

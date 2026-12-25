@@ -94,7 +94,8 @@ export async function validateLoopFailuresFixture(): Promise<void> {
   }
   // A terminal candidate rejection precedes landing. Re-pinning a large
   // target only to return idle can hold shared admission long after escalation.
-  for (const rejection of [new CommandStalledError('timeout'), new EngineFailure('check-failed', 'format'),
+  for (const rejection of [new CommandStalledError('timeout'), new NativeInferenceError('copilot hung', 'hung'),
+    new NativeInferenceError('provider unavailable', 'provider-outage'), new EngineFailure('check-failed', 'format'),
     new EngineFailure('review-rejected', 'rejected')]) {
     for (const scenario of ['terminal', 'sibling', 'retry', 'uncertain', 'blocked', 'dismissed', 'exhausted', 'pause'] as const) {
       const work = [goal('done'), goal('stalled')];
