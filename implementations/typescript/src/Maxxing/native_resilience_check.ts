@@ -451,7 +451,20 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
     assert.deepEqual(interleaved(true, 'reviewing'), { goalId: 'g', category: 'rate-limit', phase: 'reviewing' });
     assert.deepEqual(interleaved(true, 'building'), { goalId: 'g', category: 'rate-limit', phase: 'building' });
     assert.deepEqual(interleaved(false), { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
-  } finally {
+    const unusable = (raw: string) => {
+      writeFileSync(join(dir, 'events.jsonl'), [event('attempt.started', 'a1'), event('attempt.failed', 'a1', 'rate-limit')].join('\n') + '\n');
+      writeFileSync(join(dir, 'provider-health.json'), raw);
+      return buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+        landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+    };
+    for (const raw of ['{not json', JSON.stringify({ providers: [] })]) {
+      const built = unusable(raw);
+      assert.ok(built.warnings.includes('Invalid provider-health.json'));
+      assert.equal(built.lastProviderFailure, undefined);
+    }
+    const healthyBuilt = unusable(JSON.stringify({ providers: { alpha:
+      { status: 'ok', consecutiveFailures: 0, backoffUntil: null, lastCategory: null, updatedAt: '' } } }));
+    assert.deepEqual(healthyBuilt.warnings, []);  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }

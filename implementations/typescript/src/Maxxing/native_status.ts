@@ -442,6 +442,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     }
   })();
   let providers: ProviderStatus[] = [];
+  const warningsBeforeHealth = warnings.length;
   try {
     const healthRoot = readJsonFile(join(stateDir, stateFiles.providerHealth));
     if (healthRoot !== undefined) {
@@ -556,7 +557,9 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const limit = requested === Infinity || (typeof requested === 'number' && Number.isInteger(requested) && requested >= 0) ? requested : 5;
   const first = firstTryCounts(history.landings, events);
   const rollbackTargets = new Set(history.rolledBack).size;
-  const providerFailure = lastProviderFailure(events, providers.some(provider => provider.backingOff));
+  const healthUnusable = warnings.slice(warningsBeforeHealth).includes('Invalid provider-health.json');
+  const providerFailure = healthUnusable ? undefined
+    : lastProviderFailure(events, providers.some(provider => provider.backingOff));
   return Object.freeze({
     version: 1,
     generatedAt: now.toISOString(),
