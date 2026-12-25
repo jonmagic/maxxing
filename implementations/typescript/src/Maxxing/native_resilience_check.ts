@@ -337,8 +337,36 @@ function validateNeedsYouLimitGuard(): void {
   }
 }
 
+function validateProviderHealthUnusableCategory(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-health-'));
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  const status = (providers: Record<string, unknown>) => {
+    writeFileSync(join(dir, 'provider-health.json'), JSON.stringify({ providers }));
+    return buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+  };
+  const healthy = { status: 'ok', consecutiveFailures: 0, backoffUntil: null, lastCategory: null, updatedAt: '' };
+  const blocked = (lastCategory: unknown) => ({ status: 'down', consecutiveFailures: 3,
+    backoffUntil: '2026-01-02T00:00:00.000Z', lastCategory, updatedAt: '' });
+  const warning = 'Invalid provider-health.json';
+  try {
+    const control = status({ alpha: healthy });
+    assert.equal(control.warnings.includes(warning), false);
+    assert.equal(status({ alpha: healthy, beta: blocked('rate-limit') }).warnings.includes(warning), false);
+    const mixed = status({ alpha: healthy, beta: blocked('mystery') });
+    assert.ok(mixed.warnings.includes(warning));
+    assert.equal(mixed.providers.length, 2);
+    assert.equal(mixed.providers.find(provider => provider.name === 'beta')?.backingOff, true);
+    assert.equal(mixed.providers.find(provider => provider.name === 'alpha')?.backingOff, false);
+    assert.equal(mixed.warnings.some(text => text.includes('mystery') || text.includes('beta')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function validateResilienceFixture(): Promise<void> {
   validateHeartbeatAttemptNumber();
+  validateProviderHealthUnusableCategory();
   validateNeedsYouLimitGuard();
   validateEscalatedSummaryRedaction();
   validateLandedHeldProposals();

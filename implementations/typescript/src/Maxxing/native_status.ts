@@ -442,6 +442,14 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
       providers = parseProviderHealth(healthRoot, now);
       if (!isRecord(healthRoot) || !isRecord(healthRoot.providers) || providers.length < Object.keys(healthRoot.providers).length) {
         warnings.push('Invalid provider-health.json');
+      } else if (providers.some(provider => {
+        if (!provider.backingOff) return false;
+        const raw = (healthRoot.providers as Record<string, unknown>)[provider.name];
+        const category = isRecord(raw) ? raw.lastCategory : undefined;
+        return typeof category === 'string' && category !== ''
+          && !(['provider-outage', 'rate-limit', 'network'] as readonly string[]).includes(category);
+      })) {
+        warnings.push('Invalid provider-health.json');
       }
     }
   } catch {
