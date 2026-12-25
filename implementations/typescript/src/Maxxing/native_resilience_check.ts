@@ -17,6 +17,7 @@ import { applyReviewerBaseline, compareReviewerBaseline, corpusHash, evaluateRev
 import { reviewVerdict } from './native_review.ts';
 import { buildOperatorStatus } from './native_status.ts';
 import { appendEvent } from './native_operator_state.ts';
+import { landedGoalIds, parseLandingLog } from './native_landings.ts';
 
 function validateReversalGuard(): void {
   const live: LandedCommitSnapshot[] = [
@@ -277,6 +278,23 @@ function validateLandedHeldProposals(): void {
   }
 }
 
+function validateMixedHashLandings(): void {
+  const current = 'a'.repeat(64);
+  const stale = 'b'.repeat(64);
+  const record = (digit: string, trailers: string): string => `\x1e${digit.repeat(40)}\x1f1\x1fLand\x1f${trailers}\x1f\n`;
+  const landed = (output: string): string[] => [...landedGoalIds(parseLandingLog(output).landings,
+    [{ id: 'mixed', contractHashes: [current] }])];
+  const mixed = record('1', `Goal-Id: mixed\nContract-Hash: ${stale}\n`) + record('2', 'Goal-Id: mixed\n');
+  assert.deepEqual(landed(mixed), ['mixed'], 'hashed and hashless landings for one goal are credited');
+  assert.deepEqual(landed(record('1', `Goal-Id: mixed\nContract-Hash: ${stale}\n`)
+    + record('2', `Goal-Id: mixed\nContract-Hash: ${'c'.repeat(64)}\n`)), [], 'only mismatched hashed landings stay uncredited');
+  assert.deepEqual(landed(record('2', `Goal-Id: mixed\nContract-Hash: ${current}\n`)), ['mixed']);
+  for (const trailers of ['Goal-Id: mixed\ngoal-id: mixed\n', 'Goal-Id: mixed\nGOAL-ID:\n', `Goal-Id: mixed\nContract-Hash: ${current}\ncontract-hash: ${current}\n`,
+    'Goal-Id: mixed\nContract-Hash:\ncontract-hash: \n']) {
+    assert.deepEqual(landed(record('3', trailers)), [], `duplicate trailers rejected: ${JSON.stringify(trailers)}`);
+  }
+}
+
 function validateEscalatedSummaryRedaction(): void {
   const dir = mkdtempSync(join(tmpdir(), 'maxxing-escalated-'));
   const goal = { id: 'esc-goal', title: 'Escalated', priority: 1, dependsOn: [], contractHashes: ['a'.repeat(64)],
@@ -324,6 +342,7 @@ export async function validateResilienceFixture(): Promise<void> {
   validateNeedsYouLimitGuard();
   validateEscalatedSummaryRedaction();
   validateLandedHeldProposals();
+  validateMixedHashLandings();
   await validateProposalProvenance();
   await validateLandedOnlyDependency();
   validateReversalGuard();
