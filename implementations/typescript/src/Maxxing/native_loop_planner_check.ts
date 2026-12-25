@@ -297,7 +297,12 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     id: 'rescue-a', reason: 'stale', file: '/x/private/dir/native_loop.ts', changes: 7, emptyMentions: 3,
     planningHint: `compare churn token=abc123 ${'p'.repeat(400)}`, researchHint: 'check empty mentions',
   }, { id: 'rescue-b', reason: 'quiet', file: 'a.ts', changes: -1, emptyMentions: 1.5, planningHint: 42 }];
-  for (const hints of [undefined, Array.from({ length: 8 }, (_, index) => ({ id: `n${index}`, reason: `stale ${index} token=abc123 ${'x'.repeat(400)}` })), structured]) {
+  const lateNeglected = [
+    ...Array.from({ length: 5 }, (_, index) => ({ id: `busy${index}`, reason: 'noisy', file: `busy${index}.ts`, changes: 20, emptyMentions: 1 })),
+    { id: 'neglected-late', reason: 'quiet', file: 'quiet.ts', changes: 0, emptyMentions: 9 },
+  ];
+  assert.equal(lateNeglected.slice(0, 5).some(item => item.id === 'neglected-late'), false, 'source-order truncation drops the late neglected item');
+  for (const hints of [undefined, Array.from({ length: 8 }, (_, index) => ({ id: `n${index}`, reason: `stale ${index} token=abc123 ${'x'.repeat(400)}` })), structured, lateNeglected]) {
     let seen: { attention?: Record<string, unknown>[] } | undefined;
     await assert.rejects(runLoop([], {
       readLanded: () => new Set(),
@@ -319,7 +324,11 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
     }), /Invalid planner reply/);
     if (!hints) assert.equal(seen && 'attention' in seen, false);
-    else if (hints === structured) {
+    else if (hints === lateNeglected) {
+      assert.equal(seen?.attention?.length, 5);
+      assert.equal(seen?.attention?.[0]?.id, 'neglected-late', 'neglected workflow is ranked first');
+      assert.deepEqual(seen?.attention?.slice(1).map(item => item.id), ['busy0', 'busy1', 'busy2', 'busy3']);
+    } else if (hints === structured) {
       const [a, b] = seen?.attention ?? [];
       assert.equal(seen?.attention?.length, 2);
       assert.equal(a?.file, 'private/dir/native_loop.ts');

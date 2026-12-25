@@ -378,7 +378,7 @@ async function runPlan(
   try {
     const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? { value: Math.min(value, 1_000_000) } : undefined;
     const text = (value: unknown, max: number) => typeof value === 'string' && sanitizeSummary(value) ? sanitizeSummary(value).slice(0, max) : undefined;
-    attention = (planner.readAttention?.() ?? []).slice(0, 5).flatMap(item => {
+    const candidates = (planner.readAttention?.() ?? []).slice(0, 100).flatMap(item => {
       if (!isRecord(item) || typeof item.id !== 'string' || typeof item.reason !== 'string') return [];
       // Keep up to three trailing segments so duplicate basenames stay distinguishable; drop traversal and drive-like segments.
       const suffix = typeof item.file === 'string' ? item.file.split(/[\\/]/).filter(part => part && part !== '.' && part !== '..' && !/^[A-Za-z]:$/.test(part)).slice(-3).join('/') : '';
@@ -397,6 +397,11 @@ async function runPlan(
         ...(researchHint && { researchHint }),
       }];
     });
+    // Neglected workflows (many empty mentions, little churn) first; ties keep source order.
+    const neglect = (hint: AttentionHint) => (hint.emptyMentions ?? 0) / (1 + (hint.changes ?? 0));
+    attention = candidates.map((hint, index) => ({ hint, index }))
+      .sort((a, b) => neglect(b.hint) - neglect(a.hint) || a.index - b.index)
+      .slice(0, 5).map(({ hint }) => hint);
   } catch {
     attention = [];
   }
