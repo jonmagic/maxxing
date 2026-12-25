@@ -412,6 +412,21 @@ export async function validateResilienceFixture(): Promise<void> {
       rmSync(duplicateState, { recursive: true });
     }
 
+    for (const [counts, expected] of [[[0, -2], 0], [[0.5, 0], 0], [[5, 1], 6]] as const) {
+      const ledgerState = mkdtempSync(join(tmpdir(), 'maxxing-ledger-'));
+      try {
+        writeFileSync(join(ledgerState, 'failures.json'), JSON.stringify({
+          g1: { reason: 'shared ledger failure', count: counts[0] },
+          g2: { reason: 'shared ledger failure', count: counts[1] },
+        }));
+        const { proposals } = findImprovementProposals(ledgerState);
+        assert.equal(proposals.length, expected ? 1 : 0);
+        if (expected) assert.equal(proposals[0].occurrences, expected);
+      } finally {
+        rmSync(ledgerState, { recursive: true });
+      }
+    }
+
     for (const history of [undefined, '{}']) {
       const emptyState = mkdtempSync(join(tmpdir(), 'maxxing-empty-journal-'));
       try {

@@ -412,7 +412,9 @@ export function findImprovementProposals(stateDir: string): ImprovementReport {
   if (isRecord(failures)) {
     for (const [goal, value] of Object.entries(failures)) {
       if (!isRecord(value) || typeof value.reason !== 'string' || !value.reason) continue;
-      const count = typeof value.count === 'number' && Number.isFinite(value.count) && value.count >= 1 ? Math.floor(value.count) : 1;
+      // A missing count keeps one observation; a present but non-positive or non-integer count is unreliable.
+      if (value.count !== undefined && !(typeof value.count === 'number' && Number.isSafeInteger(value.count) && value.count > 0)) continue;
+      const count = typeof value.count === 'number' ? value.count : 1;
       const category = classifyFailure(value.reason);
       const signature = failureSignature(category, value.reason);
       // Parking counters summarize failed runs, not additional candidate attempts.
