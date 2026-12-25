@@ -294,6 +294,7 @@ function replayRetries(events: readonly EventRecord[], failures: ReadonlyMap<str
     const { goalId, contractHash, attemptId, kind } = event;
     if (['engine.paused', 'engine.draining'].includes(kind)) {
       pending.clear();
+      started.clear();
       continue;
     }
     if (['action.applied', 'rollback.applied', 'approval.decided', 'approval.stale'].includes(kind)) {

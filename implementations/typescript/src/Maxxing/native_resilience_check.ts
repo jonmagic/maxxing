@@ -556,6 +556,35 @@ export async function validateResilienceFixture(): Promise<void> {
       }
     }
 
+    for (const [boundary, expected] of [
+      [undefined, { repeated: 1, unscored: 0 }],
+      ['engine.paused', { repeated: 0, unscored: 1 }],
+      ['engine.draining', { repeated: 0, unscored: 1 }],
+    ] as const) {
+      const boundaryState = mkdtempSync(join(tmpdir(), 'maxxing-boundary-'));
+      try {
+        const signature = failureSignature('check-failed', 'shared failure');
+        const row = (attempt: string) => ({ attempt, strategy: 'direct', outcome: 'failed', category: 'check-failed',
+          timestamp: '2026-01-01T00:00:00Z', signature });
+        writeFileSync(join(boundaryState, 'attempt-history.json'), JSON.stringify(Object.fromEntries(['a', 'b'].map(
+          (goalId, i) => [String(i + 3).repeat(64), { goalId,
+            history: { attempts: [row(`${goalId}-1`), row(`${goalId}-2`)] } }]))));
+        for (const [i, goalId] of ['a', 'b'].entries()) {
+          const common = { goalId, contractHash: String(i + 3).repeat(64), summary: 'Fixture' };
+          for (const n of ['1', '2']) {
+            appendEvent(boundaryState, { ...common, kind: 'attempt.started', attemptId: `${goalId}-${n}` });
+            if (goalId === 'b' && n === '2' && boundary) appendEvent(boundaryState, { ...common, kind: boundary });
+            appendEvent(boundaryState, { ...common, kind: 'attempt.failed', attemptId: `${goalId}-${n}`, category: 'check-failed' });
+          }
+        }
+        const [proposal] = findImprovementProposals(boundaryState).proposals;
+        assert.equal(proposal.retryReplay?.repeated, expected.repeated);
+        assert.equal(proposal.retryReplay?.unscored, expected.unscored);
+      } finally {
+        rmSync(boundaryState, { recursive: true });
+      }
+    }
+
     const outcomes = new Map<string, string>();
     for (const [name, after, expected] of [
       ['control', [], 'pending'],
