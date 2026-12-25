@@ -39,6 +39,7 @@ type StateIO = {
   readState(file: PlannerFile): unknown;
   writeState(file: StateFile, value: PassRecord | readonly unknown[] | FailureState): void;
   readPreventionTasks?(): readonly PreventionTask[];
+  readAttention?(): readonly Readonly<{ id: string; reason: string }>[];
 };
 type PlannerTree = { paths: readonly string[]; sizes: ReadonlyMap<string, number> };
 type PlannerTreeResult = PlannerTree | readonly string[];
@@ -373,6 +374,14 @@ async function runPlan(
   } catch {
     preventionTasks = [];
   }
+  let attention: { id: string; reason: string }[] = [];
+  try {
+    attention = (planner.readAttention?.() ?? []).slice(0, 5).flatMap(item =>
+      isRecord(item) && typeof item.id === 'string' && typeof item.reason === 'string'
+        ? [{ id: sanitizeSummary(item.id).slice(0, 128), reason: sanitizeSummary(item.reason) }] : []);
+  } catch {
+    attention = [];
+  }
   if (evidence) {
     friction = friction.map(({ id, reason }) => ({
       id, reason: sanitizeSummary(reason), evidence: evidence(id, admitted.get(id)),
@@ -387,6 +396,7 @@ async function runPlan(
       held: pending.slice(-6).flatMap(item => isRecord(item) && typeof item.id === 'string'
         ? [{ id: sanitizeSummary(item.id), reason: typeof item.detail === 'string' ? sanitizeSummary(item.detail) : 'needs-human' }] : []),
       dismissedGoalIds: recentDismissals.map(sanitizeSummary),
+      ...(attention.length ? { attention } : {}),
     } : regressionChecks.length
       ? { exampleChecks: [...plannerPromptData(paths, planner.manifestGoals).exampleChecks, ...regressionChecks] } : {}),
   }, sizes));

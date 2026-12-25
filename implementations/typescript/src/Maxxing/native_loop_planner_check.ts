@@ -291,6 +291,35 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.deepEqual(seen?.friction, []);
     assert.deepEqual(seen?.held, []);
     assert.equal(state.has('admitted.json'), false);
+    assert.equal('attention' in (seen ?? {}), false, 'attention is omitted when no hints are supplied');
+  }
+  for (const hints of [undefined, Array.from({ length: 8 }, (_, index) => ({ id: `n${index}`, reason: `stale ${index} token=abc123 ${'x'.repeat(400)}` }))]) {
+    let seen: { attention?: { id: string; reason: string }[] } | undefined;
+    await assert.rejects(runLoop([], {
+      readLanded: () => new Set(),
+      runGoal() { assert.fail('Dispatched a dismissed goal'); },
+      reportFailure(_id, error) { throw error; },
+    }, {
+      objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
+      readTip: () => view.landingTip, readObjective: () => objective,
+      readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
+      ...(hints && { readAttention: () => hints }),
+      async infer(_route, prompt) {
+        seen = JSON.parse(prompt);
+        return batch(['dismissed-old']);
+      },
+      now: () => wake, readFailures: () => null, readState: () => undefined,
+      writeState() {},
+    }, undefined, undefined, {
+      boundary: () => ({ stop: undefined, dismissed: new Set(['dismissed-old']), retries: new Set<string>() }),
+      retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+    }), /Invalid planner reply/);
+    if (!hints) assert.equal(seen && 'attention' in seen, false);
+    else {
+      assert.equal(seen?.attention?.length, 5);
+      assert.deepEqual(seen?.attention?.map(item => item.id), ['n0', 'n1', 'n2', 'n3', 'n4']);
+      assert.ok(seen?.attention?.every(item => item.reason.length <= 240 && !item.reason.includes('abc123')));
+    }
   }
   {
     resetDismissedWindow();
