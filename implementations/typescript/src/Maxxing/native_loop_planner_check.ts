@@ -293,8 +293,12 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.equal(state.has('admitted.json'), false);
     assert.equal('attention' in (seen ?? {}), false, 'attention is omitted when no hints are supplied');
   }
-  for (const hints of [undefined, Array.from({ length: 8 }, (_, index) => ({ id: `n${index}`, reason: `stale ${index} token=abc123 ${'x'.repeat(400)}` }))]) {
-    let seen: { attention?: { id: string; reason: string }[] } | undefined;
+  const structured = [{
+    id: 'rescue-a', reason: 'stale', file: '/private/dir/native_loop.ts', changes: 7, emptyMentions: 3,
+    planningHint: `compare churn token=abc123 ${'p'.repeat(400)}`, researchHint: 'check empty mentions',
+  }, { id: 'rescue-b', reason: 'quiet', file: 'a.ts', changes: -1, emptyMentions: 1.5, planningHint: 42 }];
+  for (const hints of [undefined, Array.from({ length: 8 }, (_, index) => ({ id: `n${index}`, reason: `stale ${index} token=abc123 ${'x'.repeat(400)}` })), structured]) {
+    let seen: { attention?: Record<string, unknown>[] } | undefined;
     await assert.rejects(runLoop([], {
       readLanded: () => new Set(),
       runGoal() { assert.fail('Dispatched a dismissed goal'); },
@@ -303,7 +307,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
       readTip: () => view.landingTip, readObjective: () => objective,
       readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
-      ...(hints && { readAttention: () => hints }),
+      ...(hints && { readAttention: () => hints as never }),
       async infer(_route, prompt) {
         seen = JSON.parse(prompt);
         return batch(['dismissed-old']);
@@ -315,10 +319,19 @@ export async function validateLoopPlannerFixture(): Promise<void> {
       retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
     }), /Invalid planner reply/);
     if (!hints) assert.equal(seen && 'attention' in seen, false);
-    else {
+    else if (hints === structured) {
+      const [a, b] = seen?.attention ?? [];
+      assert.equal(seen?.attention?.length, 2);
+      assert.equal(a?.file, 'native_loop.ts');
+      assert.equal(a?.changes, 7);
+      assert.equal(a?.emptyMentions, 3);
+      assert.ok(String(a?.planningHint).length <= 160 && !String(a?.planningHint).includes('abc123'));
+      assert.equal(a?.researchHint, 'check empty mentions');
+      assert.deepEqual(Object.keys(b ?? {}).sort(), ['file', 'id', 'reason'], 'invalid counters and hints are dropped');
+    } else {
       assert.equal(seen?.attention?.length, 5);
       assert.deepEqual(seen?.attention?.map(item => item.id), ['n0', 'n1', 'n2', 'n3', 'n4']);
-      assert.ok(seen?.attention?.every(item => item.reason.length <= 240 && !item.reason.includes('abc123')));
+      assert.ok(seen?.attention?.every(item => String(item.reason).length <= 240 && !String(item.reason).includes('abc123') && Object.keys(item).length === 2));
     }
   }
   {

@@ -15,7 +15,7 @@ import { runInference } from './native_inference.ts';
 import { openOperatorGate, type OperatorGate } from './native_operator_gate.ts';
 import { readEvents } from './native_operator_state.ts';
 import { readMainLanded } from './native_loop_git.ts';
-import { boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, planTargetProposals, proposalsForHumanReview, targetProposal, type ProposedGoal, type TargetPlannerScope } from './native_planner.ts';
+import { type AttentionHint, boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, planTargetProposals, proposalsForHumanReview, targetProposal, type ProposedGoal, type TargetPlannerScope } from './native_planner.ts';
 import { passAllowed, recordPass, settlePass, type PassRecord, type PassView } from './native_planner_pass.ts';
 import { sourceProfiles } from './native_profile.ts';
 import { checkSelfHealthTree, runQueue } from './native_queue.ts';
@@ -39,7 +39,7 @@ type StateIO = {
   readState(file: PlannerFile): unknown;
   writeState(file: StateFile, value: PassRecord | readonly unknown[] | FailureState): void;
   readPreventionTasks?(): readonly PreventionTask[];
-  readAttention?(): readonly Readonly<{ id: string; reason: string }>[];
+  readAttention?(): readonly AttentionHint[];
 };
 type PlannerTree = { paths: readonly string[]; sizes: ReadonlyMap<string, number> };
 type PlannerTreeResult = PlannerTree | readonly string[];
@@ -374,11 +374,26 @@ async function runPlan(
   } catch {
     preventionTasks = [];
   }
-  let attention: { id: string; reason: string }[] = [];
+  let attention: AttentionHint[] = [];
   try {
-    attention = (planner.readAttention?.() ?? []).slice(0, 5).flatMap(item =>
-      isRecord(item) && typeof item.id === 'string' && typeof item.reason === 'string'
-        ? [{ id: sanitizeSummary(item.id).slice(0, 128), reason: sanitizeSummary(item.reason) }] : []);
+    const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? { value: Math.min(value, 1_000_000) } : undefined;
+    const text = (value: unknown, max: number) => typeof value === 'string' && sanitizeSummary(value) ? sanitizeSummary(value).slice(0, max) : undefined;
+    attention = (planner.readAttention?.() ?? []).slice(0, 5).flatMap(item => {
+      if (!isRecord(item) || typeof item.id !== 'string' || typeof item.reason !== 'string') return [];
+      const file = typeof item.file === 'string' ? text(item.file.split(/[\\/]/).pop(), 128) : undefined;
+      const changes = count(item.changes);
+      const emptyMentions = count(item.emptyMentions);
+      const planningHint = text(item.planningHint, 160);
+      const researchHint = text(item.researchHint, 160);
+      return [{
+        id: sanitizeSummary(item.id).slice(0, 128), reason: sanitizeSummary(item.reason),
+        ...(file && { file }),
+        ...(changes && { changes: changes.value }),
+        ...(emptyMentions && { emptyMentions: emptyMentions.value }),
+        ...(planningHint && { planningHint }),
+        ...(researchHint && { researchHint }),
+      }];
+    });
   } catch {
     attention = [];
   }
