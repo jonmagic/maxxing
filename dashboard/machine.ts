@@ -78,6 +78,7 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
   if (lane.worker === 'registry-unavailable') return ['wait',null,'Project list unavailable','Worker will recheck membership'];
   if (lane.worker === 'status-unavailable') return ['wait',null,'Status unavailable','Worker will retry the status check'];
   if (lane.worker === 'inspect-attempt') return ['wait',null,'Attempt needs inspection','Verify the last attempt before retrying'];
+  if (lane.worker === 'inspect-evidence') return ['stop',null,'Evidence check stopped','Project operator must verify the last run before dispatch'];
   const wake = lane.wakeAt ? 'Recheck ' + new Date(lane.wakeAt).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'}) : 'Automatic recheck';
   if (lane.budgetUntil && (!lane.worker || lane.worker === 'retry-wait'))
     return ['wait',null,'Build allowance exhausted','Available ' + new Date(lane.budgetUntil).toLocaleString([], {weekday:'short',hour:'2-digit',minute:'2-digit'})];
@@ -99,11 +100,11 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
   if (lane.pendingVerification) return ['wait',null,'Verify landing','Private change awaiting integration checks'];
   if (lane.worker === 'bootstrap-pending') return ['wait',null,'Setup pending','Waiting for verified project handoff'];
   if (lane.worker === 'decision') return ['stop','Plan','Decision needed','Review held proposal'];
-  if (lane.worker?.startsWith('inspect-')) return ['wait',null,'Recovery stopped','Worker inspection pending'];
+  if (lane.worker?.startsWith('inspect-')) return ['wait',null,'Recovery stopped','Project operator must check the last run'];
   const decision = lane.attention.find(n=>n.kind==='approval');
   if (decision) return ['stop','Review','Approval needed',decision.goal ?? 'Review candidate'];
   if (lane.attention.length && !lane.ready) return ['wait',null,'Parked',lane.attention[0].goal ?? 'No ready goals'];
-  if (lane.parked?.length && !lane.ready) return ['',null,'Idle',lane.parked.length+' parked · no ready goals'];
+  if (lane.parked?.length && !lane.ready) return ['',null,'Idle',lane.parked.length+' parked · waiting for an authorized retry or new goal'];
   if (lane.ready && capacityWait) return ['wait',null,'Waiting for capacity',capacityWait];
   if (lane.ready) return ['wait',null,'Ready',lane.next ?? 'Waiting for dispatch'];
   return ['',null,'Idle',lane.worker === 'operator-owned' ? 'Operator managed' : readyForIdeas(lane) ? 'Ready for new ideas' : 'No ready goals'];
@@ -167,7 +168,8 @@ function alerts(data: Portfolio) {
     }
     if (data.visits.github[lane.project] === 'diverged' && data.visits.finished && data.time-data.visits.finished <= 3600000)
       notes.push(notice(name+' differed from GitHub at the last check.'));
-    if (lane.worker === 'inspect-recovery') notes.push(notice(name+' · Automatic recovery stopped. Worker inspection pending.'));
+    if (lane.worker === 'inspect-evidence') notes.push(notice(name+' · Project operator must verify the last run. '+lane.ready+' ready · no automatic retry.'));
+    else if (lane.worker === 'inspect-recovery') notes.push(notice(name+' · Automatic recovery stopped. Project operator must check the last run.'));
     else if (lane.worker && /^(inspect|changed|await-review)/.test(lane.worker)) notes.push(notice(name+' · Worker verification pending.'));
   }
   return { decisions, notes, holds, ideas };

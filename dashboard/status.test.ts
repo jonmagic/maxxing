@@ -1978,6 +1978,13 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'rest'}],time:++now.time});
   assert.deepEqual(hot(), ['Plan']);
   assert.match(text(row),/Resting.*new goal, revision or direction/);
+  stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'inspect-evidence',ready:1}],time:++now.time});
+  assert.match(text(row),/Evidence check stopped.*operator must verify the last run/);
+  assert.match(text(elements.get('message')!),/No decisions waiting.*Operations.*1 ready · no automatic retry/);
+  assert.deepEqual(hot(),[]);
+  stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'no-ready-goal',ready:0,parked:['demo']}],time:++now.time});
+  assert.match(text(row),/1 parked · waiting for an authorized retry or new goal/);
+  assert.doesNotMatch(text(elements.get('message')!),/Needs you|automatic retry/);
   for (const [worker, detail] of [['registry-unavailable',/recheck membership/],['status-unavailable',/retry the status check/],['inspect-attempt',/Verify the last attempt/]] as const) {
     stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker}],time:++now.time});
     assert.match(text(row),detail);
