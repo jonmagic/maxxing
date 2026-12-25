@@ -364,8 +364,31 @@ function validateProviderHealthUnusableCategory(): void {
   }
 }
 
+function validateProviderFailureRetainedWhileBackedOff(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-retain-'));
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  const event = (kind: string, attemptId: string, category?: string) => JSON.stringify({ version: 1, ts: '2026-01-01T00:00:00.000Z',
+    kind, goalId: 'g', attemptId, summary: '', ...(category ? { category } : {}) });
+  const status = (backingOff: boolean) => {
+    writeFileSync(join(dir, 'events.jsonl'), [event('attempt.started', 'a1'), event('attempt.failed', 'a1', 'rate-limit'),
+      event('attempt.started', 'a2'), event('attempt.failed', 'a2', 'check-failed')].join('\n') + '\n');
+    writeFileSync(join(dir, 'provider-health.json'), JSON.stringify({ providers: { alpha: backingOff
+      ? { status: 'down', consecutiveFailures: 3, backoffUntil: '2026-01-02T00:00:00.000Z', lastCategory: 'rate-limit', updatedAt: '' }
+      : { status: 'ok', consecutiveFailures: 0, backoffUntil: null, lastCategory: null, updatedAt: '' } } }));
+    return buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+  };
+  try {
+    assert.equal(status(false).lastProviderFailure, undefined);
+    assert.deepEqual(status(true).lastProviderFailure, { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function validateResilienceFixture(): Promise<void> {
   validateHeartbeatAttemptNumber();
+  validateProviderFailureRetainedWhileBackedOff();
   validateProviderHealthUnusableCategory();
   validateNeedsYouLimitGuard();
   validateEscalatedSummaryRedaction();

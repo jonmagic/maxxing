@@ -243,11 +243,18 @@ const attemptPhases: Readonly<Record<string, 'building' | 'reviewing'>> = {
   'Attempt phase: reviewing': 'reviewing',
 };
 
-// Historical only: the last terminal attempt event decides, and the phase is the latest one recorded for that attempt.
-export function lastProviderFailure(events: readonly EventRecord[]): LastProviderFailure | undefined {
+// The last terminal attempt event decides, unless a provider is still backing off: then the latest provider failure is retained.
+// The phase is the latest one recorded for that attempt.
+export function lastProviderFailure(events: readonly EventRecord[], providerBackingOff = false): LastProviderFailure | undefined {
   let index = events.length - 1;
   while (index >= 0 && events[index].kind !== 'attempt.failed' && events[index].kind !== 'attempt.succeeded') index--;
   if (index < 0) return undefined;
+  const isProviderFailure = (event: EventRecord): boolean =>
+    event.kind === 'attempt.failed' && Boolean(event.goalId && event.attemptId && event.category && providerFailureCategories.has(event.category));
+  if (providerBackingOff && !isProviderFailure(events[index])) {
+    while (index >= 0 && !isProviderFailure(events[index])) index--;
+    if (index < 0) return undefined;
+  }
   const failure = events[index];
   const { goalId, attemptId, category } = failure;
   if (failure.kind !== 'attempt.failed' || !goalId || !attemptId || !category || !providerFailureCategories.has(category)) return undefined;
@@ -541,7 +548,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const limit = requested === Infinity || (typeof requested === 'number' && Number.isInteger(requested) && requested >= 0) ? requested : 5;
   const first = firstTryCounts(history.landings, events);
   const rollbackTargets = new Set(history.rolledBack).size;
-  const providerFailure = lastProviderFailure(events);
+  const providerFailure = lastProviderFailure(events, providers.some(provider => provider.backingOff));
   return Object.freeze({
     version: 1,
     generatedAt: now.toISOString(),
