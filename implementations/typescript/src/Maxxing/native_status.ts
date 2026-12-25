@@ -684,7 +684,8 @@ export function formatOperatorStatus(status: OperatorStatus): string {
   const troubled = status.providers.filter(provider => provider.status !== 'ok' || provider.backingOff);
   for (const provider of troubled) {
     lines.push(`Provider: ${provider.name} ${provider.status}${provider.backingOff && provider.backoffUntil ? ` until ${provider.backoffUntil}` : ''}` +
-      `${provider.lastCategory ? ` (${provider.lastCategory})` : ''}`);
+      `${provider.lastCategory ? ` (${provider.lastCategory})` : ''}` +
+      `${provider.backingOff ? '' : ' - no active backoff, recovery possible now'}`);
   }
   if (status.lastProviderFailure) {
     const failure = status.lastProviderFailure;

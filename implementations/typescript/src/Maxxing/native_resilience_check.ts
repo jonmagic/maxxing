@@ -15,7 +15,7 @@ import { detectLandedReversal, validateAllowReversalGlobs, type LandedCommitSnap
 import { applyReviewerBaseline, compareReviewerBaseline, corpusHash, evaluateReviewerCorpus, formatEvalReport,
   formatEvalReportJson, starterReviewerCorpus } from './native_eval_reviewer.ts';
 import { reviewVerdict } from './native_review.ts';
-import { buildOperatorStatus } from './native_status.ts';
+import { buildOperatorStatus, formatOperatorStatus } from './native_status.ts';
 import { appendEvent } from './native_operator_state.ts';
 import { landedGoalIds, parseLandingLog } from './native_landings.ts';
 
@@ -418,6 +418,27 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
   try {
     assert.equal(status(false).lastProviderFailure, undefined);
     assert.deepEqual(status(true).lastProviderFailure, { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
+    const downStatus = (backoffUntil: string | null) => {
+      writeFileSync(join(dir, 'events.jsonl'), [event('attempt.started', 'a1'), event('attempt.failed', 'a1', 'rate-limit')].join('\n') + '\n');
+      writeFileSync(join(dir, 'provider-health.json'), JSON.stringify({ providers: { alpha:
+        { status: 'down', consecutiveFailures: 3, backoffUntil, lastCategory: 'rate-limit', updatedAt: '' } } }));
+      const built = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+        landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+      return { built, text: formatOperatorStatus(built) };
+    };
+    for (const expired of [null, '2025-12-31T00:00:00.000Z']) {
+      const { built, text } = downStatus(expired);
+      assert.equal(built.providers[0]?.backingOff, false);
+      assert.match(text, /Provider: alpha down \(rate-limit\) - no active backoff, recovery possible now/);
+      assert.doesNotMatch(text, /Engine: backoff/);
+      assert.deepEqual(built.warnings, []);
+    }
+    const blocked = downStatus('2026-01-02T00:00:00.000Z');
+    assert.equal(blocked.built.providers[0]?.backingOff, true);
+    assert.match(blocked.text, /Provider: alpha down until 2026-01-02T00:00:00.000Z \(rate-limit\)/);
+    assert.doesNotMatch(blocked.text, /recovery possible/);
+    assert.match(blocked.text, /Engine: backoff/);
+    assert.deepEqual(blocked.built.lastProviderFailure, { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
     const phased = (phase: string) => JSON.stringify({ version: 1, ts: '2026-01-01T00:00:00.000Z', kind: 'attempt.phase',
       goalId: 'g', attemptId: 'a1', summary: `Attempt phase: ${phase}` });
     const interleaved = (withPhase: boolean, phase = 'reviewing') => {
