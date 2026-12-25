@@ -462,6 +462,17 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
       assert.ok(built.warnings.includes('Invalid provider-health.json'));
       assert.equal(built.lastProviderFailure, undefined);
     }
+    const mixed = unusable(JSON.stringify({ providers: {
+      alpha: { status: 'down', consecutiveFailures: 3, backoffUntil: '2026-01-02T00:00:00.000Z', lastCategory: 'rate-limit', updatedAt: '' },
+      beta: 'corrupt' } }));
+    assert.ok(mixed.warnings.includes('Invalid provider-health.json'));
+    assert.equal(mixed.providers.find(provider => provider.name === 'alpha')?.backingOff, true);
+    assert.deepEqual(mixed.lastProviderFailure, { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
+    const mixedBadBackoff = unusable(JSON.stringify({ providers: {
+      alpha: { status: 'down', consecutiveFailures: 3, backoffUntil: '2026-01-02T00:00:00.000Z', lastCategory: 'bogus', updatedAt: '' },
+      beta: 'corrupt' } }));
+    assert.ok(mixedBadBackoff.warnings.includes('Invalid provider-health.json'));
+    assert.equal(mixedBadBackoff.lastProviderFailure, undefined);
     const healthyBuilt = unusable(JSON.stringify({ providers: { alpha:
       { status: 'ok', consecutiveFailures: 0, backoffUntil: null, lastCategory: null, updatedAt: '' } } }));
     assert.deepEqual(healthyBuilt.warnings, []);

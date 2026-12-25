@@ -443,9 +443,11 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   })();
   let providers: ProviderStatus[] = [];
   const warningsBeforeHealth = warnings.length;
+  let healthRows: Record<string, unknown> = {};
   try {
     const healthRoot = readJsonFile(join(stateDir, stateFiles.providerHealth));
     if (healthRoot !== undefined) {
+      if (isRecord(healthRoot) && isRecord(healthRoot.providers)) healthRows = healthRoot.providers;
       providers = parseProviderHealth(healthRoot, now);
       if (!isRecord(healthRoot) || !isRecord(healthRoot.providers) || providers.length < Object.keys(healthRoot.providers).length) {
         warnings.push('Invalid provider-health.json');
@@ -558,7 +560,17 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const first = firstTryCounts(history.landings, events);
   const rollbackTargets = new Set(history.rolledBack).size;
   const healthUnusable = warnings.slice(warningsBeforeHealth).includes('Invalid provider-health.json');
-  const providerFailure = healthUnusable ? undefined
+  const usableBackoff = providers.some(provider => {
+    if (!provider.backingOff || provider.backoffUntil === undefined || !Number.isFinite(Date.parse(provider.backoffUntil))) return false;
+    const raw = healthRows[provider.name];
+    if (!isRecord(raw)) return false;
+    const failuresCount = raw.consecutiveFailures;
+    if (failuresCount !== undefined && !(typeof failuresCount === 'number' && Number.isFinite(failuresCount))) return false;
+    const category = raw.lastCategory;
+    return category === undefined || category === null || (typeof category === 'string'
+      && (category === '' || (['provider-outage', 'rate-limit', 'network'] as readonly string[]).includes(category)));
+  });
+  const providerFailure = healthUnusable && !usableBackoff ? undefined
     : lastProviderFailure(events, providers.some(provider => provider.backingOff));
   return Object.freeze({
     version: 1,
