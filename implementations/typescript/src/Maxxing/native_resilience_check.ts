@@ -365,7 +365,7 @@ function validateProviderHealthUnusableCategory(): void {
       assert.equal(nonString.providers.find(provider => provider.name === 'beta')?.backingOff, true);
       assert.equal(nonString.warnings.some(text => text.includes('beta')), false);
     }
-    for (const bad of [0, {}]) {
+    for (const bad of [0, {}, '']) {
       const badDeadline = status({ alpha: healthy, beta: { ...blocked('rate-limit'), backoffUntil: bad } });
       assert.ok(badDeadline.warnings.includes(warning));
       assert.equal(badDeadline.providers.length, 2);
@@ -465,7 +465,7 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
     const healthyBuilt = unusable(JSON.stringify({ providers: { alpha:
       { status: 'ok', consecutiveFailures: 0, backoffUntil: null, lastCategory: null, updatedAt: '' } } }));
     assert.deepEqual(healthyBuilt.warnings, []);
-    for (const backoffUntil of ['not-a-date', 7]) {
+    for (const backoffUntil of ['not-a-date', 7, '']) {
       const built = unusable(JSON.stringify({ providers: { alpha:
         { status: 'down', consecutiveFailures: 3, backoffUntil, lastCategory: 'rate-limit', updatedAt: '' } } }));
       assert.ok(built.warnings.includes('Invalid provider-health.json'));

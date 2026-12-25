@@ -455,7 +455,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
         && !(typeof raw.consecutiveFailures === 'number' && Number.isFinite(raw.consecutiveFailures)))) {
         warnings.push('Invalid provider-health.json');
       } else if (Object.values(healthRoot.providers).some(raw => isRecord(raw) && raw.backoffUntil !== undefined
-        && raw.backoffUntil !== null && typeof raw.backoffUntil !== 'string')) {
+        && raw.backoffUntil !== null && (typeof raw.backoffUntil !== 'string' || raw.backoffUntil === ''))) {
         warnings.push('Invalid provider-health.json');
       } else if (providers.some(provider => {
         if (!provider.backingOff) return false;
