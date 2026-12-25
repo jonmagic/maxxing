@@ -410,7 +410,7 @@ async function runPlan(
     const window = [...admitted.values()].slice(-25).map(entry => entry.ambitionId);
     const active = new Set(target.hillIds ?? []);
     const matching = window.filter(id => typeof id === 'string' && active.has(id));
-    if (matching.length >= 5) {
+    if (window.length) {
       const seenHills = new Set(matching);
       attention = [...active].filter(id => !seenHills.has(id)).slice(0, 5).map(id => ({
         id,

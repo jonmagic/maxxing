@@ -384,8 +384,12 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.ok(!JSON.stringify(hints).includes('unknown-hill'), 'unknown history identifiers are never emitted');
     assert.deepEqual((await run([...rep('hill-c', 5), ...rep('hill-a', 13), ...rep('hill-b', 12)]))?.map(item => item.id), ['hill-c', 'hill-d'],
       'admissions outside the last 25 do not represent a hill');
-    assert.equal(await run([...rep('hill-a', 2), ...rep('hill-b', 2), ...rep('unknown-hill', 21)]), undefined, 'unknown identifiers are not evidence');
-    assert.equal(await run(rep('hill-a', 4)), undefined, 'four matching admissions are too few');
+    const sparse = await run([...rep('hill-a', 2), ...rep('hill-b', 2), ...rep('unknown-hill', 21)]);
+    assert.deepEqual(sparse?.map(item => item.id), ['hill-c', 'hill-d'], 'unknown identifiers are not evidence');
+    assert.ok(!JSON.stringify(sparse).includes('unknown-hill'));
+    assert.deepEqual((await run(rep('hill-a', 4)))?.map(item => item.id), ['hill-b', 'hill-c', 'hill-d'],
+      'few matching admissions still surface absent active hills');
+    assert.deepEqual((await run(rep('unknown-hill', 3)))?.map(item => item.id), hillIds, 'only unknown admissions leave every active hill absent');
     assert.equal(await run([...rep('hill-a', 3), ...rep('hill-b', 3), ...rep('hill-c', 2), ...rep('hill-d', 2)]), undefined, 'all hills represented');
     assert.equal(await run([]), undefined, 'missing history');
     assert.deepEqual((await run(rep('hill-a', 6), true))?.map(item => item.id), ['given'], 'supplied attention wins');
