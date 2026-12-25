@@ -104,7 +104,7 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
   const decision = lane.attention.find(n=>n.kind==='approval');
   if (decision) return ['stop','Review','Approval needed',decision.goal ?? 'Review candidate'];
   if (lane.attention.length && !lane.ready) return ['wait',null,'Parked',lane.attention[0].goal ?? 'No ready goals'];
-  if (lane.parked?.length && !lane.ready) return ['',null,'Idle',lane.parked.length+' parked · waiting for an authorized retry or new goal'];
+  if (lane.parked?.length && !lane.ready) return ['',null,'Idle',(lane.parkedCount ?? lane.parked.length)+' parked · waiting for an authorized retry or new goal'];
   if (lane.ready && capacityWait) return ['wait',null,'Waiting for capacity',capacityWait];
   if (lane.ready) return ['wait',null,'Ready',lane.next ?? 'Waiting for dispatch'];
   return ['',null,'Idle',lane.worker === 'operator-owned' ? 'Operator managed' : readyForIdeas(lane) ? 'Ready for new ideas' : 'No ready goals'];
@@ -245,7 +245,14 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
     field('Process', [...lane.tools, lane.job === 'local' ? 'Local operator job' : lane.attempt?.live ? 'Engine attempt' : lane.job ? 'Live launcher' : 'No confirmed job',
       lane.attempt?.live && lane.attempt.since ? 'started '+age(now,lane.attempt.since) : '',lane.hold ? 'Worker on hold' : '',
       ...lane.tickets.map(t=>t.kind+' #'+t.position), lane.throttled ? 'Reduced priority' : ''].filter(Boolean).join(' · '));
-    if (lane.parked?.length) field('Parked goals',lane.parked.join(', ')+' · attempt history retained');
+    if (lane.parked?.length) {
+      const more = (lane.parkedCount ?? lane.parked.length) - lane.parked.length;
+      for (const goal of lane.parked) {
+        const reason = goal && Object.hasOwn(lane.parkedReasons ?? {},goal) ? lane.parkedReasons?.[goal] : null;
+        field('Parked · '+(goal ?? 'goal'), reason || 'Reason unavailable');
+      }
+      field('Retry', (more > 0 ? more+' more parked. ' : '')+'No automatic retry. A new attempt needs authorization. Other eligible goals can continue.');
+    }
     const pending = data.visits.pending[lane.project];
     field('Follow-up', [lane.attention.map(n=>n.kind+' · '+(n.goal ?? 'goal')).join(', '), pending === undefined ? 'Discovery unavailable' : pending+' '+(pending===1 ? 'opportunity' : 'opportunities')+' at last visit'].filter(Boolean).join(' · '));
     field('GitHub · '+(lane.project==='maxxing'?'maxxing/landings':'main'), github==='unknown'?'No confirmed report':github+' at last visit · '+age(now,data.visits.finished));

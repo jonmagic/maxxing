@@ -1926,6 +1926,16 @@ test('portfolio: an unrelated launch leaves parked work in details and dependenc
       assert.ok(!lane.error);
       return lane;
     };
+    const escalation = join(dir,'state/escalations/guide.json');
+    for (const [category,expected] of [['hung','No progress before the watchdog stopped the attempt'],
+      ['review-rejected','Independent review rejected the change'],['check-failed','Required check failed'],
+      ['patch-failed','Patch failed'],['oscillation','Repeated failure pattern'],['private-token',null],['constructor',null]]) {
+      writeFileSync(escalation, JSON.stringify({goalId:'guide',category,reason:'private-reason',attempts:[]}));
+      const lane = await project();
+      assert.equal(lane.parkedCount,1);
+      assert.deepEqual(lane.parkedReasons,expected ? {guide:expected} : {});
+      assert.doesNotMatch(JSON.stringify(lane),/private-token|private-reason|constructor/);
+    }
     assert.deepEqual((await project()).parked,['guide']);
     writeFileSync(join(dir,'state/active-attempt.json'),JSON.stringify({pid:process.pid,goalId:'other',phase:'building',updatedAt:new Date().toISOString()}));
     assert.deepEqual((await project()).parked,['guide']);
@@ -1933,6 +1943,14 @@ test('portfolio: an unrelated launch leaves parked work in details and dependenc
     assert.deepEqual((await project()).parked,['guide']);
     writeFileSync(join(goals,'next.md'),'---\nid: next\ntitle: Next\ndependsOn: [guide]\n---\nRead guide.\n');
     assert.deepEqual((await project()).attention,[{kind:'escalation',goal:'guide'}]);
+    for (const id of ['one','two','three','four','five','six']) {
+      writeFileSync(join(dir,'state/escalations',id+'.json'), JSON.stringify({goalId:id,category:'check-failed',attempts:[]}));
+    }
+    const many = await project();
+    assert.equal(many.parkedCount,6);
+    assert.equal(many.parked?.length,4);
+    assert.deepEqual(Object.keys(many.parkedReasons ?? {}),many.parked);
+    assert.deepEqual(many.attention,[{kind:'escalation',goal:'guide'}]);
   } finally { clean(f); }
 });
 
@@ -2022,6 +2040,12 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'no-ready-goal',ready:0,parked:['demo']}],time:++now.time});
   assert.match(text(row),/1 parked · waiting for an authorized retry or new goal/);
   assert.doesNotMatch(text(elements.get('message')!),/Needs you|automatic retry/);
+  assert.match(text(row),/Reason unavailable/);
+  assert.match(text(row),/Parked · demo/);
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[{...lane,selected:false,worker:'no-ready-goal',ready:0,
+    parkedCount:6,parked:['demo','two','three','four'],parkedReasons:{demo:'Required check failed'}}]});
+  assert.match(text(row),/6 parked.*Required check failed.*2 more parked.*No automatic retry.*authorization/);
+  assert.doesNotMatch(text(elements.get('message')!),/Needs you/);
   for (const [worker, detail] of [['registry-unavailable',/recheck membership/],['status-unavailable',/retry the status check/],['inspect-attempt',/Verify the last attempt/]] as const) {
     stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker}],time:++now.time});
     assert.match(text(row),detail);

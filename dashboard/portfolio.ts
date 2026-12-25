@@ -9,6 +9,18 @@ import { ownership } from './ownership.ts';
 import { alive, readBounded, readTail, runStatus } from './status.ts';
 
 const maxProjects = 32;
+// The escalation reason and provider output stay private. Even a well-formed
+// category from a project file may be arbitrary text.
+const stopReasons = new Map<string,string>([
+  ['hung','No progress before the watchdog stopped the attempt'],
+  ['livelock','Repeated work without progress'], ['oscillation','Repeated failure pattern'],
+  ['timeout','Time limit reached'], ['check-failed','Required check failed'],
+  ['review-rejected','Independent review rejected the change'], ['review-invalid','Invalid review response'],
+  ['health-failed','Health check failed'], ['protected-path','Protected path'],
+  ['no-change','No change produced'], ['rebase-conflict','Rebase conflict'],
+  ['patch-failed','Patch failed'], ['operator-rejected','Operator rejected the change'],
+  ['landed-reversal','Landing reversed'],
+]);
 const reserved = new Set(['dispatch','waiting','supervision','feedback','conversation','constructor','prototype']);
 type Project = { slug: string; name: string };
 
@@ -222,6 +234,7 @@ export async function collectPortfolio(root: string) {
     // Other launches must not resurface a parked goal. Only dependents make it a current blocker.
     const parked = run.needsYou.filter(n => n.kind!=='approval' && !n.blocksWork);
 
+    const visibleParked = parked.slice(0,4);
     const [latest, deferred] = run.engine.events;
     const budgetUntil = latest?.kind === 'plan.skipped' && latest.category === 'budget-exhausted' &&
       deferred?.kind === 'goal.deferred' && deferred.retryAt && deferred.retryAt > observed ? deferred.retryAt : null;
@@ -230,7 +243,12 @@ export async function collectPortfolio(root: string) {
         baseline: attempt.phase === 'health-checking' && !run.engine.events.some(e => e.attemptId === attempt.attemptId && e.kind === 'review.finished' && e.outcome === 'approved'), goal: slug(attempt.goalId), since: attempt.startedAt,
         phase: fixed(attempt.phase, ['decision-recorded','building','checking','reviewing','health-checking','health','landing','planning','repairing','preparing','awaiting-approval','rolling-back']) },
       proposalHolds: run.planning.proposalHolds,
-      parked: parked.slice(0,4).map(n=>slug(n.goalId)),
+      parkedCount: parked.length,
+      parked: visibleParked.map(n=>slug(n.goalId)),
+      parkedReasons: Object.fromEntries(visibleParked.flatMap(n => {
+        const goal = slug(n.goalId), reason = stopReasons.get(n.category);
+        return goal && reason ? [[goal,reason]] : [];
+      })),
       attention: run.needsYou.filter(n=>!parked.includes(n)).toSorted((a,b) => Number(b.kind === 'approval') - Number(a.kind === 'approval'))
         .slice(0, 4).map(n => ({ kind: n.kind, goal: slug(n.goalId) })),
       total: run.goals.length, landed: run.stats.landed, ready: runnable.length,
