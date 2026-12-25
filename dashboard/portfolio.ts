@@ -237,6 +237,11 @@ export async function collectPortfolio(root: string) {
       last: last ? { commit: last.commit, time: last.time, goal: slug(last.goal) } : null,
       events: run.engine.events.flatMap(e => {
         if (e.kind === 'plan.skipped' && e.category === 'budget-exhausted') return [];
+        // Project only the outcome. Keep hypotheses, citations and IDs in their own project.
+        if (e.kind === 'plan.finished' && e.outcome === 'finished' && e.category === 'empty' &&
+            /^Research hypothesis explore-[a-f0-9]{20}$/.test(e.summary)) {
+          return [{kind:'research.recorded', ts:e.ts, goal:null, outcome:null}];
+        }
         const kind = fixed(e.kind, ['goal.deferred','goal.landed','goal.escalated','attempt.started','attempt.failed','review.finished',
           'check.finished','health.finished','approval.requested','engine.started','goal.queued','action.applied','plan.finished','plan.failed','plan.skipped','proposal.admitted','proposal.held']);
         return kind ? [{ kind, ts: e.ts, goal: slug(e.goalId), outcome: fixed(e.outcome, ['rejected','approved','passed','failed']) }] : [];

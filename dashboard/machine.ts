@@ -11,7 +11,7 @@ const phases: Record<AttemptPhase | 'decision-recorded' | 'health' | 'repairing'
 };
 const labels: Record<string,string> = { 'goal.deferred':'Build allowance exhausted', 'goal.landed':'Landed', 'goal.escalated':'Escalated', 'attempt.started':'Started',
   'attempt.failed':'Attempt failed', 'review.finished':'Review', 'check.finished':'Checks', 'health.finished':'Health',
-  'approval.requested':'Approval requested', 'engine.started':'Engine started', 'goal.queued':'Queued','plan.finished':'Planning finished','plan.skipped':'Planning deferred','plan.failed':'Planning failed','proposal.admitted':'Commissioned','proposal.held':'Held', 'action.applied':'Action applied' };
+  'approval.requested':'Approval requested', 'engine.started':'Engine started', 'goal.queued':'Queued','plan.finished':'Planning finished','research.recorded':'Research hypothesis saved','plan.skipped':'Planning deferred','plan.failed':'Planning failed','proposal.admitted':'Commissioned','proposal.held':'Held', 'action.applied':'Action applied' };
 const byId = (id: string) => document.getElementById(id)!;
 const svgNS = 'http://www.w3.org/2000/svg';
 function el(tag: string, cls = '', text = '') {
@@ -217,6 +217,10 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
   if (!lane.error) {
     if (lane.worker === 'rest' || lane.worker === 'empty-pass-limit') {
       field('Planning paused','Three passes produced no runnable goal. New work can run immediately. A new revision or change in direction reopens planning.');
+    }
+    const lastPlan = lane.events.find(e => ['plan.finished','research.recorded','plan.failed'].includes(e.kind));
+    if (lastPlan?.kind === 'research.recorded') {
+      field('Last plan','Saved an untested hypothesis for a future planning pass. No build requested. No action needed for research.');
     }
     field('Queue',lane.landed+' of '+lane.total+' landed · '+lane.ready+' ready'+(lane.next?' · '+lane.next:''));
     field('Last local landing',lane.last ? [lane.last.goal,lane.last.commit,age(now,lane.last.time)].filter(Boolean).join(' · ') : 'No landing observed');

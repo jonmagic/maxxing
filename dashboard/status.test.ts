@@ -1804,6 +1804,15 @@ test('portfolio: separate live work, queue, holds and completed visit signals wi
       assert.equal(result.lanes[0].capacity,label);
       assert.ok(!JSON.stringify(result).includes(privateText));
     }
+    const citation = 'Research hypothesis explore-'+'b'.repeat(20);
+    for (const [category,summary,kind] of [['empty',citation,'research.recorded'],
+      ['proposed',citation,'plan.finished'],['empty',citation+' '+privateText,'plan.finished']]) {
+      writeFileSync(join(dir,'state/events.jsonl'),JSON.stringify({ts:new Date().toISOString(),kind:'plan.finished',
+        goalId:'planner',outcome:'finished',category,summary})+'\n');
+      const view = (await collectPortfolio(f.root)).lanes[0];
+      assert.ok(!view.error && view.events[0]?.kind===kind);
+      assert.doesNotMatch(JSON.stringify(view),/native_improvements|explore-bbbb|private text/);
+    }
     const supervisedGoals = join(dir,'supervised/steering/.maxxing/goals');
     mkdirSync(supervisedGoals, { recursive: true });
     writeFileSync(join(supervisedGoals,'live.md'),'---\ntitle: Live goal\npaths: [live.ts]\nchecks: ["true"]\n---\nLive.\n');
@@ -1978,6 +1987,11 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'rest'}],time:++now.time});
   assert.deepEqual(hot(), ['Plan']);
   assert.match(text(row),/Resting.*new goal, revision or direction/);
+  stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'planner-cooldown',
+    events:[{kind:'research.recorded',ts:now.time}]}],time:++now.time});
+  assert.deepEqual(hot(), ['Plan']);
+  assert.match(text(row),/untested hypothesis.*No build requested/);
+  assert.match(text(elements.get('events')!),/Research hypothesis saved/);
   stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'inspect-evidence',ready:1}],time:++now.time});
   assert.match(text(row),/Evidence check stopped.*operator must verify the last run/);
   assert.match(text(elements.get('message')!),/No decisions waiting.*Operations.*1 ready · no automatic retry/);
