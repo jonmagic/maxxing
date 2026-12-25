@@ -455,8 +455,9 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
         if (!provider.backingOff) return false;
         const raw = (healthRoot.providers as Record<string, unknown>)[provider.name];
         const category = isRecord(raw) ? raw.lastCategory : undefined;
-        return typeof category === 'string' && category !== ''
-          && !(['provider-outage', 'rate-limit', 'network'] as readonly string[]).includes(category);
+        if (category === undefined || category === null) return false;
+        return typeof category !== 'string' || (category !== ''
+          && !(['provider-outage', 'rate-limit', 'network'] as readonly string[]).includes(category));
       })) {
         warnings.push('Invalid provider-health.json');
       }

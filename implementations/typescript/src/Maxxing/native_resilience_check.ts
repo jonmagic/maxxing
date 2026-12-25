@@ -359,6 +359,16 @@ function validateProviderHealthUnusableCategory(): void {
     assert.equal(mixed.providers.find(provider => provider.name === 'beta')?.backingOff, true);
     assert.equal(mixed.providers.find(provider => provider.name === 'alpha')?.backingOff, false);
     assert.equal(mixed.warnings.some(text => text.includes('mystery') || text.includes('beta')), false);
+    for (const bad of [0, {}]) {
+      const nonString = status({ alpha: healthy, beta: blocked(bad) });
+      assert.ok(nonString.warnings.includes(warning));
+      assert.equal(nonString.providers.find(provider => provider.name === 'beta')?.backingOff, true);
+      assert.equal(nonString.warnings.some(text => text.includes('beta')), false);
+    }
+    const omitted = blocked(null) as Record<string, unknown>;
+    delete omitted.lastCategory;
+    assert.equal(status({ alpha: healthy, beta: omitted }).warnings.includes(warning), false);
+    assert.equal(status({ alpha: healthy, beta: blocked(null) }).warnings.includes(warning), false);
     const garbled = status({ alpha: healthy, beta: { ...blocked('rate-limit'), backoffUntil: 'not-a-time' } });
     assert.ok(garbled.warnings.includes(warning));
     assert.equal(garbled.providers.length, 2);
