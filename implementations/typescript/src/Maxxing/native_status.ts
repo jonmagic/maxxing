@@ -591,7 +591,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     }),
     providers: Object.freeze(providers),
     ...(providerFailure ? { lastProviderFailure: providerFailure } : {}),
-    ...(healthUnusable && !usableBackoff ? { providerBlockingUnknown: true as const } : {}),
+    ...(healthUnusable && !usableBackoff && lastProviderFailure(events) ? { providerBlockingUnknown: true as const } : {}),
     needsYou: Object.freeze(items.slice(0, limit)),
     needsYouOverflow: Math.max(0, items.length - limit),
     warnings: Object.freeze(warnings),

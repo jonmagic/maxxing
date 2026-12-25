@@ -464,6 +464,15 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
       assert.equal(built.providerBlockingUnknown, true);
       assert.match(formatOperatorStatus(built), /Provider recovery: unknown/);
     }
+    for (const raw of ['{not json', JSON.stringify({ providers: [] })]) {
+      writeFileSync(join(dir, 'events.jsonl'), [event('attempt.started', 'a1'), event('attempt.failed', 'a1', 'check-failed')].join('\n') + '\n');
+      writeFileSync(join(dir, 'provider-health.json'), raw);
+      const noEvidence = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+        landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+      assert.ok(noEvidence.warnings.includes('Invalid provider-health.json'));
+      assert.equal(noEvidence.providerBlockingUnknown, undefined);
+      assert.equal(formatOperatorStatus(noEvidence).includes('Provider recovery: unknown'), false);
+    }
     const mixed = unusable(JSON.stringify({ providers: {
       alpha: { status: 'down', consecutiveFailures: 3, backoffUntil: '2026-01-02T00:00:00.000Z', lastCategory: 'rate-limit', updatedAt: '' },
       beta: 'corrupt' } }));
