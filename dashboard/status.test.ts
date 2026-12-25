@@ -1929,7 +1929,7 @@ test('portfolio: an unrelated launch leaves parked work in details and dependenc
     const escalation = join(dir,'state/escalations/guide.json');
     for (const [category,expected] of [['hung','No progress before the watchdog stopped the attempt'],
       ['review-rejected','Independent review rejected the change'],['check-failed','Required check failed'],
-      ['patch-failed','Patch failed'],['oscillation','Repeated failure pattern'],['private-token',null],['constructor',null]]) {
+      ['patch-failed','Patch failed'],['interrupted','Attempt interrupted'],['oscillation','Repeated failure pattern'],['private-token',null],['constructor',null]]) {
       writeFileSync(escalation, JSON.stringify({goalId:'guide',category,reason:'private-reason',attempts:[]}));
       const lane = await project();
       assert.equal(lane.parkedCount,1);
@@ -1951,6 +1951,29 @@ test('portfolio: an unrelated launch leaves parked work in details and dependenc
     assert.equal(many.parked?.length,4);
     assert.deepEqual(Object.keys(many.parkedReasons ?? {}),many.parked);
     assert.deepEqual(many.attention,[{kind:'escalation',goal:'guide'}]);
+    // Resolved files must not displace later open work, even beyond 50 filenames.
+    for (const action of ['dismissed','retry-requests']) mkdirSync(join(dir,'state',action),{recursive:true});
+    for (let i=0;i<53;i++) {
+      const goalId='archived-'+i;
+      writeFileSync(join(dir,'state/escalations',goalId+'.json'),JSON.stringify({goalId,category:'hung'}));
+      const folder = i < 50 ? 'dismissed' : 'retry-requests';
+      const decision = i < 50 ? {goalId,dismissedAt:'2026-01-01'} : {goalId,requestedAt:'2026-01-01',resetBudget:false};
+      writeFileSync(join(dir,'state',folder,goalId+'.json'),JSON.stringify(decision));
+    }
+    const filtered = await project();
+    assert.equal(filtered.decisionHistoryLimited,false);
+    assert.equal(filtered.parkedCount,6);
+    assert.deepEqual(filtered.attention,many.attention);
+    assert.equal(filtered.ready,0);
+    for (let i=0;i<24;i++) {
+      const goalId='blocked-'+i;
+      writeFileSync(join(dir,'state/escalations',goalId+'.json'),JSON.stringify({goalId,category:'hung'}));
+    }
+    const limited = await project();
+    assert.equal(limited.decisionHistoryLimited,true);
+    assert.equal(limited.ready,0);
+    assert.deepEqual(limited.attention,many.attention);
+
   } finally { clean(f); }
 });
 
@@ -2128,6 +2151,15 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   assert.doesNotMatch(message(),/Needs you/);
   stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,worker:'escalations-pending',autonomous:true}]});
   assert.match(message(),/Needs you.*MAXXING stopped planning.*parked goals/);
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,worker:'escalations-pending',autonomous:true,parked:['demo'],
+    proposalHolds:{total:1,sourceLimit:1},decisionHistoryLimited:true}]});
+  assert.match(message(),/Decision history is incomplete/);
+  assert.match(text(row),/Resolve parked work before planning/);
+  assert.match(text(row),/Ready and parked totals may be incomplete/);
+  stream.emit('snapshot',{...data,time:++now.time,lanes:[{...done,worker:'no-ready-goal',ready:0,decisionHistoryLimited:true}]});
+  assert.match(message(),/Partial decision history/);
+  assert.doesNotMatch(message(),/No decisions waiting/);
+
   const issue = {...done,worker:'inspect-recovery',landed:1,handoff:true};
   const photos = {state:'unavailable',local:false,shared:true,at:now.time};
   stream.emit('snapshot',{...data,time:++now.time,photos,lanes:[issue]});

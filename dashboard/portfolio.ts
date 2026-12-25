@@ -12,6 +12,7 @@ const maxProjects = 32;
 // The escalation reason and provider output stay private. Even a well-formed
 // category from a project file may be arbitrary text.
 const stopReasons = new Map<string,string>([
+  ['parked','Attempt limit reached'], ['interrupted','Attempt interrupted'],
   ['hung','No progress before the watchdog stopped the attempt'],
   ['livelock','Repeated work without progress'], ['oscillation','Repeated failure pattern'],
   ['timeout','Time limit reached'], ['check-failed','Required check failed'],
@@ -230,7 +231,7 @@ export async function collectPortfolio(root: string) {
     const checkLauncher = noRecentEvent && !launcherBusy;
     // The engine can still run below-budget failures. Keep the failure history
     // while showing whether the worker can actually launch the queue.
-    const runnable = run.goals.filter(g => g.state==='ready' || g.state==='failed');
+    const runnable = run.goals.filter(g => g.state==='ready' || (g.state==='failed' && worker!=='inspect-attempt'));
     // Other launches must not resurface a parked goal. Only dependents make it a current blocker.
     const parked = run.needsYou.filter(n => n.kind!=='approval' && !n.blocksWork);
 
@@ -243,6 +244,7 @@ export async function collectPortfolio(root: string) {
         baseline: attempt.phase === 'health-checking' && !run.engine.events.some(e => e.attemptId === attempt.attemptId && e.kind === 'review.finished' && e.outcome === 'approved'), goal: slug(attempt.goalId), since: attempt.startedAt,
         phase: fixed(attempt.phase, ['decision-recorded','building','checking','reviewing','health-checking','health','landing','planning','repairing','preparing','awaiting-approval','rolling-back']) },
       proposalHolds: run.planning.proposalHolds,
+      decisionHistoryLimited: run.decisionHistoryLimited,
       parkedCount: parked.length,
       parked: visibleParked.map(n=>slug(n.goalId)),
       parkedReasons: Object.fromEntries(visibleParked.flatMap(n => {

@@ -87,6 +87,7 @@ export type RunStatus = {
   stats: RunStats;
   friction: Friction;
   needsYou: NeedsYou[];
+  decisionHistoryLimited?: boolean;
   escalations: Escalation[];
   approvals: PendingApproval[];
   mission: Mission;
@@ -296,7 +297,7 @@ async function soft(path: string): Promise<unknown> {
 async function listJson(directory: string): Promise<string[]> {
   const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
   return entries.filter(entry => entry.isFile() && entry.name.endsWith('.json') && idPattern.test(entry.name.slice(0, -5)))
-    .map(entry => entry.name.slice(0, -5)).sort().slice(0, listCap);
+    .map(entry => entry.name.slice(0, -5)).sort();
 }
 
 export async function readTail(path: string): Promise<{ lines: string[]; truncated: boolean }> {
@@ -1304,21 +1305,29 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
       revised: revised.has(id), dismissed, retryRequested,
       state: landed ? 'landed' : dismissed ? 'dismissed' : awaiting ? 'awaiting-approval'
         : files.active?.live && files.active.goalId === id ? 'running'
-        : !retryRequested && files.escalations.some(item => item.goalId === id) ? 'escalated'
+        : !retryRequested && files.escalationIds.has(id) ? 'escalated'
         : failedRuns >= limit && !retryRequested ? 'parked' : blocked ? 'waiting' : failedRuns > 0 && !retryRequested ? 'failed' : 'ready' };
   });
 
   const titles = new Map(goals.map(goal => [goal.id, goal]));
   const open = (goalId: string) => titles.get(goalId)?.state !== 'landed' && !files.dismissed.has(goalId) && !files.retry.has(goalId);
   const needsYou: NeedsYou[] = [];
-  for (const escalation of files.escalations) {
-    if (!open(escalation.goalId) || titles.get(escalation.goalId)?.state === 'running') continue;
+  const dependencies = new Set(loaded.flatMap(({goal}, index) =>
+    goals[index].state === 'waiting' && Array.isArray(goal.dependsOn) ? goal.dependsOn : []));
+  // Classify from filenames first. Spend the bounded detail reads on open
+  // escalations, with any waiting dependencies ahead of unrelated work.
+  const outstanding = [...files.escalationIds].filter(key => open(key) && titles.get(key)?.state !== 'running')
+    .sort((a,b) => Number(dependencies.has(b)) - Number(dependencies.has(a)));
+  const escalations = (await Promise.all(outstanding.slice(0,20).map(async key =>
+    readEscalation(key, await soft(join(state, 'escalations', key+'.json'))))))
+    .sort((a,b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  for (const escalation of escalations) {
     needsYou.push({ target: id, goalId: escalation.goalId, title: titles.get(escalation.goalId)?.title ?? escalation.goalId,
       kind: 'escalation', category: escalation.category, reason: escalation.reason, updatedAt: escalation.updatedAt,
       attempts: escalation.attempts.length, approval: null });
   }
   for (const goal of goals) {
-    if (goal.state !== 'parked' || !open(goal.id) || files.escalations.some(escalation => escalation.goalId === goal.id)) continue;
+    if (goal.state !== 'parked' || !open(goal.id) || files.escalationIds.has(goal.id)) continue;
     needsYou.push({ target: id, goalId: goal.id, title: goal.title, kind: 'parked', category: 'parked', reason: goal.reason ?? '',
       updatedAt: null, attempts: goal.failures, approval: null });
   }
@@ -1332,13 +1341,13 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
       kind: 'approval', category: 'approval', reason: 'Waiting for your decision on a verified candidate.',
       updatedAt: approval.requestedAt, attempts: 0, approval: { attemptId: approval.attemptId, commit: approval.commit } });
   }
-  const dependencies = new Set(loaded.flatMap(({goal}, index) =>
-    goals[index].state === 'waiting' && Array.isArray(goal.dependsOn) ? goal.dependsOn : []));
   for (const item of needsYou) {
     if (item.kind !== 'approval' && dependencies.has(item.goalId)) item.blocksWork = true;
   }
   // Preserve decisions even when many older goals are parked.
-  needsYou.sort((a,b)=> Number(b.kind==='approval')-Number(a.kind==='approval'));
+  const decisionHistoryLimited = files.limited || outstanding.length > escalations.length || needsYou.length > listCap;
+  needsYou.sort((a,b)=> Number(b.kind==='approval')-Number(a.kind==='approval') ||
+    Number(!!b.blocksWork)-Number(!!a.blocksWork));
   needsYou.splice(listCap);
 
   const now = Date.now();
@@ -1374,7 +1383,7 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
   return {
     id, name, error: null, identity: await readIdentity(manifest), notices: skipped > 0 ? [`${skipped} goal ${skipped === 1 ? 'file was' : 'files were'} skipped`] : [],
     goals, landings: landings.slice(0, 12).map(publicLanding), engine, stats, friction: frictionSummary(stats, files.active, now), needsYou,
-    escalations: files.escalations, approvals, mission, evidence, capabilities: buildCapabilities(id, declarations, evidence), planning,
+    decisionHistoryLimited, escalations, approvals, mission, evidence, capabilities: buildCapabilities(id, declarations, evidence), planning,
     learning: await readLearning(state, id, new Set(goals.map(goal => goal.id))).catch(() => emptyLearning('unreadable')),
   };
 }
@@ -1382,11 +1391,12 @@ async function runStatusInner({ store, state, manifest }: TargetRun, id: string,
 // T3 and the worker share the native action format. A filename alone cannot resolve an alert.
 async function actions<T>(directory: string, parse: (value: unknown, id: string) => T) {
   const entries = new Map<string,T>();
-  await Promise.all((await listJson(directory)).map(async id => {
+  const ids = await listJson(directory);
+  await Promise.all(ids.slice(0,listCap).map(async id => {
     const value = await soft(join(directory, id + '.json'));
     try { entries.set(id, parse(value, id)); } catch { /* Malformed or already consumed. */ }
   }));
-  return entries;
+  return { entries, limited: ids.length > listCap };
 }
 
 async function readFiles(state: string) {
@@ -1396,15 +1406,13 @@ async function readFiles(state: string) {
     actions(join(state, 'dismissed'), parseDismissRecord), actions(join(state, 'retry-requests'), parseRetryRequest),
     actions(join(state, 'approvals'), parseApprovalRecord),
   ]);
-  const escalations = (await Promise.all(escalationIds.slice(0, 20).map(async goalId =>
-    readEscalation(goalId, await soft(join(state, 'escalations', `${goalId}.json`))))))
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
   const paused = pausedFile === undefined ? null : { at: when(record(pausedFile).pausedAt), reason: scrub(record(pausedFile).reason) || null };
   const draining = drainFile === undefined ? null : { at: when(record(drainFile).requestedAt) };
   return {
     active: active === undefined ? null : readActive(active), paused, draining, providers: readProviders(health), events: events.events,
-    eventsTruncated: events.truncated, escalations,
-    dismissed, retry, approvals,
+    eventsTruncated: events.truncated, escalationIds: new Set(escalationIds),
+    limited: dismissed.limited || retry.limited || approvals.limited,
+    dismissed: dismissed.entries, retry: retry.entries, approvals: approvals.entries,
   };
 }
 

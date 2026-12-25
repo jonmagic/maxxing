@@ -104,6 +104,7 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
   const decision = lane.attention.find(n=>n.kind==='approval');
   if (decision) return ['stop','Review','Approval needed',decision.goal ?? 'Review candidate'];
   if (lane.attention.length && !lane.ready) return ['wait',null,'Parked',lane.attention[0].goal ?? 'No ready goals'];
+  if (lane.decisionHistoryLimited && !lane.ready) return ['wait',null,'Partial status','Check the project for remaining decisions'];
   if (lane.parked?.length && !lane.ready) return ['',null,'Idle',(lane.parkedCount ?? lane.parked.length)+' parked · waiting for an authorized retry or new goal'];
   if (lane.ready && capacityWait) return ['wait',null,'Waiting for capacity',capacityWait];
   if (lane.ready) return ['wait',null,'Ready',lane.next ?? 'Waiting for dispatch'];
@@ -143,6 +144,7 @@ function alerts(data: Portfolio) {
     const name = lane.name;
     const notice = (text: string) => ({text,thread:lane.thread ?? supervisor});
     if (lane.error) { notes.push(notice(name+' status is unavailable.')); continue; }
+    if (lane.decisionHistoryLimited) notes.push(notice(name+' · Decision history is incomplete. Verify the project before acting.'));
     if (lane.worker === 'inspect-startup' || lane.worker === 'inspect-startup-limit')
       decisions.push(notice(name+' · Startup stopped. The project operator must verify the repair before work can resume.'));
     if (lane.worker === 'socket-wait') notes.push(notice(name+' · The last Docker connection failed. The worker will recheck automatically.'));
@@ -218,10 +220,11 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
     if (lane.worker === 'rest' || lane.worker === 'empty-pass-limit') {
       field('Planning paused','Three passes produced no runnable goal. No timed retry. A new goal can run under existing checks. A new revision or direction reopens planning.');
     }
+    if (lane.decisionHistoryLimited) field('Partial status','Decision history exceeded the display limit. Ready and parked totals may be incomplete.');
     const holds = lane.proposalHolds;
     if (holds?.total) {
       const count = holds.total + (holds.total === 1 ? ' proposal held.' : ' proposals held.');
-      field('Admission', count + (holds.sourceLimit ? ' ' + holds.sourceLimit + ' exceeded the source size limit at admission. Review the required files before resubmitting.' : ' Review before admission.') + ' Other eligible goals can continue.');
+      field('Admission', count + (holds.sourceLimit ? ' ' + holds.sourceLimit + ' exceeded the source size limit at admission. Review the required files before resubmitting.' : ' Review before admission.') + (lane.worker === 'escalations-pending' ? ' Planning is stopped.' : ' Other eligible goals can continue.'));
     }
     const lastPlan = lane.events.find(e => ['plan.finished','plan.empty','plan.proposed','research.recorded','plan.failed'].includes(e.kind));
     if (lastPlan?.kind === 'plan.empty' && lane.worker === 'planner-cooldown') {
@@ -251,7 +254,8 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
         const reason = goal && Object.hasOwn(lane.parkedReasons ?? {},goal) ? lane.parkedReasons?.[goal] : null;
         field('Parked · '+(goal ?? 'goal'), reason || 'Reason unavailable');
       }
-      field('Retry', (more > 0 ? more+' more parked. ' : '')+'No automatic retry. A new attempt needs authorization. Other eligible goals can continue.');
+      field('Retry', (more > 0 ? more+' more parked. ' : '')+'No automatic retry. A new attempt needs authorization.' +
+        (lane.worker === 'escalations-pending' ? ' Resolve parked work before planning.' : ''));
     }
     const pending = data.visits.pending[lane.project];
     field('Follow-up', [lane.attention.map(n=>n.kind+' · '+(n.goal ?? 'goal')).join(', '), pending === undefined ? 'Discovery unavailable' : pending+' '+(pending===1 ? 'opportunity' : 'opportunities')+' at last visit'].filter(Boolean).join(' · '));
@@ -306,7 +310,8 @@ function render(data: Portfolio, now: number) {
   const { decisions, notes, holds, ideas } = alerts(data);
   const box = byId('message');
   box.className = decisions.length ? '' : notes.length ? 'operations' : 'clear';
-  const heading = decisions.length ? 'Needs you' : notes.length ? 'No decisions waiting'
+  const partial = data.lanes.some(l => !l.error && l.decisionHistoryLimited);
+  const heading = decisions.length ? 'Needs you' : partial ? 'Partial decision history' : notes.length ? 'No decisions waiting'
     : ideas.length ? 'Ready for new ideas' : running ? 'Work is moving' : 'No decisions waiting';
   const fingerprint = JSON.stringify([heading,decisions,notes,ideas,holds]);
   if (box.getAttribute('data-alerts') !== fingerprint || document.body.classList.contains('stale')) {
