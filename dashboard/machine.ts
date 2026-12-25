@@ -11,7 +11,7 @@ const phases: Record<AttemptPhase | 'decision-recorded' | 'health' | 'repairing'
 };
 const labels: Record<string,string> = { 'goal.deferred':'Build allowance exhausted', 'goal.landed':'Landed', 'goal.escalated':'Escalated', 'attempt.started':'Started',
   'attempt.failed':'Attempt failed', 'review.finished':'Review', 'check.finished':'Checks', 'health.finished':'Health',
-  'approval.requested':'Approval requested', 'engine.started':'Engine started', 'goal.queued':'Queued','plan.finished':'Planning finished','research.recorded':'Research hypothesis saved','plan.skipped':'Planning deferred','plan.failed':'Planning failed','proposal.admitted':'Commissioned','proposal.held':'Held', 'action.applied':'Action applied' };
+  'approval.requested':'Approval requested', 'engine.started':'Engine started', 'goal.queued':'Queued','plan.finished':'Planning finished','plan.empty':'No goal proposed','plan.proposed':'Work proposed','research.recorded':'Research hypothesis saved','plan.skipped':'Planning deferred','plan.failed':'Planning failed','proposal.admitted':'Commissioned','proposal.held':'Held', 'action.applied':'Action applied' };
 const byId = (id: string) => document.getElementById(id)!;
 const svgNS = 'http://www.w3.org/2000/svg';
 function el(tag: string, cls = '', text = '') {
@@ -216,9 +216,17 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
   };
   if (!lane.error) {
     if (lane.worker === 'rest' || lane.worker === 'empty-pass-limit') {
-      field('Planning paused','Three passes produced no runnable goal. New work can run immediately. A new revision or change in direction reopens planning.');
+      field('Planning paused','Three passes produced no runnable goal. No timed retry. A new goal can run under existing checks. A new revision or direction reopens planning.');
     }
-    const lastPlan = lane.events.find(e => ['plan.finished','research.recorded','plan.failed'].includes(e.kind));
+    const holds = lane.proposalHolds;
+    if (holds?.total) {
+      const count = holds.total + (holds.total === 1 ? ' proposal held.' : ' proposals held.');
+      field('Admission', count + (holds.sourceLimit ? ' ' + holds.sourceLimit + ' exceeded the source size limit at admission. Review the required files before resubmitting.' : ' Review before admission.') + ' Other eligible goals can continue.');
+    }
+    const lastPlan = lane.events.find(e => ['plan.finished','plan.empty','plan.proposed','research.recorded','plan.failed'].includes(e.kind));
+    if (lastPlan?.kind === 'plan.empty' && lane.worker === 'planner-cooldown') {
+      field('Last plan','No goal proposed. The worker will reconsider automatically.');
+    }
     if (lastPlan?.kind === 'research.recorded') {
       field('Last plan','Saved an untested hypothesis for a future planning pass. No build requested. No action needed for research.');
     }

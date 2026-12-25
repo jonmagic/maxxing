@@ -229,6 +229,7 @@ export async function collectPortfolio(root: string) {
       attempt: attempt && { live: attempt.live && !!attempt.updatedAt && observed >= attempt.updatedAt && observed - attempt.updatedAt < 35000,
         baseline: attempt.phase === 'health-checking' && !run.engine.events.some(e => e.attemptId === attempt.attemptId && e.kind === 'review.finished' && e.outcome === 'approved'), goal: slug(attempt.goalId), since: attempt.startedAt,
         phase: fixed(attempt.phase, ['decision-recorded','building','checking','reviewing','health-checking','health','landing','planning','repairing','preparing','awaiting-approval','rolling-back']) },
+      proposalHolds: run.planning.proposalHolds,
       parked: parked.slice(0,4).map(n=>slug(n.goalId)),
       attention: run.needsYou.filter(n=>!parked.includes(n)).toSorted((a,b) => Number(b.kind === 'approval') - Number(a.kind === 'approval'))
         .slice(0, 4).map(n => ({ kind: n.kind, goal: slug(n.goalId) })),
@@ -241,6 +242,9 @@ export async function collectPortfolio(root: string) {
         if (e.kind === 'plan.finished' && e.outcome === 'finished' && e.category === 'empty' &&
             /^Research hypothesis explore-[a-f0-9]{20}$/.test(e.summary)) {
           return [{kind:'research.recorded', ts:e.ts, goal:null, outcome:null}];
+        }
+        if (e.kind === 'plan.finished' && e.outcome === 'finished' && (e.category === 'empty' || e.category === 'proposed')) {
+          return [{kind: e.category === 'empty' ? 'plan.empty' : 'plan.proposed', ts:e.ts, goal:null, outcome:null}];
         }
         const kind = fixed(e.kind, ['goal.deferred','goal.landed','goal.escalated','attempt.started','attempt.failed','review.finished',
           'check.finished','health.finished','approval.requested','engine.started','goal.queued','action.applied','plan.finished','plan.failed','plan.skipped','proposal.admitted','proposal.held']);

@@ -854,6 +854,15 @@ test('unit: planning separates human, engine and unknown origins without trustin
   assert.equal(origin('human-goal').flags.includes('no-rationale'), false);
 });
 
+test('unit: current proposal holds survive the item cap without counting duplicates or completed work', () => {
+  const held = {id:'oversize',reason:'needs-human',detail:'source files including context exceed 65536 bytes after test excerpts'};
+  const result = plan(Array.from({length:60},(_,i)=>planGoal('done-'+i,'landed')), {
+    proposals:[held,held,{...held,id:'done-1'},{...held,id:'other',detail:held.detail+' private'}],
+  });
+  assert.ok(result.omitted>0);
+  assert.deepEqual(result.proposalHolds,{total:2,sourceLimit:1});
+});
+
 test('unit: planning reports a runnable goal alongside a hold and shows only safe fields', () => {
   const proposals = [{ id: 'held-1', reason: 'needs-human', title: 'Tidy docs', hill: 'Docs', whyNow: 'Because', detail: 'Wait', blob: 'SECRET-BLOB', body: 'SECRET-BODY' }];
   const result = plan([planGoal('r1', 'ready')], { proposals, events: [planEvent('proposal.held', { provenance: prov('held-1') })] });
@@ -1804,9 +1813,17 @@ test('portfolio: separate live work, queue, holds and completed visit signals wi
       assert.equal(result.lanes[0].capacity,label);
       assert.ok(!JSON.stringify(result).includes(privateText));
     }
+    const proposals = join(dir,'state/proposals.json');
+    writeFileSync(proposals,JSON.stringify([{id:'sensitive-id',reason:'needs-human',whyNow:privateText,
+      detail:'editable files total more than 65536 bytes at the landing tip'}]));
+    const heldView = (await collectPortfolio(f.root)).lanes[0];
+    assert.ok(!heldView.error);
+    assert.deepEqual(heldView.proposalHolds,{total:1,sourceLimit:1});
+    assert(!JSON.stringify(heldView).includes(privateText) && !JSON.stringify(heldView).includes('sensitive-id'));
+    writeFileSync(proposals,'[]');
     const citation = 'Research hypothesis explore-'+'b'.repeat(20);
     for (const [category,summary,kind] of [['empty',citation,'research.recorded'],
-      ['proposed',citation,'plan.finished'],['empty',citation+' '+privateText,'plan.finished']]) {
+      ['proposed',citation,'plan.proposed'],['empty',citation+' '+privateText,'plan.empty']]) {
       writeFileSync(join(dir,'state/events.jsonl'),JSON.stringify({ts:new Date().toISOString(),kind:'plan.finished',
         goalId:'planner',outcome:'finished',category,summary})+'\n');
       const view = (await collectPortfolio(f.root)).lanes[0];
@@ -1986,7 +2003,13 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   assert.match(text(row),/Baseline health/);
   stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'rest'}],time:++now.time});
   assert.deepEqual(hot(), ['Plan']);
-  assert.match(text(row),/Resting.*new goal, revision or direction/);
+  assert.match(text(row),/Resting.*new goal, revision or direction.*No timed retry/);
+  stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'planner-cooldown',
+    proposalHolds:{total:1,sourceLimit:1},events:[{kind:'plan.empty',ts:now.time}]}],time:++now.time});
+  assert.match(text(row),/1 proposal held.*source size limit.*Other eligible goals can continue/);
+  assert.match(text(row),/No goal proposed.*automatically/);
+  assert.doesNotMatch(text(elements.get('message')!),/Needs you/);
+  assert.match(text(elements.get('events')!),/No goal proposed/);
   stream.emit('snapshot',{...data,lanes:[{...lane,selected:false,worker:'planner-cooldown',
     events:[{kind:'research.recorded',ts:now.time}]}],time:++now.time});
   assert.deepEqual(hot(), ['Plan']);

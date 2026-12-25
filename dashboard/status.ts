@@ -1004,6 +1004,7 @@ export type PlanningItem = {
 };
 export type ReadinessKind = 'runnable' | 'dependency-blocked' | 'planning-active' | 'cooldown' | 'needs-human' | 'paused' | 'exhausted' | 'unknown';
 export type Planning = {
+  proposalHolds: { total: number; sourceLimit: number };
   health: 'fresh' | 'stale' | 'outage' | 'unknown';
   readiness: { kind: ReadinessKind; count: number | null; detail: string }[];
   recommendation: { kind: 'none' | 'supply-goals' | 'supply-hills' | 'supply-ambition'; reason: string };
@@ -1025,6 +1026,7 @@ const planningStaleMs = 3 * 24 * 60 * 60 * 1000;
 const planningItemCap = 50;
 
 export const emptyPlanning = (): Planning => ({
+  proposalHolds: { total: 0, sourceLimit: 0 },
   health: 'unknown', readiness: [{ kind: 'unknown', count: null, detail: 'Planning evidence is unavailable' }],
   recommendation: { kind: 'none', reason: 'Unknown evidence is not a request for work' }, items: [], omitted: 0, lastPlan: null,
 });
@@ -1106,6 +1108,8 @@ export function buildPlanning(input: PlanningInput): Planning {
     if (origin !== 'admitted') item.flags = item.flags.filter(flag => flag !== 'no-rationale');
     items.push(item);
   });
+  // Summarize before the item cap. A long history must not hide a current hold.
+  const proposalHolds = { total: 0, sourceLimit: 0 };
   const proposals = Array.isArray(input.proposals) ? input.proposals : [];
   for (const entry of proposals) {
     const value = record(entry);
@@ -1122,6 +1126,13 @@ export function buildPlanning(input: PlanningInput): Planning {
       const state = stateOf.get(id);
       item.flags.push(state === 'landed' || state === 'dismissed' ? 'obsolete' : 'conflict');
     } else if (duplicate > 0) item.flags.push('conflict');
+    else if (held) {
+      proposalHolds.total++;
+      const detail = text(value.detail);
+      if (/^editable files total more than [0-9]{1,9} bytes at the landing tip$/.test(detail) ||
+          detail === 'source files including context exceed 65536 bytes after test excerpts' ||
+          detail === 'original files including context exceed 262144 bytes before excerpting') proposalHolds.sourceLimit++;
+    }
     items.push(item);
   }
 
@@ -1160,7 +1171,7 @@ export function buildPlanning(input: PlanningInput): Planning {
   else if (exhausted && health === 'fresh' && runnable === 0 && blocked === 0 && held === 0 && !engine.paused && !engine.active?.live) {
     recommendation = { kind: 'supply-goals', reason: 'Planning is exhausted with nothing runnable; a goal, hill or ambition change is needed' };
   }
-  return { health, readiness, recommendation, items: items.slice(0, planningItemCap), omitted: Math.max(0, items.length - planningItemCap), lastPlan };
+  return { health, readiness, recommendation, proposalHolds, items: items.slice(0, planningItemCap), omitted: Math.max(0, items.length - planningItemCap), lastPlan };
 }
 
 const learningRecordCap = 200;
