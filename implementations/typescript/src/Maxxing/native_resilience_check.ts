@@ -365,6 +365,13 @@ function validateProviderHealthUnusableCategory(): void {
       assert.equal(nonString.providers.find(provider => provider.name === 'beta')?.backingOff, true);
       assert.equal(nonString.warnings.some(text => text.includes('beta')), false);
     }
+    for (const bad of [0, {}]) {
+      const badDeadline = status({ alpha: healthy, beta: { ...blocked('rate-limit'), backoffUntil: bad } });
+      assert.ok(badDeadline.warnings.includes(warning));
+      assert.equal(badDeadline.providers.length, 2);
+      assert.ok(badDeadline.providers.some(provider => provider.name === 'beta' && provider.status === 'down'));
+      assert.equal(badDeadline.warnings.some(text => text.includes('beta')), false);
+    }
     const omitted = blocked(null) as Record<string, unknown>;
     delete omitted.lastCategory;
     assert.equal(status({ alpha: healthy, beta: omitted }).warnings.includes(warning), false);
