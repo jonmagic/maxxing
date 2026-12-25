@@ -464,7 +464,16 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
     }
     const healthyBuilt = unusable(JSON.stringify({ providers: { alpha:
       { status: 'ok', consecutiveFailures: 0, backoffUntil: null, lastCategory: null, updatedAt: '' } } }));
-    assert.deepEqual(healthyBuilt.warnings, []);  } finally {
+    assert.deepEqual(healthyBuilt.warnings, []);
+    for (const backoffUntil of ['not-a-date', 7]) {
+      const built = unusable(JSON.stringify({ providers: { alpha:
+        { status: 'down', consecutiveFailures: 3, backoffUntil, lastCategory: 'rate-limit', updatedAt: '' } } }));
+      assert.ok(built.warnings.includes('Invalid provider-health.json'));
+      const text = formatOperatorStatus(built);
+      assert.doesNotMatch(text, /recovery possible now/);
+      if (built.providers.length) assert.match(text, /Provider: alpha down.*recovery state unknown/);
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 }

@@ -684,11 +684,13 @@ export function formatOperatorStatus(status: OperatorStatus): string {
     const detail = [attempt.phase, attempt.strategy, attempt.provider && attempt.model ? `${attempt.provider}/${attempt.model}` : attempt.provider].filter(Boolean).join(', ');
     lines.push(`Attempt: ${attempt.goalId} #${attempt.attemptNumber} ${attempt.state}${detail ? ` (${detail})` : ''}, updated ${attempt.updatedAt}`);
   }
+  const healthUnusable = status.warnings.includes('Invalid provider-health.json');
   const troubled = status.providers.filter(provider => provider.status !== 'ok' || provider.backingOff);
   for (const provider of troubled) {
     lines.push(`Provider: ${provider.name} ${provider.status}${provider.backingOff && provider.backoffUntil ? ` until ${provider.backoffUntil}` : ''}` +
       `${provider.lastCategory ? ` (${provider.lastCategory})` : ''}` +
-      `${provider.backingOff ? '' : ' - no active backoff, recovery possible now'}`);
+      `${provider.backingOff ? '' : healthUnusable ? ' - provider health unreadable, recovery state unknown'
+        : ' - no active backoff, recovery possible now'}`);
   }
   if (status.lastProviderFailure) {
     const failure = status.lastProviderFailure;
