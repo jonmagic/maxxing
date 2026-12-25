@@ -345,6 +345,52 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     }
   }
   {
+    const hillIds = ['hill-a', 'hill-b', 'hill-c', 'hill-d'];
+    const run = async (history: string[], injected?: boolean) => {
+      const entries = history.map((ambitionId, index) => ({
+        id: `past-${index}`, ambitionId, title: 'Past', body: 'Acceptance: ok', editableFiles: [readOnly], contextFiles: [],
+        checks: [{ args: ['true'], expectedOutput: '' }],
+      }));
+      let seen: { attention?: Record<string, unknown>[] } | undefined;
+      await assert.rejects(runLoop([], {
+        readLanded: () => new Set(entries.map(entry => entry.id)),
+        runGoal() { assert.fail('Dispatched a landed goal'); },
+        reportFailure(_id, error) { throw error; },
+      }, {
+        objective, reviewer, manifestGoals: [],
+        target: { scope: path => path === readOnly, checks: [['true']], workspace: true, hillIds },
+        readTip: () => view.landingTip, readObjective: () => objective,
+        readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
+        ...(injected && { readAttention: () => [{ id: 'given', reason: 'supplied' }] }),
+        async infer(_route, prompt) {
+          seen = JSON.parse(prompt);
+          return batch(['dismissed-old']);
+        },
+        now: () => wake, readFailures: () => null, readState: file => file === 'admitted.json' ? entries : undefined,
+        writeState() {},
+      }, undefined, undefined, {
+        boundary: () => ({ stop: undefined, dismissed: new Set(['dismissed-old']), retries: new Set<string>() }),
+        retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+      }), /Invalid planner reply/);
+      assert.ok(seen, 'planner prompt was captured');
+      return (seen as { attention?: Record<string, unknown>[] } | undefined)?.attention;
+    };
+    const rep = (id: string, count: number) => Array.from({ length: count }, () => id);
+    const hints = await run([...rep('hill-a', 3), ...rep('hill-b', 3), ...rep('unknown-hill', 4)]);
+    assert.deepEqual(hints?.map(item => item.id), ['hill-c', 'hill-d']);
+    assert.match(String(hints?.[0]?.reason), /admissions/);
+    assert.match(String(hints?.[0]?.planningHint), /not proof/);
+    assert.match(String(hints?.[0]?.researchHint), /control/);
+    assert.ok(!JSON.stringify(hints).includes('unknown-hill'), 'unknown history identifiers are never emitted');
+    assert.deepEqual((await run([...rep('hill-c', 5), ...rep('hill-a', 13), ...rep('hill-b', 12)]))?.map(item => item.id), ['hill-c', 'hill-d'],
+      'admissions outside the last 25 do not represent a hill');
+    assert.equal(await run([...rep('hill-a', 2), ...rep('hill-b', 2), ...rep('unknown-hill', 21)]), undefined, 'unknown identifiers are not evidence');
+    assert.equal(await run(rep('hill-a', 4)), undefined, 'four matching admissions are too few');
+    assert.equal(await run([...rep('hill-a', 3), ...rep('hill-b', 3), ...rep('hill-c', 2), ...rep('hill-d', 2)]), undefined, 'all hills represented');
+    assert.equal(await run([]), undefined, 'missing history');
+    assert.deepEqual((await run(rep('hill-a', 6), true))?.map(item => item.id), ['given'], 'supplied attention wins');
+  }
+  {
     resetDismissedWindow();
     const tick = async (dismissed: Set<string>, proposed = 'dismissed-none') => {
       const state = new Map<string, unknown>();

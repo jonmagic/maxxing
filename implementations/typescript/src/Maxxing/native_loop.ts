@@ -405,6 +405,21 @@ async function runPlan(
   } catch {
     attention = [];
   }
+  if (target && !attention.length) {
+    // Admission order is the loaded map's insertion order; only current hill IDs are ever emitted.
+    const window = [...admitted.values()].slice(-25).map(entry => entry.ambitionId);
+    const active = new Set(target.hillIds ?? []);
+    const matching = window.filter(id => typeof id === 'string' && active.has(id));
+    if (matching.length >= 5) {
+      const seenHills = new Set(matching);
+      attention = [...active].filter(id => !seenHills.has(id)).slice(0, 5).map(id => ({
+        id,
+        reason: `No admissions for this active hill among the last 25 admissions (${matching.length} matched current hills).`,
+        planningHint: 'Search hint only: absence is not proof of unmet need, progress, a quota or authority to act.',
+        researchHint: 'Name one concrete unmet outcome here and compare it with a control hill that has recent admissions.',
+      }));
+    }
+  }
   if (evidence) {
     friction = friction.map(({ id, reason }) => ({
       id, reason: sanitizeSummary(reason), evidence: evidence(id, admitted.get(id)),
