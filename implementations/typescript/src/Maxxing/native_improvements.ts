@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import { sanitizeSummary } from './native_events.ts';
 import { classifyFailure, failureSignature } from './native_failures.ts';
 import { isRecord, readEvidenceJournal, readJsonFile, type EventRecord } from './native_operator_state.ts';
 
@@ -353,11 +354,12 @@ type Group = { signature: string; category: string; goals: Set<string>; occurren
 
 function draft(id: string, group: Group, goals: string[], evidencePaths: string[], replay?: RetryReplay): string {
   const title = `Eliminate recurring ${group.category} failure`;
+  const safeReason = group.reason ? sanitizeSummary(group.reason) : '';
   return [
     '---', `id: ${id}`, `title: ${title}`, '---', '',
     `# ${title}`, '',
     `Failure signature \`${group.signature}\` (category \`${group.category}\`) occurred ${group.occurrences} times across ${goals.length} goals: ${goals.join(', ')}.`, '',
-    ...(group.reason ? [`Latest recorded reason: ${group.reason.replace(/\s+/g, ' ').slice(0, 300)}`, ''] : []),
+    ...(safeReason ? [`Latest recorded reason: ${safeReason}`, ''] : []),
     '## Evidence', '',
     ...(evidencePaths.length ? evidencePaths.map(path => `- \`${path}\``) : ['- No attempt evidence recorded.']), '',
     ...(replay ? ['## Retry replay', '',

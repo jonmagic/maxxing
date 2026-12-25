@@ -427,6 +427,24 @@ export async function validateResilienceFixture(): Promise<void> {
       }
     }
 
+    for (const [reason, visible, hidden] of [
+      ['x', 'Latest recorded reason: x', undefined],
+      ['failed token=abc123secret at https://user:pw@example.com/p Bearer zzz9 ghp_abcdef123',
+        'Latest recorded reason: failed [redacted] at [redacted URL]', /abc123secret|user:pw|zzz9|ghp_abcdef123/],
+    ] as const) {
+      const reasonState = mkdtempSync(join(tmpdir(), 'maxxing-reason-'));
+      try {
+        writeFileSync(join(reasonState, 'failures.json'), JSON.stringify({
+          g1: { reason, count: 1 }, g2: { reason, count: 1 },
+        }));
+        const { markdownDraft } = findImprovementProposals(reasonState).proposals[0];
+        assert.ok(markdownDraft.includes(visible));
+        if (hidden) assert.doesNotMatch(markdownDraft, hidden);
+      } finally {
+        rmSync(reasonState, { recursive: true });
+      }
+    }
+
     for (const history of [undefined, '{}']) {
       const emptyState = mkdtempSync(join(tmpdir(), 'maxxing-empty-journal-'));
       try {
