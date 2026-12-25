@@ -359,6 +359,11 @@ function validateProviderHealthUnusableCategory(): void {
     assert.equal(mixed.providers.find(provider => provider.name === 'beta')?.backingOff, true);
     assert.equal(mixed.providers.find(provider => provider.name === 'alpha')?.backingOff, false);
     assert.equal(mixed.warnings.some(text => text.includes('mystery') || text.includes('beta')), false);
+    const garbled = status({ alpha: healthy, beta: { ...blocked('rate-limit'), backoffUntil: 'not-a-time' } });
+    assert.ok(garbled.warnings.includes(warning));
+    assert.equal(garbled.providers.length, 2);
+    assert.ok(garbled.providers.some(provider => provider.name === 'beta' && provider.status === 'down'));
+    assert.equal(garbled.warnings.some(text => text.includes('not-a-time') || text.includes('beta')), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

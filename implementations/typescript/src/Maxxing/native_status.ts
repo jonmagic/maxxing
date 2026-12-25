@@ -449,6 +449,8 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
       providers = parseProviderHealth(healthRoot, now);
       if (!isRecord(healthRoot) || !isRecord(healthRoot.providers) || providers.length < Object.keys(healthRoot.providers).length) {
         warnings.push('Invalid provider-health.json');
+      } else if (providers.some(provider => provider.backoffUntil !== undefined && !Number.isFinite(Date.parse(provider.backoffUntil)))) {
+        warnings.push('Invalid provider-health.json');
       } else if (providers.some(provider => {
         if (!provider.backingOff) return false;
         const raw = (healthRoot.providers as Record<string, unknown>)[provider.name];
