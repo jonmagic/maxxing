@@ -39,6 +39,20 @@ test('only completed autonomous runs with matching build and independent review 
     assert.equal(observed.unassisted,1);
     assert.equal(observed.landed,1);
     assert.equal(observed.reported,false);
+    const base='c'.repeat(40);
+    const previous={...e,kind:'goal.landed',outcome:'landed',commit:base,ts:new Date(now-86400001).toISOString()};
+    const guided={project:'demo',actor:'operator',event:'planning-intervention',at:new Date(now-11).toISOString(),base};
+    save('dispatch/journal.jsonl',[guided,start,finish]);
+    const helped=await tally([previous,...events]);
+    assert.equal(helped.unassisted,0);
+    assert.equal(helped.last?.assisted,true);
+    assert.equal(helped.verified,1);
+    assert.equal((await tally([{...previous,commit:'d'.repeat(40)},...events])).unassisted,1);
+    save('dispatch/journal.jsonl',[start,finish,{...guided,at:new Date(now).toISOString(),plannerPass:'pass-1'}]);
+    assert.equal((await tally(events)).unassisted,0);
+    save('dispatch/journal.jsonl',[start,finish,{...guided,plannerPass:'pass-2'}]);
+    assert.equal((await tally([previous,...events])).unassisted,1);
+    save('dispatch/journal.jsonl',[start,finish]);
     for (const reason of ['fallback-after-outage','fallback-after-inference-failure','retry-claude-route','first-attempt-openai-reservation','unknown-route']) {
       const routed=events.map((r,i)=>i===3?{...r,inference:{reason}}:r);
       assert.equal((await tally(routed)).unassisted,reason==='unknown-route'?0:1);

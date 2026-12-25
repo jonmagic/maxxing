@@ -4,7 +4,7 @@ import { readBounded } from './status.ts';
 
 type Row = { ts:string; kind:string; goalId?:string; attemptId?:string; contractHash?:string; commit?:string;
   outcome?:string; provenance?:{plannerPass?:string;identity?:string;proposalId?:string;disposition?:string};
-  code?:number; launch?:string;
+  code?:number; launch?:string; base?:string; plannerPass?:string;
   inference?:{reason?:string}; commits?:string[]; actor?:string; at?:string; event?:string; project?:string; mode?:string };
 const sha = (x:unknown) => typeof x==='string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(x);
 const valid = (x:unknown) => typeof x==='string' && /^[a-f0-9]{64}$/.test(x);
@@ -74,6 +74,17 @@ export async function ownership(root:string, project:string, now:number) {
     const since=new Map<string,number>();
     const origin=new Map<string,'planned'|'supplied'>();
     const interventions=new Map<string,number>();
+    // A human-directed search can yield several goals. Attribute the whole
+    // batch at admission, including siblings that land after the tip changes.
+    const directed=new Set<string>();
+    const assistedPasses=new Set<string>();
+    const guidedTips=new Map<string,number>();
+    let tip:string|undefined;
+    for (const row of work) {
+      if (row.actor!=='operator' || row.event!=='planning-intervention' || !sha(row.base) || !(Date.parse(row.at!)<=now)) continue;
+      if (id(row.plannerPass)) assistedPasses.add(row.plannerPass!);
+      else guidedTips.set(row.base!, Math.min(guidedTips.get(row.base!)??Infinity, Date.parse(row.at!)));
+    }
     const phases=new Map<string,Row[]>();
     const landed=new Set<string>();
     const tally = {landed:0,planned:0,supplied:0,unknown:0,unassisted:0,verified:0,actions:0,
@@ -90,6 +101,7 @@ export async function ownership(root:string, project:string, now:number) {
     for(const e of events) {
       const at=Date.parse(e.ts);
       if(!Number.isFinite(at)) throw new Error('Invalid timestamp');
+      if (e.kind==='goal.landed' && e.outcome==='landed' && sha(e.commit)) tip=e.commit;
       if(e.kind==='action.applied') {
         if(recent(at)) tally.actions++;
         interventions.set(e.goalId ?? '*',at);
@@ -99,7 +111,10 @@ export async function ownership(root:string, project:string, now:number) {
       if(id(e.goalId) && valid(e.contractHash)) {
         if(e.kind==='goal.queued') { origin.set(key,'supplied'); since.set(key,at); }
         if(e.kind==='proposal.admitted' && e.outcome==='admitted' && e.provenance?.disposition==='admitted' && id(e.provenance.plannerPass) &&
-          e.provenance.identity===e.contractHash && e.provenance.proposalId===e.goalId) { origin.set(key,'planned'); since.set(key,at); }
+          e.provenance.identity===e.contractHash && e.provenance.proposalId===e.goalId) {
+          origin.set(key,'planned'); since.set(key,at);
+          if ((tip && (guidedTips.get(tip)??Infinity)<=at) || assistedPasses.has(e.provenance.plannerPass!)) directed.add(key);
+        }
         if(id(e.attemptId) && ['attempt.started','attempt.succeeded','attempt.failed','inference.usage','check.finished','review.finished','health.finished'].includes(e.kind)) {
           const list=phases.get(attempt) ?? [];
           list.push(e);
@@ -111,7 +126,7 @@ export async function ownership(root:string, project:string, now:number) {
       const source=origin.get(key) ?? 'unknown';
       const steps=phases.get(attempt) ?? [];
       const verified=verifiedAttempt(steps,at);
-      const action=Math.max(interventions.get(e.goalId!) ?? 0,interventions.get('*') ?? 0) >= (since.get(key) ?? at);
+      const action=directed.has(key) || Math.max(interventions.get(e.goalId!) ?? 0,interventions.get('*') ?? 0) >= (since.get(key) ?? at);
       const receipt=managedCommits.get(e.commit!);
       const started=Date.parse(steps[0]?.ts);
       const managed=receipt && receipt.start<=started && (since.get(key) ?? Infinity)<=started && at<=receipt.end;
