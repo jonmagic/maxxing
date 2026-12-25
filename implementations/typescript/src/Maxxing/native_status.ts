@@ -287,6 +287,7 @@ export type OperatorStatus = Readonly<{
   engine: Readonly<{ paused: boolean; pausedAt?: string; pauseReason?: string; draining: boolean }>;
   providers: readonly ProviderStatus[];
   lastProviderFailure?: LastProviderFailure;
+  providerBlockingUnknown?: true;
   needsYou: readonly NeedsYouItem[];
   needsYouOverflow: number;
   warnings: readonly string[];
@@ -590,6 +591,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     }),
     providers: Object.freeze(providers),
     ...(providerFailure ? { lastProviderFailure: providerFailure } : {}),
+    ...(healthUnusable && !usableBackoff ? { providerBlockingUnknown: true as const } : {}),
     needsYou: Object.freeze(items.slice(0, limit)),
     needsYouOverflow: Math.max(0, items.length - limit),
     warnings: Object.freeze(warnings),
@@ -703,6 +705,9 @@ export function formatOperatorStatus(status: OperatorStatus): string {
       `${provider.lastCategory ? ` (${provider.lastCategory})` : ''}` +
       `${provider.backingOff ? '' : healthUnusable ? ' - provider health unreadable, recovery state unknown'
         : ' - no active backoff, recovery possible now'}`);
+  }
+  if (status.providerBlockingUnknown) {
+    lines.push('Provider recovery: unknown - provider health is unreadable and no usable backoff is recorded, so it is unclear whether a provider failure still blocks work.');
   }
   if (status.lastProviderFailure) {
     const failure = status.lastProviderFailure;

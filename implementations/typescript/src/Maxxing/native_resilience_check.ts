@@ -461,6 +461,8 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
       const built = unusable(raw);
       assert.ok(built.warnings.includes('Invalid provider-health.json'));
       assert.equal(built.lastProviderFailure, undefined);
+      assert.equal(built.providerBlockingUnknown, true);
+      assert.match(formatOperatorStatus(built), /Provider recovery: unknown/);
     }
     const mixed = unusable(JSON.stringify({ providers: {
       alpha: { status: 'down', consecutiveFailures: 3, backoffUntil: '2026-01-02T00:00:00.000Z', lastCategory: 'rate-limit', updatedAt: '' },
@@ -473,9 +475,13 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
       beta: 'corrupt' } }));
     assert.ok(mixedBadBackoff.warnings.includes('Invalid provider-health.json'));
     assert.equal(mixedBadBackoff.lastProviderFailure, undefined);
+    assert.match(formatOperatorStatus(mixedBadBackoff), /Provider recovery: unknown/);
+    assert.equal(formatOperatorStatus(mixed).includes('Provider recovery: unknown'), false);
+    assert.equal(mixed.providerBlockingUnknown, undefined);
     const healthyBuilt = unusable(JSON.stringify({ providers: { alpha:
       { status: 'ok', consecutiveFailures: 0, backoffUntil: null, lastCategory: null, updatedAt: '' } } }));
     assert.deepEqual(healthyBuilt.warnings, []);
+    assert.equal(formatOperatorStatus(healthyBuilt).includes('Provider recovery'), false);
     for (const backoffUntil of ['not-a-date', 7, '']) {
       const built = unusable(JSON.stringify({ providers: { alpha:
         { status: 'down', consecutiveFailures: 3, backoffUntil, lastCategory: 'rate-limit', updatedAt: '' } } }));
