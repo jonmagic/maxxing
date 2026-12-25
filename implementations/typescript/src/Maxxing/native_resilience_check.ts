@@ -416,6 +416,23 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
       landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
   };
   try {
+    const admission = (...rows: string[]) => {
+      writeFileSync(join(dir, 'events.jsonl'), rows.join('\n') + '\n');
+      rmSync(join(dir, 'provider-health.json'), { force: true });
+      const built = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+        landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+      return { built, text: formatOperatorStatus(built) };
+    };
+    const blockedAdmission = admission(event('attempt.started', 'a1'), event('attempt.failed', 'a1', 'budget-exhausted'));
+    assert.deepEqual(blockedAdmission.built.resourceAdmissionBlock, { goalId: 'g' });
+    assert.equal(blockedAdmission.built.lastProviderFailure, undefined);
+    assert.equal(blockedAdmission.built.readyFailures, undefined);
+    assert.match(blockedAdmission.text, /Resource admission: g blocked by machine\/quota admission/);
+    const recovered = admission(event('attempt.failed', 'a1', 'budget-exhausted'), event('attempt.succeeded', 'a2'));
+    assert.equal(recovered.built.resourceAdmissionBlock, undefined);
+    assert.doesNotMatch(recovered.text, /Resource admission/);
+    const providerOnly = admission(event('attempt.failed', 'a1', 'rate-limit'));
+    assert.equal(providerOnly.built.resourceAdmissionBlock, undefined);
     assert.equal(status(false).lastProviderFailure, undefined);
     assert.deepEqual(status(true).lastProviderFailure, { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
     const downStatus = (backoffUntil: string | null) => {

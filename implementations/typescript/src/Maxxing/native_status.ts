@@ -271,6 +271,19 @@ export function lastProviderFailure(events: readonly EventRecord[], providerBack
   return Object.freeze({ goalId, category: category as LastProviderFailure['category'], phase });
 }
 
+export type ResourceAdmissionBlock = Readonly<{ goalId: string }>;
+
+// Uncounted admission waits are never persisted as failures, so only the latest terminal attempt event can show one.
+export function resourceAdmissionBlock(events: readonly EventRecord[]): ResourceAdmissionBlock | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.kind !== 'attempt.failed' && event.kind !== 'attempt.succeeded') continue;
+    return event.kind === 'attempt.failed' && event.goalId && event.category === 'budget-exhausted'
+      ? Object.freeze({ goalId: event.goalId }) : undefined;
+  }
+  return undefined;
+}
+
 export type OperatorStatus = Readonly<{
   version: 1;
   generatedAt: string;
@@ -288,6 +301,7 @@ export type OperatorStatus = Readonly<{
   providers: readonly ProviderStatus[];
   lastProviderFailure?: LastProviderFailure;
   providerBlockingUnknown?: true;
+  resourceAdmissionBlock?: ResourceAdmissionBlock;
   needsYou: readonly NeedsYouItem[];
   needsYouOverflow: number;
   warnings: readonly string[];
@@ -575,6 +589,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     provider.backingOff && provider.backoffUntil !== undefined && Number.isFinite(Date.parse(provider.backoffUntil)) && isRecord(healthRows[provider.name]));
   const providerFailure = healthUnusable && !usableBackoff ? undefined
     : lastProviderFailure(events, providers.some(provider => provider.backingOff));
+  const admissionBlock = resourceAdmissionBlock(events);
   return Object.freeze({
     version: 1,
     generatedAt: now.toISOString(),
@@ -594,6 +609,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     providers: Object.freeze(providers),
     ...(providerFailure ? { lastProviderFailure: providerFailure } : {}),
     ...(healthUnusable && !blockingKnown && lastProviderFailure(events) ? { providerBlockingUnknown: true as const } : {}),
+    ...(admissionBlock ? { resourceAdmissionBlock: admissionBlock } : {}),
     needsYou: Object.freeze(items.slice(0, limit)),
     needsYouOverflow: Math.max(0, items.length - limit),
     warnings: Object.freeze(warnings),
@@ -714,6 +730,9 @@ export function formatOperatorStatus(status: OperatorStatus): string {
   if (status.lastProviderFailure) {
     const failure = status.lastProviderFailure;
     lines.push(`Last provider failure: ${failure.goalId} ${failure.category} during ${failure.phase}`);
+  }
+  if (status.resourceAdmissionBlock) {
+    lines.push(`Resource admission: ${status.resourceAdmissionBlock.goalId} blocked by machine/quota admission (budget-exhausted, uncounted) - wait for capacity, no failure recorded`);
   }
   if (status.readyFailures) {
     const entries = Object.entries(status.readyFailures).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
