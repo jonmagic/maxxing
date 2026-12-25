@@ -765,6 +765,9 @@ export async function validateResilienceFixture(): Promise<void> {
       ['newcontract', [['attempt.started', 'p-2', 'b'], ['attempt.succeeded', 'p-2', 'b']], 'interrupted'],
       ['restart', [['attempt.started', 'p-2', 'a'], ['engine.started', 'p-2', 'a'], ['attempt.succeeded', 'p-2', 'a']], 'interrupted'],
       ['restartfail', [['attempt.started', 'p-2', 'a'], ['engine.started', 'p-2', 'a'], ['attempt.failed', 'p-2', 'a']], 'interrupted'],
+      ['predispatch', [['engine.started', 'p-2', 'a'], ['attempt.started', 'p-2', 'a'], ['attempt.succeeded', 'p-2', 'a']], 'recovered'],
+      ['predispatchfail', [['engine.started', 'p-2', 'a'], ['attempt.started', 'p-2', 'a'], ['attempt.failed', 'p-2', 'a']], 'failed-again'],
+      ['repeatstart', [['engine.started', 'p-2', 'a'], ['engine.started', 'p-2', 'a']], 'pending'],
     ] as const) {
       const preventionState = mkdtempSync(join(tmpdir(), 'maxxing-prevention-'));
       try {
@@ -788,6 +791,9 @@ export async function validateResilienceFixture(): Promise<void> {
     assert.equal(outcomes.get('other'), outcomes.get('newcontract'));
     assert.equal(outcomes.get('restart'), outcomes.get('other'));
     assert.equal(outcomes.get('restartfail'), outcomes.get('other'));
+    assert.equal(outcomes.get('predispatch'), outcomes.get('same'));
+    assert.equal(outcomes.get('predispatchfail'), outcomes.get('again'));
+    assert.equal(outcomes.get('repeatstart'), outcomes.get('control'));
 
     let now = Date.UTC(2026, 0, 1);
     const health = openConnectivity(root, events, () => now);

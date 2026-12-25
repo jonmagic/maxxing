@@ -74,7 +74,8 @@ export function derivePreventionTasks(stateDir: string): PreventionTask[] {
     const { kind, goalId, attemptId, contractHash } = event;
     if (kind === 'engine.started') {
       started.clear();
-      for (const watchedGoal of [...following.keys()]) settle(watchedGoal, 'interrupted');
+      // A restart before the guided attempt dispatches leaves attribution pending; only an active attempt is interrupted.
+      for (const [watchedGoal, watch] of [...following]) if (watch.attemptId) settle(watchedGoal, 'interrupted');
       continue;
     }
     if (!goalId) continue;
