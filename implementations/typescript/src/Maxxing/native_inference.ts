@@ -353,6 +353,38 @@ function copilotAnswer(bytes: Buffer, model: string, report?: (usage: TokenUsage
   return answer;
 }
 
+// Keep provider text and tool names out of errors and repeated-failure signatures.
+class UnexpectedTool extends Error {
+  constructor(plan: boolean) { super(plan ? 'unexpected planning tool' : 'unexpected tool call'); }
+}
+
+// A successful CLI turn may begin with reconnect notices and one transport switch.
+// Consume only a bounded, ordered prefix before any reasoning or messages.
+function afterTransport(rows: RecordValue[], end: number, ids: Set<string>) {
+  let index = 2;
+  let retry = 0;
+  for (; index < end && index < 13; index++) {
+    const row = rows[index];
+    if (row.type === 'error') {
+      keys(row, 'type message');
+      requireReply(typeof row.message === 'string');
+      const match = /^Reconnecting\.\.\. ([1-5])\/5 \((?:stream disconnected before completion: |unexpected status 50[234] )[^\r\n]+\)$/.exec(row.message);
+      requireReply(match && (Number(match[1]) === retry + 1 || (index === 2 && match[1] === '2')));
+      retry = Number(match[1]);
+      continue;
+    }
+    if (row.type !== 'item.completed' || record(row.item).type !== 'error') break;
+    keys(row, 'type item');
+    const item = record(row.item);
+    keys(item, 'type id message severity');
+    requireReply(retry === 5 && !ids.size && nonblank(item.id) && item.severity === 'warning' && typeof item.message === 'string' &&
+      /^Falling back from WebSockets to HTTPS transport\. stream disconnected before completion: \S[^\r\n]*$/.test(item.message));
+    retry = 0;
+    ids.add(item.id);
+  }
+  return index;
+}
+
 function codexAnswer(bytes: Buffer, last: Buffer, model: string, report?: (usage: TokenUsage) => void): string {
   const log = events(bytes);
   requireReply(log.length >= 4 && last.length <= outputCap);
@@ -367,7 +399,7 @@ function codexAnswer(bytes: Buffer, last: Buffer, model: string, report?: (usage
   requireReply(completed.type === 'turn.completed');
   modelIdentity(completed, model);
   const usage = record(completed.usage);
-  keys(usage, 'input_tokens cached_input_tokens output_tokens reasoning_output_tokens');
+  keys(usage, 'input_tokens cached_input_tokens cache_write_input_tokens output_tokens reasoning_output_tokens');
   for (const count of Object.values(usage)) {
     requireReply(typeof count === 'number' && Number.isSafeInteger(count) && count >= 0);
   }
@@ -377,21 +409,26 @@ function codexAnswer(bytes: Buffer, last: Buffer, model: string, report?: (usage
     reasoningTokens: Object.hasOwn(usage, 'reasoning_output_tokens') ? usage.reasoning_output_tokens as number : null });
   let answer: string | undefined;
   const ids = new Set<string>();
-  for (let index = 2; index < log.length - 1; index++) {
+  let commentary = false;
+  for (let index = afterTransport(log, log.length - 2, ids); index < log.length - 1; index++) {
     const event = log[index];
     keys(event, 'type item model');
     modelIdentity(event, model);
     requireReply(event.type === 'item.completed');
     const item = record(event.item);
-    keys(item, 'type id text model');
+    if (item.type === 'tool_call') throw new UnexpectedTool(item.tool === 'update_plan');
+    keys(item, 'type id text model phase');
     modelIdentity(item, model);
     requireReply(nonblank(item.id) && !ids.has(item.id) && typeof item.text === 'string');
     ids.add(item.id);
     if (index === log.length - 2) {
-      requireReply(item.type === 'agent_message' && nonblank(item.text));
+      requireReply(item.type === 'agent_message' && nonblank(item.text) && (item.phase === 'final_answer' || (!commentary && !Object.hasOwn(item, 'phase'))));
       answer = item.text;
+    } else if (item.type === 'agent_message' && item.phase === 'commentary') {
+      requireReply(nonblank(item.text));
+      commentary = true;
     } else {
-      requireReply(item.type === 'reasoning');
+      requireReply(item.type === 'reasoning' && !Object.hasOwn(item, 'phase'));
     }
   }
   requireReply(answer !== undefined && decoder.decode(last) === answer && Buffer.from(answer, 'utf8').equals(last));
@@ -478,7 +515,7 @@ function inferenceWith(seams: InferenceSeams) {
           argv = ['codex', 'exec', '--ignore-user-config', '--ignore-rules', '--ephemeral',
             '--skip-git-repo-check', '--sandbox', 'read-only', '--disable', 'shell_tool',
             '--disable', 'hooks', '--disable', 'plugins', '--disable', 'multi_agent_v2',
-            '--enable', 'skip_host_skill_discovery', '-c', 'approval_policy=never', '-c', 'web_search=disabled',
+            '--enable', 'skip_host_skill_discovery', '-c', 'suppress_unstable_features_warning=true', '-c', 'approval_policy=never', '-c', 'web_search=disabled',
             '-c', `model_reasoning_effort=${effort}`, '--model', model, '--color', 'never', '--json',
             '--output-last-message', last, '-'];
         } else {
@@ -528,7 +565,8 @@ function inferenceWith(seams: InferenceSeams) {
       reported = true;
       observe?.({ latencyMs, usage });
       return answer;
-    } catch {
+    } catch (error) {
+      if (error instanceof UnexpectedTool) failure = error.message;
       if (!reported) {
         reported = true;
         // Failed calls still spent a call; usage was not reported.
@@ -740,6 +778,37 @@ export async function validateInferenceFixture(): Promise<void> {
   assert.throws(() => codexAnswer(jsonl(codex.with(2,
     { type: 'item.completed', item: { type: 'command_execution', id: 'r', text: 'unsafe' } })),
   Buffer.from('answer'), model), /Invalid inference reply/);
+  const notice = { type: 'item.completed', item: { type: 'agent_message', id: 'c', text: 'progress only', phase: 'commentary' } };
+  const terminal = { type: 'item.completed', item: { type: 'agent_message', id: 'a', text: 'answer', phase: 'final_answer' } };
+  const withNote = [codex[0], codex[1], notice, codex[2], terminal, codex[4]];
+  assert.equal(codexAnswer(jsonl(withNote), Buffer.from('answer'), model), 'answer');
+  for (const tool of ['update_plan', 'private-tool']) {
+    const call = { type: 'item.completed', item: { type: 'tool_call', id: 't', tool } };
+    assert.throws(() => codexAnswer(jsonl(withNote.with(3, call)), Buffer.from('answer'), model),
+      { message: tool === 'update_plan' ? 'unexpected planning tool' : 'unexpected tool call' });
+  }
+  for (const invalid of [withNote.with(4, notice), withNote.with(4, codex[3]),
+    withNote.with(2, terminal), withNote.with(2, { ...notice, item: { ...notice.item, id: 'a' } }),
+    withNote.with(2, { ...notice, item: { ...notice.item, type: 'command_execution' } })]) {
+    assert.throws(() => codexAnswer(jsonl(invalid), Buffer.from('answer'), model));
+  }
+
+  const reconnect = (n: number) => ({ type: 'error', message: 'Reconnecting... ' + n + '/5 (stream disconnected before completion: closed)' });
+  const fallback = { type: 'item.completed', item: { type: 'error', id: 'w', severity: 'warning',
+    message: 'Falling back from WebSockets to HTTPS transport. stream disconnected before completion: closed' } };
+  const complete = { type: 'turn.completed', usage: { input_tokens: 3, cached_input_tokens: 1, cache_write_input_tokens: 1, output_tokens: 2 } };
+  const recovered = [codex[0], codex[1], ...[2, 3, 4, 5].map(reconnect), fallback, terminal, complete];
+  assert.equal(codexAnswer(jsonl(recovered), Buffer.from('answer'), model), 'answer');
+  assert.equal(codexAnswer(jsonl([codex[0], codex[1], terminal, complete]), Buffer.from('answer'), model), 'answer');
+  for (const invalid of [recovered.with(2, reconnect(3)), recovered.with(4, reconnect(3)),
+    recovered.with(2, { type: 'error', message: 'other failure' }),
+    recovered.with(6, { ...fallback, item: { ...fallback.item, severity: 'error' } }),
+    recovered.with(6, { ...fallback, item: { ...fallback.item, id: 'a' } }),
+    recovered.with(8, { ...complete, usage: { ...complete.usage, cache_write_input_tokens: -1 } }),
+    [codex[0], codex[1], notice, reconnect(1), terminal, complete]]) {
+    assert.throws(() => codexAnswer(jsonl(invalid), Buffer.from('answer'), model));
+  }
+  assert.throws(() => codexAnswer(jsonl(recovered), Buffer.from('changed'), model));
   await validateClaudeFixture();
   await validateInferenceFailures();
 }
