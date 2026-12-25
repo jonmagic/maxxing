@@ -74,6 +74,7 @@ export function derivePreventionTasks(stateDir: string): PreventionTask[] {
     const { kind, goalId, attemptId, contractHash } = event;
     if (kind === 'engine.started') {
       started.clear();
+      for (const watchedGoal of [...following.keys()]) settle(watchedGoal, 'interrupted');
       continue;
     }
     if (!goalId) continue;
