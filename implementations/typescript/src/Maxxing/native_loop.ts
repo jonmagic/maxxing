@@ -380,7 +380,10 @@ async function runPlan(
     const text = (value: unknown, max: number) => typeof value === 'string' && sanitizeSummary(value) ? sanitizeSummary(value).slice(0, max) : undefined;
     attention = (planner.readAttention?.() ?? []).slice(0, 5).flatMap(item => {
       if (!isRecord(item) || typeof item.id !== 'string' || typeof item.reason !== 'string') return [];
-      const file = typeof item.file === 'string' ? text(item.file.split(/[\\/]/).pop(), 128) : undefined;
+      // Keep up to three trailing segments so duplicate basenames stay distinguishable; drop traversal and drive-like segments.
+      const suffix = typeof item.file === 'string' ? item.file.split(/[\\/]/).filter(part => part && part !== '.' && part !== '..' && !/^[A-Za-z]:$/.test(part)).slice(-3).join('/') : '';
+      const safeFile = text(suffix, 4096);
+      const file = safeFile && safeFile.length > 128 ? safeFile.slice(-128).replace(/^[^/]*\//, '') || safeFile.slice(-128) : safeFile;
       const changes = count(item.changes);
       const emptyMentions = count(item.emptyMentions);
       const planningHint = text(item.planningHint, 160);

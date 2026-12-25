@@ -294,7 +294,7 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.equal('attention' in (seen ?? {}), false, 'attention is omitted when no hints are supplied');
   }
   const structured = [{
-    id: 'rescue-a', reason: 'stale', file: '/private/dir/native_loop.ts', changes: 7, emptyMentions: 3,
+    id: 'rescue-a', reason: 'stale', file: '/x/private/dir/native_loop.ts', changes: 7, emptyMentions: 3,
     planningHint: `compare churn token=abc123 ${'p'.repeat(400)}`, researchHint: 'check empty mentions',
   }, { id: 'rescue-b', reason: 'quiet', file: 'a.ts', changes: -1, emptyMentions: 1.5, planningHint: 42 }];
   for (const hints of [undefined, Array.from({ length: 8 }, (_, index) => ({ id: `n${index}`, reason: `stale ${index} token=abc123 ${'x'.repeat(400)}` })), structured]) {
@@ -322,7 +322,8 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     else if (hints === structured) {
       const [a, b] = seen?.attention ?? [];
       assert.equal(seen?.attention?.length, 2);
-      assert.equal(a?.file, 'native_loop.ts');
+      assert.equal(a?.file, 'private/dir/native_loop.ts');
+      assert.equal(b?.file, 'a.ts');
       assert.equal(a?.changes, 7);
       assert.equal(a?.emptyMentions, 3);
       assert.ok(String(a?.planningHint).length <= 160 && !String(a?.planningHint).includes('abc123'));
