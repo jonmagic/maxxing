@@ -295,6 +295,18 @@ function validateMixedHashLandings(): void {
   }
 }
 
+function validateRollbackOrder(): void {
+  const target = '1'.repeat(40);
+  const record = (hash: string, trailers: string): string => `\x1e${hash}\x1f1\x1fLand\x1f${trailers}\x1f\n`;
+  const landed = (output: string): string[] => [...landedGoalIds(parseLandingLog(output).landings, [{ id: 'rb', contractHashes: [] }])];
+  const land = record(target, 'Goal-Id: rb\n');
+  const rollback = record('2'.repeat(40), `Rollback-Of: ${target}\n`);
+  assert.deepEqual(landed(rollback + land), [], 'newest-first rollback suppresses the landing');
+  assert.deepEqual(landed(land + rollback), [], 'out-of-order rollback still suppresses the landing');
+  assert.deepEqual(landed(land + record('2'.repeat(40), `rollback-of: ${target}\n`)), ['rb'], 'rollback trailer is case-exact');
+  assert.deepEqual(landed(land), ['rb']);
+}
+
 function validateEscalatedSummaryRedaction(): void {
   const dir = mkdtempSync(join(tmpdir(), 'maxxing-escalated-'));
   const goal = { id: 'esc-goal', title: 'Escalated', priority: 1, dependsOn: [], contractHashes: ['a'.repeat(64)],
@@ -531,6 +543,7 @@ export async function validateResilienceFixture(): Promise<void> {
   validateEscalatedSummaryRedaction();
   validateLandedHeldProposals();
   validateMixedHashLandings();
+  validateRollbackOrder();
   await validateProposalProvenance();
   await validateLandedOnlyDependency();
   validateReversalGuard();

@@ -86,7 +86,7 @@ export function parseLandingLog(output: string): Readonly<{ landings: Landing[];
     }
     if (goalIdLines > 1 || contractHashLines > 1) continue;
     const goalId = trailers['Goal-Id'];
-    if (!goalId || rolledBack.has(commit)) continue;
+    if (!goalId) continue;
     landings.push(Object.freeze({
       commit, time: Number(time) || 0, subject: subject ?? '', goalId,
       ...(trailers['Ambition-Id'] ? { ambitionId: trailers['Ambition-Id'] } : {}),
@@ -95,7 +95,8 @@ export function parseLandingLog(output: string): Readonly<{ landings: Landing[];
       files: Object.freeze(parseNumstat(numstat ?? '')),
     }));
   }
-  return { landings, rolledBack: [...rolledBack], scanned };
+  // Rollbacks apply regardless of record order, so a marker listed before its target still suppresses it.
+  return { landings: landings.filter(landing => !rolledBack.has(landing.commit)), rolledBack: [...rolledBack], scanned };
 }
 
 export function landingLogArgs(ref: string, limit: number): string[] {
