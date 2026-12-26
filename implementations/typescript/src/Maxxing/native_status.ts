@@ -532,7 +532,10 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     const failure = failures.get(goal.id);
     const parked = failure !== undefined && failure.count >= (goal.maxAttempts ?? defaultMaxAttempts) && !retries.has(goal.id);
     const blocked = goal.dependsOn.some(dependency => !landedIds.has(dependency) || !known.has(dependency));
-    states[goal.id] = landedIds.has(goal.id) ? 'landed'
+    // A landing whose verification handoff stopped keeps its counted failure and escalation until a retry or a passing verification clears them.
+    const handoffHeld = landedIds.has(goal.id) && escalated.has(goal.id) && !retries.has(goal.id) && failure !== undefined &&
+      Number.isSafeInteger(failure.count) && failure.count > 0 && failure.reason.startsWith(`Landing ${goal.id} `);
+    states[goal.id] = handoffHeld ? 'escalated' : landedIds.has(goal.id) ? 'landed'
       : dismissed.has(goal.id) ? 'dismissed'
         : approvals.has(goal.id) ? 'awaiting-approval'
           : escalated.has(goal.id) && !retries.has(goal.id) ? 'escalated'

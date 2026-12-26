@@ -10,6 +10,7 @@ import { NativeInferenceError } from './native_inference.ts';
 import { isActiveWatch, parseFailures, recordFailure, repositoryLoopState, runLoop, watchRepository } from './native_loop.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
 import { readEvents } from './native_operator_state.ts';
+import { buildOperatorStatus } from './native_status.ts';
 import { runLandingHandoff } from './native_target_loop.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
@@ -536,4 +537,26 @@ async function validateHandoffs(): Promise<void> {
   const gated: string[] = [];
   await assert.rejects(attempt(() => false, bad, new Set(), gated), /handoff stopped/);
   assert.deepEqual(gated, ['first']);
+
+  // A stopped handoff keeps a landed goal visible as needing a decision, and a passing verification clears it.
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-handoff-status-'));
+  try {
+    mkdirSync(join(dir, 'escalations'));
+    writeFileSync(join(dir, 'escalations', 'first.json'), '{}');
+    const failureRow = { count: 1, reason: 'Landing first failed project verification; fix main and restart to continue' };
+    writeFileSync(join(dir, 'failures.json'), JSON.stringify({ first: failureRow }));
+    const entry = { id: 'first', title: 'First', priority: 1, dependsOn: [], contractHashes: [contractHash], approval: 'auto', source: 'fixture' } as const;
+    const dependent = { ...entry, id: 'second', dependsOn: ['first'] };
+    const landing = { commit: tip, time: 1, subject: 'Land', goalId: 'first', contractHash, files: [] };
+    const status = () => buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [entry, dependent], invalid: [] },
+      landings: { landings: [landing], rolledBack: [], truncated: false }, isAlive: () => true });
+    const held = status();
+    assert.equal(held.goalStates.first, 'escalated');
+    assert.equal(held.needsYou.find(item => item.kind === 'escalated')?.goalId, 'first');
+    assert.equal(held.goalStates.second, 'ready', 'landing credit for dependents is unchanged');
+    writeFileSync(join(dir, 'failures.json'), '{}');
+    assert.equal(status().goalStates.first, 'landed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }

@@ -26,10 +26,12 @@ const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 class HandoffStopped extends Error {
   readonly line: string;
   readonly status: number;
-  constructor(line: string, status: number, message: string) {
+  readonly goal?: string;
+  constructor(line: string, status: number, message: string, goal?: string) {
     super(message);
     this.line = line;
     this.status = status;
+    this.goal = goal;
   }
 }
 
@@ -155,13 +157,21 @@ export async function runTargetLoop(repository: string, state: string, manifest:
           } finally { activity.close(); }
         },
       });
-      if (outcome === 'passed' || outcome === 'skip') return;
+      if (outcome === 'passed' || outcome === 'skip') {
+        const failures = parseFailures(files.readFailures());
+        if (outcome === 'passed' && Object.hasOwn(failures, landing.goal) && failures[landing.goal].reason.startsWith(`Landing ${landing.goal} `)) {
+          const rest = { ...failures };
+          delete rest[landing.goal];
+          files.writeState('failures.json', rest);
+        }
+        return;
+      }
       const stop = operator.boundary().stop;
       if (outcome === 'blocked' && stop) throw new HandoffStopped(`wait ${stop} ${stop === 'stopped' ? 'signal' : 'resume'}`, stop === 'paused' ? 1 : 0, `Verification of ${landing.goal} deferred while ${stop}`);
       const message = outcome === 'failed'
         ? `Landing ${landing.goal} failed project verification; fix main and restart to continue`
         : `Landing ${landing.goal} could not be verified against current inputs; restart to retry`;
-      throw new HandoffStopped(`wait handoff-${outcome} ${landing.goal}`, 1, message);
+      throw new HandoffStopped(`wait handoff-${outcome} ${landing.goal}`, 1, message, landing.goal);
     }
     try {
       return await runLoop(goals, {
@@ -207,6 +217,12 @@ export async function runTargetLoop(repository: string, state: string, manifest:
     } catch (error) {
       if (error instanceof HandoffStopped) {
         console.error(error.message);
+        if (error.goal !== undefined) {
+          const prior = parseFailures(files.readFailures());
+          const failures = recordFailure(prior, error.goal, error.message, false);
+          files.writeState('failures.json', failures);
+          if (!Object.hasOwn(prior, error.goal)) lease.history.escalate(error.goal, undefined, 'health-failed');
+        }
         return { line: error.line, status: error.status };
       }
       if (!(error instanceof RollbackApplied)) throw error;
