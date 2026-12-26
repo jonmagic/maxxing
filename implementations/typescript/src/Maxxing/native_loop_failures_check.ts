@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,7 +7,7 @@ import { requestGoalRetry } from './native_actions.ts';
 import { openEngineEvents } from './native_events.ts';
 import { openFailureHistory } from './native_failures.ts';
 import { NativeInferenceError } from './native_inference.ts';
-import { parseFailures, recordFailure, repositoryLoopState, runLoop } from './native_loop.ts';
+import { isActiveWatch, parseFailures, recordFailure, repositoryLoopState, runLoop, watchRepository } from './native_loop.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
 import { readEvents } from './native_operator_state.ts';
 import { runLandingHandoff } from './native_target_loop.ts';
@@ -127,6 +128,53 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     assert.deepEqual(dispatches, []);
     await plan(false);
     assert.deepEqual(dispatches, ['first', 'next']);
+
+    const parkedRun = async (mode: 'watch' | 'ordinary' | 'direct' | 'finite', exhausted = false) => {
+      const landedNow = new Set<string>();
+      const ran: string[] = [];
+      const memory = new Map<string, unknown>();
+      if (exhausted) {
+        memory.set('planner.json', { ambitionHash: createHash('sha256').update('Find unrelated work').digest('hex'),
+          landingTip: '9'.repeat(40), finishedAt: 0, emptyPasses: 3 });
+      }
+      let asked = 0;
+      const parkedFailures = JSON.stringify(Object.fromEntries(['p1', 'p2', 'p3'].map(id => [id, { count: 2, reason: 'parked' }])));
+      const run = (signal?: AbortSignal) => runLoop([goal('p1'), goal('p2'), goal('p3'), goal('dependent', 'p1')], {
+        readLanded: () => landedNow,
+        runGoal(id) { ran.push(id); landedNow.add(id); },
+        reportFailure(_id, error) { throw error; },
+      }, {
+        objective: 'Find unrelated work', reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'low' },
+        manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: true },
+        ...(mode === 'direct' && { continuous: true }), watching: isActiveWatch(signal),
+        readTip: () => '9'.repeat(40), readObjective: () => 'Find unrelated work',
+        readTree: () => ({ paths: ['file'], sizes: new Map([['file', 42]]) }),
+        async infer() {
+          asked++;
+          return JSON.stringify({ goals: [proposal('independent', 'done')].map(item => ({ ...item, dependsOn: [] })) });
+        },
+        now: () => 1_000_000, readFailures: () => parkedFailures,
+        readState: file => memory.get(file), writeState: (file, value) => { memory.set(file, value); },
+      });
+      if (mode === 'watch') {
+        let result: Awaited<ReturnType<typeof run>> | undefined;
+        await watchRepository(async signal => {
+          result = await run(signal);
+          process.emit('SIGINT');
+          return 0;
+        });
+        assert.ok(result);
+      } else {
+        await run(mode === 'ordinary' ? new AbortController().signal : undefined);
+      }
+      return { ran, asked, admitted: memory.has('admitted.json') };
+    };
+    assert.deepEqual(await parkedRun('watch'), { ran: ['independent'], asked: 1, admitted: true });
+    assert.deepEqual(await parkedRun('direct'), { ran: ['independent'], asked: 1, admitted: true });
+    assert.deepEqual(await parkedRun('ordinary'), { ran: [], asked: 0, admitted: false });
+    assert.deepEqual(await parkedRun('finite'), { ran: [], asked: 0, admitted: false });
+    assert.deepEqual(await parkedRun('watch', true), { ran: [], asked: 0, admitted: false });
+    assert.deepEqual(await parkedRun('direct', true), { ran: [], asked: 0, admitted: false });
 
     const files = repositoryLoopState(state);
     const operator = openOperatorGate(state, openEngineEvents(state));

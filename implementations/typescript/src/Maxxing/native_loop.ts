@@ -51,6 +51,7 @@ export type PlannerIO = StateIO & {
   regressionChecks?: GoalContract['checks'];
   target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[]; workspace?: boolean; hillIds?: readonly string[] };
   continuous?: boolean;
+  watching?: boolean;
   evidence?(id: string, admitted?: Fields): PlanningEvidence | undefined;
   planInWorkspace?(tip: string, prompt: string): Promise<string>;
   steering?: Steering;
@@ -293,8 +294,16 @@ function observeDismissed(current: ReadonlySet<string>): readonly string[] {
   return trackedDismissed.slice(-maxDismissedGoalIds);
 }
 
+const watchSignals = new WeakSet<AbortSignal>();
+
+// Only signals created by watchRepository qualify; a signal passed by a finite caller never does.
+export function isActiveWatch(signal: AbortSignal | undefined): boolean {
+  return signal !== undefined && watchSignals.has(signal) && !signal.aborted;
+}
+
 export async function watchRepository(run: (signal: AbortSignal) => Promise<number>, state?: string): Promise<number> {
   const stop = new AbortController();
+  watchSignals.add(stop.signal);
   const finish = () => stop.abort();
   process.once('SIGINT', finish);
   process.once('SIGTERM', finish);
@@ -358,7 +367,7 @@ async function runPlan(
   readTree: () => Promise<PlannerTree>, admitted: ReadonlyMap<string, Fields>, events?: EngineEvents,
   dismissed: ReadonlySet<string> = new Set(), recentDismissals: readonly string[] = [],
 ): Promise<{ line: string; rejected?: true; batch?: { proposals: readonly unknown[]; record: PassRecord } }> {
-  if (friction.length >= 3) return skippedPlan('escalations-pending', events);
+  if (friction.length >= 3 && !(planner.target && (planner.continuous === true || planner.watching === true))) return skippedPlan('escalations-pending', events);
   const decision = passAllowed(last, before, planner.now(), { cooldownMs: plannerCooldownMs, emptyPassLimit: 3 });
   if (!decision.allowed) return skippedPlan(decision.reason, events);
   const { paths, sizes } = await readTree();
