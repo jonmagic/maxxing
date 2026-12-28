@@ -392,7 +392,11 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.deepEqual((await run(rep('unknown-hill', 3)))?.map(item => item.id), hillIds, 'only unknown admissions leave every active hill absent');
     assert.equal(await run([...rep('hill-a', 3), ...rep('hill-b', 3), ...rep('hill-c', 2), ...rep('hill-d', 2)]), undefined, 'all hills represented');
     assert.equal(await run([]), undefined, 'missing history');
-    assert.deepEqual((await run(rep('hill-a', 6), true))?.map(item => item.id), ['given'], 'supplied attention wins');
+    assert.deepEqual((await run(rep('hill-a', 6), true))?.map(item => item.id), ['given', 'hill-b', 'hill-c', 'hill-d'],
+      'supplied file attention is merged ahead of admission-gap hints');
+    assert.deepEqual((await run([...rep('hill-a', 3), ...rep('hill-b', 3), ...rep('hill-c', 2), ...rep('hill-d', 2)], true))?.map(item => item.id), ['given'],
+      'supplied attention alone when every hill is represented');
+    assert.ok(!JSON.stringify(await run(rep('hill-a', 6), true)).includes('unknown'), 'unknown hills stay omitted in merged hints');
   }
   {
     resetDismissedWindow();
