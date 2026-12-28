@@ -27,8 +27,10 @@ function bind(source: string, target: string, readonly = false) {
   return `type=bind,source=${source},target=${target}${readonly ? ',readonly' : ''}`;
 }
 
-export async function runCopilotWorkspaceBuilder(workspace: string, session: string, prompt: string, route: Route<'copilot'>) {
-  await runWorkspace(workspace, session, prompt, route, 'build');
+export async function runCopilotWorkspaceBuilder(workspace: string, session: string, prompt: string, route: Route<'copilot'>,
+  report?: (value: 'write-reported' | 'tool-failure-reported' | 'unknown') => void) {
+  const output = await runWorkspace(workspace, session, prompt, route, 'build');
+  if (report) report((await import('./native_workspace_evidence.ts')).workspaceReport(output));
 }
 
 export async function runCopilotWorkspacePlanner(workspace: string, session: string, prompt: string, route: Route<'copilot'>) {

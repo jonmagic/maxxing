@@ -16,7 +16,7 @@ export type EventKind = 'engine.started' | 'engine.paused' | 'engine.resumed' | 
   'check.finished' | 'review.finished' | 'health.finished' | 'goal.queued' | 'goal.landed' | 'goal.parked' |
   'goal.escalated' | 'goal.improved' | 'rollback.applied' | 'plan.finished' | 'plan.skipped' | 'plan.failed' |
   'provider.outage' | 'action.applied' | 'proposal.held' | 'proposal.admitted' |
-  'triage.retry' | 'triage.escalate' | 'triage.failed' | 'inference.usage';
+  'triage.retry' | 'triage.escalate' | 'triage.failed' | 'inference.usage' | 'workspace.evidence';
 export type InferenceUsageEvent = Readonly<{
   provider: string; model: string; latencyMs: number;
   usage: Readonly<{ inputTokens: number | null; cachedInputTokens: number | null; outputTokens: number | null; reasoningTokens?: number | null }>;
