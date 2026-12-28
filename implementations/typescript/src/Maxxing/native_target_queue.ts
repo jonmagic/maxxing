@@ -476,6 +476,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         candidateDiff = undefined;
         const buildRequest = () => ({ goal: goal.id, contract: bounded(goalJson, 'Goal'),
           diagnostic: diagnostic ?? attempts.diagnostic(), operatorGuidance: guidance, triageGuidance, steering });
+        let repairEvidence = undefined as ((tree: string) => void) | undefined;
         const { attempt, edits } = workspaceMode ? await (async () => {
           const retrying = round !== 0 || attempts.strategy() !== 'direct';
           const available = (candidate: Route) => {
@@ -533,7 +534,11 @@ export async function runTargetQueue(repository: string, statePath: string, mani
             if (error instanceof Error && error.message === 'Workspace builder made no edits') evidence(reported ?? 'unknown');
             throw error;
           }
-          if (edits.length > 0) evidence('edits-observed');
+          if (edits.length > 0) {
+            // Edits are relative to the original base, so a repair inherits them. Attribute after the tree is known.
+            if (repairTree) repairEvidence = tree => evidence(tree === repairTree ? reported ?? 'unknown' : 'edits-observed');
+            else evidence('edits-observed');
+          }
           return { attempt, edits };
           };
           if (route !== queue.openAiBuilder) {
@@ -557,6 +562,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         // stageTarget pins independently. Never gate or land a tree built from a different base.
         const pinnedTree = await steps.scratch(store, stateDir, root => git.stage(edits, join(root, 'index')));
         requireThat(tree === pinnedTree, 'Staged target tree differs from pinned base');
+        repairEvidence?.(tree);
         await repair?.check(tree, attempt);
         const recordedDiff = repair && await git.diff(tree);
         candidateDiff = recordedDiff;
