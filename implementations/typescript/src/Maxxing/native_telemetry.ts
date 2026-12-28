@@ -10,7 +10,7 @@ export type TelemetryPhase = typeof telemetryPhases[number];
 export type PhaseStats = Readonly<{ count: number; totalMs: number; maxMs: number; avgMs: number | null }>;
 export type FrictionPattern = Readonly<{ signature: string; category: string; count: number; goals: readonly string[]; latestAttempt: string | null }>;
 export type TelemetryReport = Readonly<{
-  totals: Readonly<{ attempts: number; landed: number; failed: number; firstTryLanded: number; reworkLanded: number; firstTryRate: number | null; parkedGoals: number }>;
+  totals: Readonly<{ attempts: number; landed: number; failed: number; firstTryLanded: number; reworkLanded: number; firstTryRate: number | null; firstTryKnown?: number; parkedGoals: number }>;
   frictionPatterns: readonly FrictionPattern[];
   phases: Readonly<Record<TelemetryPhase, PhaseStats>>;
 }>;
@@ -99,7 +99,7 @@ export function buildTelemetry(stateDir: string): TelemetryReport {
   const events = loadEvents(stateDir);
   const raw = readJson(join(stateDir, 'attempt-history.json'));
   const ledger: Ledger = isRecord(raw) ? raw as Ledger : {};
-  let attempts = 0, landed = 0, failed = 0, firstTryLanded = 0;
+  let attempts = 0, landed = 0, failed = 0, firstTryLanded = 0, firstTryKnown = 0;
   const patterns = new Map<string, { category: string; goals: Set<string>; count: number; latest: { at: string; attempt: string } | null }>();
   const patternGoals = new Set<string>();
   const note = (signature: string, category: string, goal: string, attempt: string | null, at: string | null) => {
@@ -121,7 +121,10 @@ export function buildTelemetry(stateDir: string): TelemetryReport {
     rows.forEach((row, index) => {
       if (row.outcome === 'succeeded') {
         landed++;
-        if (index === 0 && total === rows.length) firstTryLanded++;
+        if (total === rows.length) {
+          firstTryKnown++;
+          if (index === 0) firstTryLanded++;
+        }
       } else if (row.outcome === 'failed') {
         failed++;
         const category = typeof row.category === 'string' ? row.category : 'unknown';
@@ -135,6 +138,7 @@ export function buildTelemetry(stateDir: string): TelemetryReport {
       if (event.kind === 'attempt.started') attempts++;
       if (event.kind === 'attempt.succeeded') {
         landed++;
+        firstTryKnown++;
         if (event.firstTry === true) firstTryLanded++;
       }
       if (event.kind === 'attempt.failed') {
@@ -157,7 +161,7 @@ export function buildTelemetry(stateDir: string): TelemetryReport {
   }
   const durations = phaseDurations(events);
   return {
-    totals: { attempts, landed, failed, firstTryLanded, reworkLanded: landed - firstTryLanded, firstTryRate: landed > 0 ? firstTryLanded / landed : null, parkedGoals },
+    totals: { attempts, landed, failed, firstTryLanded, reworkLanded: firstTryKnown - firstTryLanded, firstTryRate: firstTryKnown > 0 ? firstTryLanded / firstTryKnown : null, ...(firstTryKnown < landed ? { firstTryKnown } : {}), parkedGoals },
     frictionPatterns: [...patterns.entries()]
       .map(([signature, entry]) => ({ signature, category: entry.category, count: entry.count, goals: [...entry.goals].sort(), latestAttempt: entry.latest?.attempt ?? null }))
       .sort((a, b) => b.count - a.count || (a.signature < b.signature ? -1 : 1)).slice(0, maxPatterns),
@@ -171,7 +175,7 @@ export function formatTelemetry(report: TelemetryReport): string {
   const lines = [
     'Telemetry',
     `Attempts: ${totals.attempts}  landed: ${totals.landed}  failed: ${totals.failed}  parked goals: ${totals.parkedGoals}`,
-    `First-try landed: ${totals.firstTryLanded}  rework landed: ${totals.reworkLanded}  first-try rate: ${rate}`,
+    `First-try landed: ${totals.firstTryLanded}  rework landed: ${totals.reworkLanded}  first-try rate: ${rate}${totals.firstTryKnown === undefined ? '' : ` (${totals.firstTryLanded} of ${totals.firstTryKnown} known; ${totals.landed - totals.firstTryKnown} landed unknown)`}`,
     '', 'Friction patterns:',
   ];
   if (report.frictionPatterns.length === 0) lines.push('  none');
