@@ -168,7 +168,7 @@ function checkScenario(root: string): void {
   writeFileSync(join(stateDir, stateFiles.proposals), JSON.stringify([{ id: 'planner-idea', title: 'New idea', reason: 'needs-human' }]));
   for (const [directory, id] of [[stateFiles.retryRequests, 'retried-goal'], [stateFiles.dismissed, 'dismissed-goal'], [stateFiles.escalations, 'escalated-goal']]) {
     mkdirSync(join(stateDir, directory), { recursive: true });
-    writeFileSync(join(stateDir, directory, `${id}.json`), JSON.stringify({ goalId: id }));
+    writeFileSync(join(stateDir, directory, `${id}.json`), JSON.stringify(directory === stateFiles.retryRequests ? { goalId: id, requestedAt: '2026-01-02T00:00:00Z', resetBudget: true } : { goalId: id }));
   }
   writeFileSync(join(stateDir, stateFiles.paused), JSON.stringify({ pausedAt: '2026-01-02T00:00:00Z', reason: 'holiday' }));
   writeFileSync(join(stateDir, stateFiles.providerHealth), JSON.stringify({ providers: {

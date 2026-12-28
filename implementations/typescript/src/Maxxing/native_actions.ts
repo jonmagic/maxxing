@@ -91,15 +91,19 @@ export function drainEngine(stateDir: string, reason?: string, options: Clock = 
   return record;
 }
 
+function canRetryOnce(stateDir: string, goalId: string): boolean {
+  const escalation = readJsonFile(goalFile(stateDir, stateFiles.escalations, goalId));
+  const failures = readJsonFile(join(stateDir, stateFiles.failures));
+  return isRecord(escalation) && escalation.goalId === goalId && isRecord(failures) && Object.hasOwn(failures, goalId) &&
+    !readJsonFile(goalFile(stateDir, stateFiles.dismissed, goalId));
+}
+
 export function requestGoalRetry(stateDir: string, goalId: string, guidance?: string, options: Clock & { once?: boolean } = {}): RetryRequest {
   requireDirectory(stateDir);
   assertGoalId(goalId);
   const text = bounded(guidance, maxGuidanceBytes);
   if (options.once) {
-    const escalation = readJsonFile(goalFile(stateDir, stateFiles.escalations, goalId));
-    const failures = readJsonFile(join(stateDir, stateFiles.failures));
-    if (!isRecord(escalation) || escalation.goalId !== goalId || !isRecord(failures) || !Object.hasOwn(failures, goalId) ||
-        readJsonFile(goalFile(stateDir, stateFiles.dismissed, goalId)) ||
+    if (!canRetryOnce(stateDir, goalId) ||
         readJsonFile(goalFile(stateDir, stateFiles.retryRequests, goalId))) {
       throw new Error('A single retry requires an escalated goal without a dismissal or pending retry');
     }
@@ -193,9 +197,11 @@ export function readRejectionFeedback(stateDir: string, goalId: string): Rejecti
   return entries;
 }
 
-export function parseRetryRequest(value: unknown, goalId: string): RetryRequest {
+export function parseRetryRequest(value: unknown, goalId: string, stateDir?: string): RetryRequest {
   if (!isRecord(value) || value.goalId !== goalId || typeof value.requestedAt !== 'string' || typeof value.resetBudget !== 'boolean' ||
     (value.guidance !== undefined && typeof value.guidance !== 'string')) throw new Error('invalid retry request');
+  // A one-shot request is valid only while its matching escalation still exists.
+  if (!value.resetBudget && stateDir !== undefined && !canRetryOnce(stateDir, goalId)) throw new Error('invalid retry request');
   return Object.freeze({ goalId, requestedAt: value.requestedAt, ...(typeof value.guidance === 'string' ? { guidance: sanitizeText(value.guidance, maxGuidanceBytes) } : {}), resetBudget: value.resetBudget });
 }
 
@@ -289,14 +295,14 @@ export function consumePendingActions(stateDir: string, options: Clock & Readonl
     if (options.retryGoal !== undefined && options.retryGoal !== goalId) {
       try {
         const value = readJsonFile(path);
-        if (value !== undefined) retries.push(parseRetryRequest(value, goalId));
+        if (value !== undefined) retries.push(parseRetryRequest(value, goalId, stateDir));
       } catch (error) { note(path, error); }
       continue;
     }
     const claimed = claim(path);
     if (!claimed) continue;
     try {
-      retries.push(parseRetryRequest(readJsonFile(claimed), goalId));
+      retries.push(parseRetryRequest(readJsonFile(claimed), goalId, stateDir));
       removeFile(claimed);
     } catch (error) {
       restore(claimed, path);

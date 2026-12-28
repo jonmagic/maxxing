@@ -10,6 +10,7 @@ import { NativeInferenceError } from './native_inference.ts';
 import { parseFailures, recordFailure, repositoryLoopState, runLoop } from './native_loop.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
 import { readEvents } from './native_operator_state.ts';
+import { runLandingHandoff } from './native_target_loop.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
 
@@ -506,4 +507,68 @@ export async function validateLoopFailuresFixture(): Promise<void> {
       writeState() { assert.fail('Wrote state after damaged failure state'); },
     }), /Invalid failures\.json/);
   }
+  await validateHandoffs();
+}
+
+async function validateHandoffs(): Promise<void> {
+  const contractHash = 'd'.repeat(64);
+  const tip = 'e'.repeat(40);
+  const checks = [['./verify']];
+  const rules = [{ goal: 'first', contractHash, checks }];
+  const landing = { goal: 'first', contractHash, tip };
+  const run = (store: Map<string, unknown>, extra: Partial<Parameters<typeof runLandingHandoff>[0]> = {}, calls: string[] = []) =>
+    runLandingHandoff({
+      rules, landing, current: async () => true, read: async key => store.get(key),
+      write: async (key, value) => { calls.push('write'); store.set(key, JSON.parse(JSON.stringify(value))); },
+      validate: async () => { calls.push('validate'); return true; }, ...extra,
+    });
+  assert.equal(await run(new Map(), { landing: { ...landing, goal: 'other' } }), 'skip');
+  assert.equal(await run(new Map(), { landing: { ...landing, contractHash: 'f'.repeat(64) } }), 'blocked');
+  const store = new Map<string, unknown>();
+  const calls: string[] = [];
+  assert.equal(await run(store, {}, calls), 'passed');
+  assert.deepEqual(calls, ['validate', 'write']);
+  assert.doesNotMatch(JSON.stringify([...store]), /verify/);
+  assert.equal(await run(store, { validate: () => assert.fail('Replay reran validation') }), 'passed');
+  const [[key, receipt]] = [...store] as [[string, Record<string, unknown>]];
+  for (const bad of [{ ...receipt, tip: 'a'.repeat(40) }, { ...receipt, outcome: 'started' }, { ...receipt, extra: 1 }, null, 'x']) {
+    assert.equal(await run(new Map([[key, bad]]), { validate: () => assert.fail('Trusted a bad receipt') }), 'blocked');
+  }
+  const failed = new Map<string, unknown>();
+  assert.equal(await run(failed, { validate: () => false }), 'failed');
+  assert.equal(await run(failed, { validate: () => assert.fail('Replay reran validation') }), 'failed');
+  let reads = 0;
+  const stale = new Map<string, unknown>();
+  assert.equal(await run(stale, { current: () => ++reads < 2 }), 'blocked');
+  assert.equal(stale.size, 0);
+  assert.equal(await run(stale, { current: () => false, validate: () => assert.fail('Ran while held') }), 'blocked');
+  const interrupted = new Map<string, unknown>();
+  await assert.rejects(run(interrupted, { validate() { throw new Error('interrupted'); } }), /interrupted/);
+  assert.equal(interrupted.size, 0);
+
+  // Ordering: the dependent is dispatched only after verification, including after restart.
+  const attempt = async (validate: () => boolean, receipts: Map<string, unknown>, landed: Set<string>, dispatched: string[]) => {
+    const order: string[] = [];
+    await runLoop([goal('first'), goal('second', 'first')], {
+      async readLanded() {
+        if (landed.has('first') && await run(receipts, { validate: () => { order.push('validate'); return validate(); } }) !== 'passed') {
+          throw new Error('handoff stopped');
+        }
+        return new Set(landed);
+      },
+      runGoal(id) { order.push(`run:${id}`); dispatched.push(id); landed.add(id); },
+      reportFailure(_id, error) { throw error; },
+    });
+    return order;
+  };
+  const receipts = new Map<string, unknown>();
+  const landed = new Set<string>();
+  const dispatched: string[] = [];
+  assert.deepEqual(await attempt(() => true, receipts, landed, dispatched), ['run:first', 'validate', 'run:second']);
+  assert.deepEqual(dispatched, ['first', 'second']);
+  assert.deepEqual(await attempt(() => assert.fail('Restart reran validation'), receipts, landed, []), []);
+  const bad = new Map<string, unknown>();
+  const gated: string[] = [];
+  await assert.rejects(attempt(() => false, bad, new Set(), gated), /handoff stopped/);
+  assert.deepEqual(gated, ['first']);
 }

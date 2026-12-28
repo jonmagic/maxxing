@@ -1,6 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { isCounted, type FailureCategory } from './native_failures.ts';
 import { goalHash, targetGoalHash } from './native_contracts.ts';
 import { boundInferenceUsage } from './native_events.ts';
 import { landedGoalIds, readLandings } from './native_landings.ts';
@@ -11,6 +12,8 @@ import {
   isCommitId, isGoalId, isRecord, parseEventLines, pendingApprovals, readEvents, readJsonFile, stateFiles,
 } from './native_operator_state.ts';
 import type { EventRecord, PendingApproval } from './native_operator_state.ts';
+
+import { parseApprovalRecord, parseRetryRequest, readDrain, readPause } from './native_actions.ts';
 
 export { readEvents } from './native_operator_state.ts';
 
@@ -188,7 +191,7 @@ export function parseProviderHealth(value: unknown, now: Date): ProviderStatus[]
 
 export type GoalState = 'landed' | 'dismissed' | 'awaiting-approval' | 'escalated' | 'running' | 'parked' | 'blocked' | 'ready';
 export type NeedsYouKind = 'approval' | 'escalated' | 'needs-human' | 'parked' | 'invalid-goal' | 'stale-attempt' | 'paused';
-export type NeedsYouItem = Readonly<{ kind: NeedsYouKind; goalId?: string; summary: string; command: string }>;
+export type NeedsYouItem = Readonly<{ kind: NeedsYouKind; goalId?: string; summary: string; command: string; retryResetsFailures?: true; countedFailures?: number; gitTimeout?: true; workspaceObservation?: string }>;
 
 const operatorCommands = Object.freeze({
   approve: (goalId: string, attemptId: string, commit: string) => `maxxing approve STATE ${goalId} --attempt ${attemptId} --commit ${commit}`,
@@ -227,11 +230,45 @@ export function summarizeInferenceUsage(events: readonly EventRecord[]): Inferen
     tokens: Object.freeze({ input, cachedInput, output, reasoning }) });
 }
 
+export type LastProviderFailure = Readonly<{
+  goalId: string;
+  category: 'provider-outage' | 'network' | 'rate-limit';
+  phase: 'building' | 'reviewing' | 'unknown';
+}>;
+
+const providerFailureCategories: ReadonlySet<string> = new Set(['provider-outage', 'network', 'rate-limit']);
+const attemptPhases: Readonly<Record<string, 'building' | 'reviewing'>> = {
+  'Attempt phase: building': 'building',
+  'Attempt phase: reviewing': 'reviewing',
+};
+
+// Historical only: the last terminal attempt event decides, and the phase is the latest one recorded for that attempt.
+export function lastProviderFailure(events: readonly EventRecord[]): LastProviderFailure | undefined {
+  let index = events.length - 1;
+  while (index >= 0 && events[index].kind !== 'attempt.failed' && events[index].kind !== 'attempt.succeeded') index--;
+  if (index < 0) return undefined;
+  const failure = events[index];
+  const { goalId, attemptId, category } = failure;
+  if (failure.kind !== 'attempt.failed' || !goalId || !attemptId || !category || !providerFailureCategories.has(category)) return undefined;
+  let phase: LastProviderFailure['phase'] = 'unknown';
+  for (let i = index - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.kind === 'attempt.failed' || event.kind === 'attempt.succeeded') break;
+    if (event.goalId !== goalId || event.attemptId !== attemptId) continue;
+    if (event.kind === 'attempt.started') break;
+    if (event.kind === 'attempt.phase') {
+      phase = Object.hasOwn(attemptPhases, event.summary) ? attemptPhases[event.summary] : 'unknown';
+      break;
+    }
+  }
+  return Object.freeze({ goalId, category: category as LastProviderFailure['category'], phase });
+}
+
 export type OperatorStatus = Readonly<{
   version: 1;
   generatedAt: string;
-  git: Readonly<{ branch?: string; tip?: string; error?: string }>;
-  landed: Readonly<{ count: number; firstTry: number; firstTryRate: number | null }>;
+  git: Readonly<{ branch?: string; tip?: string; error?: string; rollbackTargets?: number }>;
+  landed: Readonly<{ count: number; firstTry: number; firstTryRate: number | null; firstTryKnown?: number }>;
   inferenceUsage: InferenceUsageSummary;
   active?: ActiveAttempt;
   goals: Readonly<{
@@ -239,8 +276,10 @@ export type OperatorStatus = Readonly<{
     escalated: number; dismissed: number; awaitingApproval: number; needsHuman: number; invalid: number;
   }>;
   goalStates: Readonly<Record<string, GoalState>>;
+  readyFailures?: Readonly<Record<string, number>>;
   engine: Readonly<{ paused: boolean; pausedAt?: string; pauseReason?: string; draining: boolean }>;
   providers: readonly ProviderStatus[];
+  lastProviderFailure?: LastProviderFailure;
   needsYou: readonly NeedsYouItem[];
   needsYouOverflow: number;
   warnings: readonly string[];
@@ -258,19 +297,51 @@ export type OperatorStatusInput = Readonly<{
   needsYouLimit?: number;
 }>;
 
-function listGoalFiles(directory: string, suffix: string): Set<string> {
+function listGoalFiles(directory: string, suffix: string, warnings: string[], warning: string): Set<string> {
   try {
+    const info = lstatSync(directory, { throwIfNoEntry: false });
+    if (!info) return new Set();
+    if (!info.isDirectory()) throw new Error('not a directory');
     return new Set(readdirSync(directory).filter(name => name.endsWith(suffix)).map(name => name.slice(0, -suffix.length)).filter(isGoalId));
   } catch {
+    warnings.push(warning);
     return new Set();
   }
+}
+
+// Read-only: only well-formed requests count, and warnings never carry file contents, paths or error text.
+function validRetryIds(stateDir: string, warnings: string[]): Set<string> {
+  const directory = join(stateDir, stateFiles.retryRequests);
+  const valid = new Set<string>();
+  let names: string[];
+  try {
+    const info = lstatSync(directory, { throwIfNoEntry: false });
+    if (!info) return valid;
+    if (!info.isDirectory()) throw new Error('not a directory');
+    names = readdirSync(directory);
+  } catch {
+    warnings.push('Invalid retry directory');
+    return valid;
+  }
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const id = name.slice(0, -'.json'.length);
+    if (!isGoalId(id)) continue;
+    try {
+      parseRetryRequest(readJsonFile(join(directory, name)), id, stateDir);
+      valid.add(id);
+    } catch {
+      warnings.push(`Invalid retry request for ${id}`);
+    }
+  }
+  return valid;
 }
 
 function safeRead<T>(warnings: string[], label: string, read: () => T, fallback: T): T {
   try {
     return read();
-  } catch (error) {
-    warnings.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
+  } catch {
+    warnings.push(`Invalid ${label}`);
     return fallback;
   }
 }
@@ -284,10 +355,28 @@ function readFailureCounts(value: unknown): Map<string, Readonly<{ count: number
   return failures;
 }
 
-function needsHumanProposals(value: unknown): Readonly<{ id: string; title: string }>[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap(entry => isRecord(entry) && entry.reason === 'needs-human' && typeof entry.id === 'string'
-    ? [{ id: entry.id, title: typeof entry.title === 'string' ? entry.title : entry.id }] : []);
+function needsHumanProposals(value: unknown, warnings: string[]): Readonly<{ id: string; title: string }>[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    warnings.push('Invalid proposals.json');
+    return [];
+  }
+  let invalid = false;
+  const result: { id: string; title: string }[] = [];
+  for (const entry of value) {
+    if (!isRecord(entry)) {
+      invalid = true;
+      continue;
+    }
+    if (entry.reason !== 'needs-human') continue;
+    if (!isGoalId(entry.id)) {
+      invalid = true;
+      continue;
+    }
+    result.push({ id: entry.id, title: typeof entry.title === 'string' ? entry.title : entry.id });
+  }
+  if (invalid) warnings.push('Invalid proposals.json');
+  return result;
 }
 
 // The default park threshold matches the existing engine, which parks a goal after two failed attempts.
@@ -318,18 +407,80 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   if (history.error) warnings.push(history.error);
   if (history.truncated) warnings.push('landing history was truncated; older landings are not counted');
   const events = safeRead(warnings, 'events.jsonl', () => readEvents(stateDir), []);
-  const active = safeRead(warnings, 'active-attempt.json',
-    () => parseActiveAttempt(readJsonFile(join(stateDir, stateFiles.activeAttempt)), input.isAlive ?? processAlive), undefined);
-  const paused = safeRead(warnings, 'paused.json', () => readJsonFile(join(stateDir, stateFiles.paused)), { pausedAt: 'unknown' });
-  const draining = safeRead(warnings, 'drain.json', () => readJsonFile(join(stateDir, stateFiles.drain)) !== undefined, false);
-  const providers = safeRead(warnings, 'provider-health.json', () => parseProviderHealth(readJsonFile(join(stateDir, stateFiles.providerHealth)), now), []);
-  const failures = safeRead(warnings, 'failures.json', () => readFailureCounts(readJsonFile(join(stateDir, stateFiles.failures))), new Map());
-  const proposals = safeRead(warnings, 'proposals.json', () => needsHumanProposals(readJsonFile(join(stateDir, stateFiles.proposals))), []);
-  const retries = listGoalFiles(join(stateDir, stateFiles.retryRequests), '.json');
-  const dismissed = listGoalFiles(join(stateDir, stateFiles.dismissed), '.json');
-  const escalated = listGoalFiles(join(stateDir, stateFiles.escalations), '.json');
-  const decisions = listGoalFiles(join(stateDir, stateFiles.approvals), '.json');
+  let active: ActiveAttempt | undefined;
+  try {
+    const heartbeat = readJsonFile(join(stateDir, stateFiles.activeAttempt));
+    if (heartbeat !== undefined) {
+      active = parseActiveAttempt(heartbeat, input.isAlive ?? processAlive);
+      if (active === undefined) warnings.push('active-attempt.json: invalid heartbeat');
+    }
+  } catch {
+    active = undefined;
+    warnings.push('active-attempt.json: invalid heartbeat');
+  }
+  const paused = (() => {
+    try {
+      return readPause(stateDir);
+    } catch {
+      warnings.push('Invalid paused.json');
+      return { pausedAt: 'unknown' };
+    }
+  })();
+  const draining = (() => {
+    try {
+      return readDrain(stateDir) !== undefined;
+    } catch {
+      warnings.push('Invalid drain.json');
+      return true;
+    }
+  })();
+  let providers: ProviderStatus[] = [];
+  try {
+    const healthRoot = readJsonFile(join(stateDir, stateFiles.providerHealth));
+    if (healthRoot !== undefined) {
+      providers = parseProviderHealth(healthRoot, now);
+      if (!isRecord(healthRoot) || !isRecord(healthRoot.providers) || providers.length < Object.keys(healthRoot.providers).length) {
+        warnings.push('Invalid provider-health.json');
+      }
+    }
+  } catch {
+    warnings.push('Invalid provider-health.json');
+  }
+  let failures = new Map<string, Readonly<{ count: number; reason: string }>>();
+  try {
+    const failureRoot = readJsonFile(join(stateDir, stateFiles.failures));
+    if (failureRoot !== undefined) {
+      if (isRecord(failureRoot)) {
+        failures = readFailureCounts(failureRoot);
+        if (failures.size < Object.keys(failureRoot).length) warnings.push('Invalid failures.json');
+      } else warnings.push('Invalid failures.json');
+    }
+  } catch {
+    warnings.push('Invalid failures.json');
+  }
+  const proposals = safeRead(warnings, 'proposals.json', () => needsHumanProposals(readJsonFile(join(stateDir, stateFiles.proposals)), warnings), []);
+  const retries = validRetryIds(stateDir, warnings);
+  const dismissed = listGoalFiles(join(stateDir, stateFiles.dismissed), '.json', warnings, 'Invalid dismissed directory');
+  const escalated = listGoalFiles(join(stateDir, stateFiles.escalations), '.json', warnings, 'Invalid escalations directory');
   const approvals = pendingApprovals(events);
+  const approvalsDirectory = join(stateDir, stateFiles.approvals);
+  const decisions = new Set<string>();
+  let approvalsReadable = true;
+  try {
+    const info = lstatSync(approvalsDirectory, { throwIfNoEntry: false });
+    if (info) {
+      if (!info.isDirectory()) throw new Error('not a directory');
+      const suffix = '.json';
+      for (const name of readdirSync(approvalsDirectory)) {
+        if (!name.endsWith(suffix)) continue;
+        const id = name.slice(0, -suffix.length);
+        if (isGoalId(id)) decisions.add(id);
+      }
+    }
+  } catch {
+    approvalsReadable = false;
+    warnings.push('Invalid approvals directory');
+  }
 
   const goals = goalSet.goals;
   const landedIds = landedGoalIds(history.landings, goals);
@@ -347,9 +498,27 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
               : parked ? 'parked'
                 : blocked ? 'blocked' : 'ready';
   }
+  const readyFailures: Record<string, number> = {};
+  for (const [id, state] of Object.entries(states)) {
+    const counted = failures.get(id)?.count;
+    if (state === 'ready' && counted !== undefined && Number.isSafeInteger(counted) && counted > 0) readyFailures[id] = counted;
+  }
   const count = (state: GoalState): number => Object.values(states).filter(value => value === state).length;
-  const awaiting = [...approvals.values()].filter(approval => !decisions.has(approval.goalId) &&
-    states[approval.goalId] !== 'landed' && states[approval.goalId] !== 'dismissed');
+  const open = [...approvals.values()].filter(approval => states[approval.goalId] !== 'landed' && states[approval.goalId] !== 'dismissed');
+  if (approvalsReadable) {
+    for (const approval of open) {
+      if (!decisions.has(approval.goalId)) continue;
+      try {
+        const record = parseApprovalRecord(readJsonFile(join(approvalsDirectory, `${approval.goalId}.json`)), approval.goalId);
+        if (record.expectedAttemptId !== approval.attemptId || record.expectedCommit !== approval.commit) {
+          warnings.push(`Stale approval decision for ${approval.goalId}`);
+        }
+      } catch {
+        warnings.push(`Invalid approval decision for ${approval.goalId}`);
+      }
+    }
+  }
+  const awaiting = approvalsReadable ? open.filter(approval => !decisions.has(approval.goalId)) : [];
   const humanProposals = proposals.filter(proposal => !known.has(proposal.id) && !dismissed.has(proposal.id));
   const tally = {
     total: goals.length, landed: count('landed'), ready: count('ready'), blocked: count('blocked'), running: count('running'),
@@ -360,15 +529,18 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   const items = needsYouItems({ awaiting, goals, states, failures, humanProposals, invalid: goalSet.invalid, active, paused, events });
   const limit = input.needsYouLimit ?? 5;
   const first = firstTryCounts(history.landings, events);
+  const rollbackTargets = new Set(history.rolledBack).size;
+  const providerFailure = lastProviderFailure(events);
   return Object.freeze({
     version: 1,
     generatedAt: now.toISOString(),
-    git: Object.freeze({ ...(history.branch ? { branch: history.branch } : {}), ...(history.tip ? { tip: history.tip } : {}), ...(history.error ? { error: history.error } : {}) }),
-    landed: Object.freeze({ count: first.count, firstTry: first.firstTry, firstTryRate: first.known ? Math.round(1000 * first.firstTry / first.known) / 10 : null }),
+    git: Object.freeze({ ...(history.branch ? { branch: history.branch } : {}), ...(history.tip ? { tip: history.tip } : {}), ...(history.error ? { error: history.error } : {}), ...(rollbackTargets > 0 ? { rollbackTargets } : {}) }),
+    landed: Object.freeze({ count: first.count, firstTry: first.firstTry, firstTryRate: first.known ? Math.round(1000 * first.firstTry / first.known) / 10 : null, ...(first.known > 0 && first.known < first.count ? { firstTryKnown: first.known } : {}) }),
     inferenceUsage: summarizeInferenceUsage(events),
     ...(active ? { active } : {}),
     goals: Object.freeze({ ...tally, queued: tally.ready + tally.blocked + tally.running + tally.parked }),
     goalStates: Object.freeze(states),
+    ...(Object.keys(readyFailures).length ? { readyFailures: Object.freeze(readyFailures) } : {}),
     engine: Object.freeze({
       paused: paused !== undefined,
       ...(isRecord(paused) && typeof paused.pausedAt === 'string' ? { pausedAt: paused.pausedAt } : {}),
@@ -376,6 +548,7 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
       draining,
     }),
     providers: Object.freeze(providers),
+    ...(providerFailure ? { lastProviderFailure: providerFailure } : {}),
     needsYou: Object.freeze(items.slice(0, limit)),
     needsYouOverflow: Math.max(0, items.length - limit),
     warnings: Object.freeze(warnings),
@@ -394,6 +567,27 @@ type NeedsYouInput = Readonly<{
   events: readonly EventRecord[];
 }>;
 
+function countedFailures(input: NeedsYouInput, goalId: string): Readonly<{ countedFailures?: number }> {
+  const count = input.failures.get(goalId)?.count;
+  return count !== undefined && Number.isSafeInteger(count) && count > 0 ? { countedFailures: count } : {};
+}
+
+const gitTimeoutReason = /^Native Git: git (?:interpret-trailers|cat-file|config|diff-tree) failed \(timeout\/null\/SIGKILL; [0-9]+ stdout bytes, [0-9]+ stderr bytes\)$/;
+
+function gitTimeout(input: NeedsYouInput, goalId: string): Readonly<{ gitTimeout?: true }> {
+  const failure = input.failures.get(goalId);
+  if (!failure || !Number.isSafeInteger(failure.count) || failure.count <= 0) return {};
+  return typeof failure.reason === 'string' && gitTimeoutReason.test(failure.reason) && !failure.reason.includes('\n') ? { gitTimeout: true } : {};
+}
+
+function workspaceObservation(input: NeedsYouInput, goalId: string): Readonly<{ workspaceObservation?: string }> {
+  const failure = input.failures.get(goalId);
+  if (!failure || !Number.isSafeInteger(failure.count) || failure.count <= 0 || typeof failure.reason !== 'string') return {};
+  const match = /^Workspace progress observation failed(?: \(git (rev-parse|status|diff): (exit|signal|timeout|output_limit)\))?$/.exec(failure.reason);
+  if (!match) return {};
+  return { workspaceObservation: match[1] ? `${match[1]}: ${match[2]}` : 'unknown' };
+}
+
 // Ordered by what unblocks the most work soonest: reviews first, then stuck goals, then housekeeping.
 function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
   const items: NeedsYouItem[] = [];
@@ -402,16 +596,19 @@ function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
       command: operatorCommands.approve(approval.goalId, approval.attemptId, approval.commit) });
   }
   const byPriority = [...input.goals].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
-  const lastEscalation = new Map(input.events.filter(event => event.kind === 'goal.escalated' && event.goalId).map(event => [event.goalId, event.summary]));
+  const lastEscalation = new Map(input.events.filter(event => event.kind === 'goal.escalated' && event.goalId).map(event => [event.goalId,
+    typeof event.category === 'string' && isCounted(event.category as FailureCategory) ? `${event.summary} (${event.category})` : event.summary]));
   for (const goal of byPriority.filter(goal => input.states[goal.id] === 'escalated')) {
-    items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id) });
+    items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id), retryResetsFailures: true, ...countedFailures(input, goal.id), ...gitTimeout(input, goal.id), ...workspaceObservation(input, goal.id) });
   }
   for (const proposal of input.humanProposals) {
     items.push({ kind: 'needs-human', goalId: proposal.id, summary: `Planner proposal needs review: ${proposal.title}`, command: operatorCommands.dismiss(proposal.id) });
   }
   for (const goal of byPriority.filter(goal => input.states[goal.id] === 'parked')) {
     const reason = input.failures.get(goal.id)?.reason;
-    items.push({ kind: 'parked', goalId: goal.id, summary: `${goal.id} parked${reason ? `: ${reason.split('\n')[0].slice(0, 160)}` : ''}`, command: operatorCommands.retry(goal.id) });
+    const preview = reason ? reason.split('\n')[0].slice(0, 160) : '';
+    const unsafe = /[\u0000-\u001F\u007F-\u009F\u061C\u200E\u200F\u2028-\u202E\u2066-\u2069]/.test(preview);
+    items.push({ kind: 'parked', goalId: goal.id, summary: `${goal.id} parked${reason && !unsafe ? `: ${preview}` : ''}`, command: operatorCommands.retry(goal.id), retryResetsFailures: true, ...countedFailures(input, goal.id) });
   }
   for (const entry of input.invalid) {
     items.push({ kind: 'invalid-goal', goalId: entry.id, summary: `Fix ${entry.file}: ${entry.error}`, command: operatorCommands.edit(entry.file) });
@@ -432,12 +629,14 @@ function plural(count: number, word: string): string {
 
 export function formatOperatorStatus(status: OperatorStatus): string {
   const lines: string[] = [];
-  const rate = status.landed.firstTryRate === null ? '' : ` (${status.landed.firstTryRate}% first-try)`;
+  const rate = status.landed.firstTryRate === null ? '' : ` (${status.landed.firstTryRate}% first-try${status.landed.firstTryKnown === undefined ? '' : `, ${status.landed.firstTry} of ${status.landed.firstTryKnown} known`})`;
   const goals = status.goals;
   lines.push(`Landed ${status.landed.count}${rate}. Running ${goals.running}, ready ${goals.ready}, blocked ${goals.blocked}, ` +
     `parked ${goals.parked}, needs you ${status.needsYou.length + status.needsYouOverflow}.`);
+  if (goals.total > 0) lines.push(`Current goals · ${goals.landed} of ${goals.total} landed, ${goals.escalated} escalated.`);
   const branch = status.git.branch ?? 'detached';
   lines.push(status.git.tip ? `Target: ${branch} at ${status.git.tip.slice(0, 12)}` : `Target: ${status.git.error ?? 'unknown'}`);
+  if (status.git.rollbackTargets) lines.push(`Rollback targets in scanned history: ${status.git.rollbackTargets}`);
   const engine = status.engine.draining ? 'draining'
     : status.engine.paused ? `paused${status.engine.pauseReason ? ` (${status.engine.pauseReason})` : ''}`
       : status.active?.state === 'running' ? 'active'
@@ -454,9 +653,26 @@ export function formatOperatorStatus(status: OperatorStatus): string {
     lines.push(`Provider: ${provider.name} ${provider.status}${provider.backingOff && provider.backoffUntil ? ` until ${provider.backoffUntil}` : ''}` +
       `${provider.lastCategory ? ` (${provider.lastCategory})` : ''}`);
   }
+  if (status.lastProviderFailure) {
+    const failure = status.lastProviderFailure;
+    lines.push(`Last provider failure: ${failure.goalId} ${failure.category} during ${failure.phase}`);
+  }
+  if (status.readyFailures) {
+    const entries = Object.entries(status.readyFailures).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    if (entries.length) lines.push(`Ready with counted failures: ${entries.map(([id, count]) => `${id}=${count}`).join(', ')}`);
+  }
   if (status.needsYou.length) {
     lines.push('', 'Needs you:');
-    for (const item of status.needsYou) lines.push(`  - ${item.summary}`, `    ${item.command}`);
+    for (const item of status.needsYou) {
+      if (item.gitTimeout) lines.push(`  Failure ledger for ${item.goalId} reports a Git timeout.`);
+      if (item.workspaceObservation !== undefined && item.countedFailures !== undefined) {
+        lines.push(`  Workspace observation failed for ${item.goalId}${item.workspaceObservation === 'unknown' ? '' : ` (git ${item.workspaceObservation})`}.`);
+      }
+      if (item.countedFailures !== undefined) lines.push(`  Counted failures for ${item.goalId}: ${item.countedFailures}`);
+      lines.push(`  - ${item.summary}`);
+      if (item.retryResetsFailures) lines.push("    Retry requests a reset of this goal's failure count.");
+      lines.push(`    ${item.command}`);
+    }
     if (status.needsYouOverflow) lines.push(`  ...and ${plural(status.needsYouOverflow, 'more')}. Use --json to list them all.`);
   }
   if (status.warnings.length) {
