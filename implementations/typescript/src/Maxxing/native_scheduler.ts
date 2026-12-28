@@ -67,7 +67,36 @@ export function nextAction(snapshot: Snapshot): Action {
     }
   }
 
+  if (snapshot.tasks.some(task => task.state === 'running') || hasKnownProgress(tasksById)) {
+    return { kind: 'wait', reason: 'in-flight', wakeOn: 'task-progress' };
+  }
+
   return { kind: 'wait', reason: 'idle', wakeOn: 'new-goal' };
+}
+
+// True when an unfinished task can still unblock using only already-known tasks.
+function hasKnownProgress(tasksById: ReadonlyMap<string, Task>): boolean {
+  const memo = new Map<string, boolean>();
+  const resolvable = (id: string, visiting: Set<string>): boolean => {
+    const task = tasksById.get(id);
+    if (!task) return false;
+    if (task.state === 'landed' || task.state === 'running') return true;
+    if (task.state === 'parked') return false;
+    const known = memo.get(id);
+    if (known !== undefined) return known;
+    if (visiting.has(id)) return false;
+    visiting.add(id);
+    const result = task.dependsOn.every(dep => resolvable(dep, visiting));
+    visiting.delete(id);
+    memo.set(id, result);
+    return result;
+  };
+  for (const task of tasksById.values()) {
+    if ((task.state === 'waiting' || task.state === 'ready') && resolvable(task.id, new Set())) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function reconcile(tasks: readonly Task[], landedIds: ReadonlySet<string>): Task[] {

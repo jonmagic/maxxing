@@ -23,6 +23,7 @@ export function validateSchedulerFixture(): void {
   const parked = task('parked', 'parked');
   const running = task('running', 'running');
   const idle: Action = { kind: 'wait', reason: 'idle', wakeOn: 'new-goal' };
+  const inFlight: Action = { kind: 'wait', reason: 'in-flight', wakeOn: 'task-progress' };
   const plan: Action = { kind: 'plan' };
   const noSlot: Action = { kind: 'wait', reason: 'no-slot', wakeOn: 'slot-released' };
   const cases: [string, Snapshot, Action][] = [
@@ -48,11 +49,23 @@ export function validateSchedulerFixture(): void {
     ['a blocked ready task prevents planning',
       { ...base, tasks: [task('blocked', 'ready', 'unknown')] }, idle],
     ['a running task prevents planning even with a free slot',
-      { ...base, running: 1, tasks: [running] }, idle],
+      { ...base, running: 1, tasks: [running] }, inFlight],
     ['waiting on a dependency that can still land prevents planning', { ...base, tasks: [
       task('dependent', 'waiting', 'pending'), task('pending', 'waiting', 'unblocked'),
       task('unblocked', 'waiting', 'landed'), landed,
-    ] }, idle],
+    ] }, inFlight],
+    ['a waiting chain on a running task waits for progress', { ...base, running: 1, tasks: [
+      task('dependent', 'waiting', 'running'), running,
+    ] }, inFlight],
+    ['a running task alongside a parked blocker still waits for progress',
+      { ...base, running: 1, tasks: [running, task('stuck', 'waiting', 'parked'), parked] }, inFlight],
+    ['parked or unknown blockers without running work need new goals',
+      { ...base, plannerAllowed: false, tasks: [
+        task('a', 'waiting', 'parked'), task('b', 'ready', 'unknown'), parked,
+      ] }, idle],
+    ['waiting cycles without planning need new goals',
+      { ...base, plannerAllowed: false, tasks: [task('a', 'waiting', 'b'), task('b', 'waiting', 'a')] },
+      idle],
     ['waiting dependencies blocked by unknown or parked tasks allow planning', { ...base, tasks: [
       task('a', 'waiting', 'b'), task('b', 'waiting', 'unknown', 'landed'),
       task('c', 'waiting', 'd'), task('d', 'waiting', 'parked'), parked, landed,
