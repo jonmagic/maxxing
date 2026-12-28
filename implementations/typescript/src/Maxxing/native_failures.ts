@@ -136,12 +136,20 @@ function planningEvidence(stateDir: string, row: AttemptRecord) {
   }
   const gate = readLocalState(join(folder, 'gate.json'));
   if (!gate) return summary;
-  const results: unknown = JSON.parse(gate).results;
-  if (!Array.isArray(results)) throw new Error('Invalid gate evidence');
-  const failed = results.find(result => result.passed === false);
-  const tail = (stream: string) => sanitizeSummary(Buffer.from(stream, 'base64').toString('utf8'), 'tail');
-  return { ...summary, gate: failed ? { termination: failed.termination, exitCode: failed.exitCode,
-    stdout: tail(failed.stdout), stderr: tail(failed.stderr) } : 'passed' };
+  try {
+    const results: unknown = JSON.parse(gate).results;
+    if (!Array.isArray(results)) throw new Error('Invalid gate evidence');
+    const failed = results.find(result => result.passed === false);
+    const tail = (stream: string) => {
+      if (typeof stream !== 'string') throw new Error('Invalid gate evidence');
+      return sanitizeSummary(Buffer.from(stream, 'base64').toString('utf8'), 'tail');
+    };
+    return { ...summary, gate: failed ? { termination: typeof failed.termination === 'string' ? sanitizeSummary(failed.termination, 'tail') : undefined,
+      exitCode: typeof failed.exitCode === 'number' ? failed.exitCode : undefined,
+      stdout: tail(failed.stdout), stderr: tail(failed.stderr) } : 'passed' };
+  } catch {
+    return { ...summary, gate: 'unreadable' };
+  }
 }
 
 export type PlanningEvidence = readonly ReturnType<typeof planningEvidence>[];

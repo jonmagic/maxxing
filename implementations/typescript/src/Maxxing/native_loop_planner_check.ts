@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openEngineEvents } from './native_events.ts';
+import { openFailureHistory } from './native_failures.ts';
 import { parseQueue } from './native_contracts.ts';
 import {
   decodeSavedProposals, hasInvalidExpectedOutput, loopSnapshot, mergeRegressionChecks, readLandedTrailers, resetDismissedWindow, runLoop,
@@ -11,7 +16,34 @@ import { computeSteeringHash, parseSteeringConfig } from './native_steering.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
 
+function validateMalformedGateEvidence(): void {
+  const state = mkdtempSync(join(tmpdir(), 'maxxing-gate-evidence-'));
+  try {
+    const history = openFailureHistory(state, openEngineEvents(state));
+    const hash = 'd'.repeat(64);
+    const bodies = ['{not json', '{"results":"nope"}', '{"results":[null]}',
+      JSON.stringify({ results: [{ passed: false, stdout: 7, stderr: 'token=private-key' }] })];
+    const attempts = [...bodies.map((_, i) => String(i).repeat(32)), 'e'.repeat(32)];
+    for (const [i, attempt] of attempts.entries()) {
+      if (i < bodies.length) {
+        mkdirSync(join(state, 'evidence', attempt), { recursive: true, mode: 0o700 });
+        writeFileSync(join(state, 'evidence', attempt, 'gate.json'), bodies[i]!, { mode: 0o600 });
+      }
+      history.record('goal', hash, { attempt, outcome: 'failed', category: 'check-failed', strategy: 'direct', timestamp: new Date().toISOString() });
+      const rows = history.evidence(hash) ?? [];
+      const row = rows[rows.length - 1] as { attempt: string; gate?: unknown };
+      assert.equal(row.attempt, attempt);
+      if (i < bodies.length) assert.equal(row.gate, 'unreadable', `malformed gate ${i} degrades to fallback evidence`);
+      else assert.equal(row.gate, undefined, 'missing gate stays summary-only');
+      assert.doesNotMatch(JSON.stringify(rows), /private-key/);
+    }
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+}
+
 export async function validateLoopPlannerFixture(): Promise<void> {
+  validateMalformedGateEvidence();
   const objective = ' Refresh the guide \u00e9 ';
   const queueSettings = {
     openAiCallsPerDay: 2,
