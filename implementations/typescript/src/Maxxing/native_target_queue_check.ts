@@ -77,7 +77,8 @@ export async function validateTargetQueueFixture(): Promise<void> {
   for (const [scenario, error, refusedTarget] of [
     ['land', null], ['replay', null], ['pr', /landing mode pr/],
     ['dismiss-during-preparation', { category: 'interrupted' }], ['pause-during-preparation', { category: 'interrupted' }],
-    ['gate', /Target checks/], ['reject', /Review rejected.*fixture defect/], ['health', /Target health/],
+    ['gate', /Target checks/], ['reject', /Review rejected.*fixture defect/],
+    ['duplicate-accept', /Invalid independent verdict after reviewer retry/], ['health', /Target health/],
     ['repair-check', null], ['repair-review', null],
     ['moved', /stale main/], ['stage-race', /differs from pinned base/], ['fallback', null],
     ['oversized', { message: 'Review evidence exceeds the reviewer limit' }],
@@ -102,8 +103,11 @@ export async function validateTargetQueueFixture(): Promise<void> {
     const settings = parseTargetSettings(settingsBytes);
     const manifestBytes = Buffer.from('fixture manifest');
     const goals = scenario === 'land' ? [earlier, goal, later] : scenario === 'replay' ? [goal] : [goal, later];
+    const duplicateRaw = '{"accept":false,"accept":true,"reason":"Approved"}';
     const rawReview = scenario === 'reject' ? '{"accept":false,"reason":"fixture defect"}' :
-      '{"accept":true,"reason":"fixture approval"}';
+      scenario === 'duplicate-accept' ? duplicateRaw : '{"accept":true,"reason":"fixture approval"}';
+    const reviewerPrompts: string[] = [];
+    const retryReports: string[] = [];
     let branch = base;
     let attempts = 0;
     const observed = scenario === 'land' || scenario === 'fallback';
@@ -301,6 +305,11 @@ export async function validateTargetQueueFixture(): Promise<void> {
         observe?.({ latencyMs: 9, usage: { inputTokens: 11, cachedInputTokens: 3, outputTokens: 5 } });
         if (route === copilotReviewer) {
           calls.push('reviewer');
+          reviewerPrompts.push(prompt);
+          if (scenario === 'duplicate-accept' && reviewerPrompts.length === 2) {
+            assert.equal(prompt, reviewerPrompts[0] + '\nYour previous reply was malformed. Return only the required JSON object with boolean "accept" and nonblank string "reason", with no extra members or surrounding text. Do not infer approval from the previous reply.');
+            return rawReview;
+          }
           const evidence = {
             results: settings.checks.map((args, i) => {
               const [[stdout, stdoutText, stdoutTruncated], [stderr, stderrText, stderrTruncated]] = outputs('checks', i);
@@ -342,6 +351,10 @@ export async function validateTargetQueueFixture(): Promise<void> {
           '{"edits":[{"path":"notes.txt","old":"context","new":"wrong"}]}' : proposal;
       },
       report(message) {
+        if (scenario === 'duplicate-accept') {
+          retryReports.push(message);
+          return;
+        }
         calls.push('fallback');
         assert.equal(message, 'OpenAI proposal failed contract validation; switching to a fresh Copilot attempt');
       },
@@ -413,7 +426,8 @@ export async function validateTargetQueueFixture(): Promise<void> {
     const reachedChecks = reachedCheckout && refusedTarget === undefined;
     const reachedDiff = reachedChecks && scenario !== 'gate';
     const reachedReview = reachedDiff && scenario !== 'oversized' && scenario !== 'oversized-diff';
-    const reachedHealth = reachedReview && scenario !== 'reject';
+    const reachedHealth = reachedReview && scenario !== 'reject' && scenario !== 'duplicate-accept';
+    const reviewRetried = scenario === 'duplicate-accept';
     assert.deepEqual(calls, [
       ...prefix, ...(scenario === 'land' ? ['pin', `trailers:${earlier.id}`] : []),
       'pin', `trailers:${goal.id}`, 'paths', 'blob:src/file.txt', 'blob:notes.txt', 'reserve', 'attempt-1',
@@ -428,6 +442,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
       ...(reachedChecks ? ['temp', 'checks', 'gate.json'] : []),
       ...(reachedDiff ? ['diff', 'candidate.diff'] : []),
       ...(reachedReview ? ['reviewer', 'review.json'] : []),
+      ...(reviewRetried ? ['reviewer', 'review-retry.json'] : []),
       ...(reachedHealth ? ['checkout', 'temp', 'health', 'health.json'] : []),
       ...(didLand || scenario === 'moved' ? ['commit', 'cas:main'] : []),
       ...(didLand ? ['pin', `trailers:${later.id}`] : []),
@@ -435,7 +450,7 @@ export async function validateTargetQueueFixture(): Promise<void> {
     const rejectedReceipts = scenario === 'fallback' ? ['builder-reply.txt'] :
       scenario === 'repair-check' ? ['gate.json'] :
       scenario === 'repair-review' ? ['gate.json', 'candidate.diff', 'review.json'] : [];
-    assert.equal(receipts.size, rejectedReceipts.length + Number(scenario === 'fallback') + Number(reachedChecks) + Number(reachedDiff) + Number(reachedReview) + Number(reachedHealth));
+    assert.equal(receipts.size, rejectedReceipts.length + Number(scenario === 'fallback') + Number(reachedChecks) + Number(reachedDiff) + Number(reachedReview) + Number(reviewRetried) + Number(reachedHealth));
     for (const name of rejectedReceipts) assert.ok(receipts.has(`attempt-1/${name}`));
     if (scenario === 'fallback') {
       assert.deepEqual(JSON.parse(receipt('fallback.json')),
@@ -461,6 +476,17 @@ export async function validateTargetQueueFixture(): Promise<void> {
     }
     if (reachedDiff) assert.deepEqual(receipts.get(`attempt-${attempts}/candidate.diff`), diff);
     if (reachedReview) assert.equal(receipt('review.json'), rawReview);
+    if (reviewRetried) {
+      assert.equal(receipt('review-retry.json'), duplicateRaw);
+      assert.deepEqual(receipts.get('attempt-1/review.json'), Buffer.from(duplicateRaw));
+      assert.deepEqual(receipts.get('attempt-1/review-retry.json'), Buffer.from(duplicateRaw));
+      assert.equal(attempts, 1);
+      assert.equal(reviewerPrompts.length, 2);
+      assert.equal(calls.filter(call => call.startsWith('builder:')).length, 1);
+      assert.equal(calls.filter(call => call === 'reviewer').length, 2);
+      assert.equal(retryReports.length, 1);
+      for (const forbidden of ['health', 'health.json', 'commit', 'cas:main']) assert.ok(!calls.includes(forbidden));
+    }
     if (observed) {
       const usage = { inputTokens: 11, cachedInputTokens: 3, outputTokens: 5 };
       const call = (r: { provider: string; model: string }, reason: string, fallback?: object) =>
