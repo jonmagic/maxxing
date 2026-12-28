@@ -498,7 +498,14 @@ async function validateHandoffs(): Promise<void> {
   assert.equal(await run(store, { validate: () => assert.fail('Replay reran validation') }), 'passed');
   const [[key, receipt]] = [...store] as [[string, Record<string, unknown>]];
   for (const bad of [{ ...receipt, tip: 'a'.repeat(40) }, { ...receipt, outcome: 'started' }, { ...receipt, extra: 1 }, null, 'x']) {
-    assert.equal(await run(new Map([[key, bad]]), { validate: () => assert.fail('Trusted a bad receipt') }), 'blocked');
+    const repaired = new Map<string, unknown>([[key, bad]]);
+    const repairCalls: string[] = [];
+    assert.equal(await run(repaired, {}, repairCalls), 'passed');
+    assert.deepEqual(repairCalls, ['validate', 'write']);
+    assert.deepEqual(repaired.get(key), receipt);
+    assert.equal(await run(repaired, { validate: () => assert.fail('Replay reran validation') }), 'passed');
+    assert.equal(await run(new Map([[key, bad]]), { validate: () => false }), 'failed');
+    assert.equal(await run(new Map([[key, bad]]), { current: () => false, validate: () => assert.fail('Ran while held') }), 'blocked');
   }
   const failed = new Map<string, unknown>();
   assert.equal(await run(failed, { validate: () => false }), 'failed');

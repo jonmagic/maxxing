@@ -57,7 +57,7 @@ export async function runLandingHandoff(io: Readonly<{
     const valid = typeof receipt === 'object' && receipt !== null && !Array.isArray(receipt) && Object.keys(receipt).length === 6 &&
       receipt.version === 1 && receipt.goal === landing.goal && receipt.contractHash === landing.contractHash &&
       receipt.tip === landing.tip && receipt.checks === checks && (receipt.outcome === 'passed' || receipt.outcome === 'failed');
-    return valid ? receipt.outcome as 'passed' | 'failed' : 'blocked';
+    if (valid) return receipt.outcome as 'passed' | 'failed';
   }
   const passed = await io.validate(rule.checks);
   if (typeof passed !== 'boolean' || await io.current() !== true) return 'blocked';
