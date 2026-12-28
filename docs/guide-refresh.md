@@ -62,3 +62,35 @@ TypeScript then landed Go's [reviewer boundary, provider transport, and Git obje
 Go's transport accepts the numbered answer chunks and placeholder provider metadata that the Copilot CLI emits at medium reasoning effort. TypeScript landed the [same change](../implementations/typescript/goals/guide-reply-chunks.json) to its own parser at `357e6ca`, using Go's adapter as the reference, and replayed it with both provider commands disabled. The C#, Swift, and Ruby parsers have not been checked against chunked replies yet.
 
 Read the [engine map](engine-map.md) to find where each implementation handles the contract, review, and landing. The [first queue walkthrough](first-queue.md) shows how to inspect a real result.
+
+## TypeScript holdout checks
+
+`holdoutChecks` is not implemented. This section records the evidence needed before anyone implements it. Everything under "Future acceptance criteria" is a requirement, not demonstrated behavior.
+
+### Why visible examples are not enough
+
+A builder can pass every example it can see and still fail an unseen case. It may hard-code the visible inputs, special-case their outputs, or fit a narrow pattern that a correct solution would not need. A check the builder can read cannot tell those solutions from a correct one.
+
+### What isolation provides today
+
+Candidate checks run isolated from the network, private state, credentials, target refs, allowance records and supervision history. The sandbox can deny a read outside the workspace and its tool mounts. A gate receipt records termination, exit code and output streams.
+
+### What is missing
+
+- The receipt has no independent record of a denied read. A process can catch the denial and still exit successfully, so a silent denial and a correct run look the same.
+- The workspace builder sees its workspace and tool mounts. No trusted per-read denial report exists, so a successful run does not demonstrate containment.
+- No holdout directory exists outside the builder's view, so the reading boundary has not been exercised against held-back cases.
+
+### Future acceptance criteria
+
+Before implementing `holdoutChecks`, show each of these with observable evidence:
+
+1. Holdout cases live in an external trusted directory that the builder's workspace and mounts cannot reach.
+2. Visible checks run first. Holdouts run only after they pass.
+3. A solution that special-cases the visible examples is rejected. The result identifies the failing holdout only by ID, without its input, expected output or contents.
+4. A genuinely correct solution passes as a control, so the rejection above is not a blanket failure.
+5. A read of the holdout location is denied and detected even when the candidate catches the error and exits successfully. The detection must come from a trusted report, not from the candidate's output.
+6. Evidence for holdouts is recorded as SHA-256 digests, never contents.
+7. Existing goal hashes are unchanged, and legacy goals replay as before.
+
+Until each item is demonstrated against the actual candidate, treat holdout isolation as unproven. Human approval of that candidate is required before landing.
