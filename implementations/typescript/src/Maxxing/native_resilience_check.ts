@@ -440,6 +440,16 @@ function validateProviderFailureRetainedWhileBackedOff(): void {
     assert.equal(blockedAdmission.built.lastProviderFailure, undefined);
     assert.equal(blockedAdmission.built.readyFailures, undefined);
     assert.match(blockedAdmission.text, /Resource admission: g blocked by machine\/quota admission/);
+    const reasoned = (summary: string) => admission(event('attempt.started', 'a1'),
+      JSON.stringify({ version: 1, ts: '2026-01-01T00:00:00.000Z', kind: 'attempt.failed', goalId: 'g', attemptId: 'a1', category: 'budget-exhausted', summary }));
+    for (const reason of ['machine', 'quota', 'forecast']) {
+      const specific = reasoned(`Resource admission wait: ${reason}`);
+      assert.deepEqual(specific.built.resourceAdmissionBlock, { goalId: 'g', reason });
+      assert.match(specific.text, new RegExp(`Resource admission: g blocked by ${reason} admission`));
+    }
+    const malformed = reasoned('Resource admission wait: disk');
+    assert.deepEqual(malformed.built.resourceAdmissionBlock, { goalId: 'g' });
+    assert.match(malformed.text, /blocked by machine\/quota admission/);
     const recovered = admission(event('attempt.failed', 'a1', 'budget-exhausted'), event('attempt.succeeded', 'a2'));
     assert.equal(recovered.built.resourceAdmissionBlock, undefined);
     assert.doesNotMatch(recovered.text, /Resource admission/);

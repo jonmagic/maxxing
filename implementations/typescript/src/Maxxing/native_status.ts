@@ -271,15 +271,22 @@ export function lastProviderFailure(events: readonly EventRecord[], providerBack
   return Object.freeze({ goalId, category: category as LastProviderFailure['category'], phase });
 }
 
-export type ResourceAdmissionBlock = Readonly<{ goalId: string }>;
+export type ResourceAdmissionReason = 'machine' | 'quota' | 'forecast';
+export type ResourceAdmissionBlock = Readonly<{ goalId: string; reason?: ResourceAdmissionReason }>;
+
+function admissionReason(summary: unknown): ResourceAdmissionReason | undefined {
+  const match = typeof summary === 'string' ? /^(?:Attempt failed: budget-exhausted: )?Resource admission wait: (machine|quota|forecast)$/.exec(summary.trim()) : null;
+  return match ? match[1] as ResourceAdmissionReason : undefined;
+}
 
 // Uncounted admission waits are never persisted as failures, so only the latest terminal attempt event can show one.
 export function resourceAdmissionBlock(events: readonly EventRecord[]): ResourceAdmissionBlock | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i];
     if (event.kind !== 'attempt.failed' && event.kind !== 'attempt.succeeded') continue;
-    return event.kind === 'attempt.failed' && event.goalId && event.category === 'budget-exhausted'
-      ? Object.freeze({ goalId: event.goalId }) : undefined;
+    if (event.kind !== 'attempt.failed' || !event.goalId || event.category !== 'budget-exhausted') return undefined;
+    const reason = admissionReason(event.summary);
+    return Object.freeze({ goalId: event.goalId, ...(reason && { reason }) });
   }
   return undefined;
 }
@@ -735,7 +742,9 @@ export function formatOperatorStatus(status: OperatorStatus): string {
     lines.push(`Last provider failure: ${failure.goalId} ${failure.category} during ${failure.phase}`);
   }
   if (status.resourceAdmissionBlock) {
-    lines.push(`Resource admission: ${status.resourceAdmissionBlock.goalId} blocked by machine/quota admission (budget-exhausted, uncounted) - wait for capacity, no failure recorded`);
+    const { goalId, reason } = status.resourceAdmissionBlock;
+    const cause = reason ? `${reason} admission` : 'machine/quota admission';
+    lines.push(`Resource admission: ${goalId} blocked by ${cause} (budget-exhausted, uncounted) - wait for capacity, no failure recorded`);
   }
   if (status.readyFailures) {
     const entries = Object.entries(status.readyFailures).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
