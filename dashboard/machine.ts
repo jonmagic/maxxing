@@ -48,7 +48,7 @@ function instrument(title: string, value: string, note: string, fraction: number
 }
 
 function readyForIdeas(lane: Lane) {
-  return !lane.autonomous && !lane.error && !lane.pendingVerification && lane.total > 0 && lane.total === lane.landed && !lane.attempt && !lane.job &&
+  return !lane.autonomous && !lane.error && !lane.pendingVerification && lane.delivery !== null && !lane.delivery?.stale && !lane.delivery?.pending && lane.total > 0 && lane.total === lane.landed && !lane.attempt && !lane.job &&
     !lane.selected && !lane.queued && !lane.hold && !lane.paused && !lane.draining && !lane.attention.length &&
     (!lane.worker || lane.worker === 'no-ready-goal');
 }
@@ -62,6 +62,7 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
   if (a?.live && a.phase === 'rolling-back') return ['run','Land','Rolling back',a.goal ?? 'Restoring the previous tree'];
   if (a?.live) return ['run',phases[a.phase as keyof typeof phases] ?? null,a.phase === 'health-checking' ? 'Candidate health' :
     a.phase ? a.phase[0].toUpperCase()+a.phase.slice(1) : 'Active attempt',a.goal ?? 'Engine running'];
+  if (lane.worker === 'delivery') return ['run','Land','Checking delivery','Verifying GitHub and pending work'];
   if (lane.job === 'local') return ['run',null,'Local work',lane.tools.join(' · ') || (lane.hold ? 'Worker on hold' : lane.throttled ? 'Running at lower priority' : 'Operator process running')];
   if (lane.launcherBusy) return ['run',null,'Launcher active','Process activity detected · no engine event for 15+ min'];
   if (lane.checkLauncher) return ['wait',null,'Check launcher','No recent engine event or active attempt'];
@@ -84,6 +85,9 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
     return ['wait',null,'Build allowance exhausted','Available ' + new Date(lane.budgetUntil).toLocaleString([], {weekday:'short',hour:'2-digit',minute:'2-digit'})];
   if (lane.worker === 'retry-wait') return ['wait',null,'Retry pending',wake];
   if (lane.engine === 'backoff' || lane.worker === 'provider-cooldown') return ['wait',null,'Provider cooldown',wake];
+  if (lane.delivery === null || lane.delivery?.stale) return ['wait','Land','Delivery unconfirmed','Waiting for fresh GitHub evidence'];
+  if (lane.delivery?.pending) return [lane.delivery.decisions ? 'stop' : 'wait','Land',
+    lane.delivery.pending+' outstanding deliveries',lane.delivery.items[0].next];
   if (lane.worker === 'planner-cooldown') return ['wait','Plan','Planning cooldown',wake];
   if (lane.worker === 'rest' || lane.worker === 'empty-pass-limit') return ['wait','Plan','Resting','Waiting for a new goal, revision or direction'];
   if (lane.worker === 'escalations-pending') return ['stop',null,'Recovery stopped','Resolve parked work before planning'];
@@ -158,6 +162,9 @@ function alerts(data: Portfolio) {
     if (lane.checkLauncher) decisions.push(notice(name+' · Check launcher progress and capacity.'));
     if (lane.pendingVerification && !lane.job && !lane.attempt && !lane.hold && !lane.paused && !lane.draining)
       notes.push(notice(name+' · Project operator to verify and integrate the private landing.'));
+    if (lane.delivery === null || lane.delivery?.stale) notes.push(notice(name+' · GitHub delivery needs a fresh check.'));
+    else if (lane.delivery?.decisions) decisions.push(notice(name+' · '+lane.delivery.decisions+' delivery decisions. See project details.'));
+    else if (lane.delivery?.pending) notes.push(notice(name+' · '+lane.delivery.pending+' deliveries pending.'));
     if (readyForIdeas(lane)) ideas.push(notice('Ask MAXXING to queue the next goal for '+name+'.'));
     if (lane.attempt && !lane.attempt.live) notes.push(notice(name+' has a stale attempt.'));
     if (lane.attempt?.live && lane.attempt.phase === 'awaiting-approval' && !lane.attention.some(n=>n.kind==='approval')) {
@@ -168,7 +175,7 @@ function alerts(data: Portfolio) {
       if (task.kind === 'approval') decisions.push(notice(name+' needs a decision on '+goal+'.'));
       else if (!lane.hold) notes.push(notice(name+' · '+goal+' is blocked.'));
     }
-    if (data.visits.github[lane.project] === 'diverged' && data.visits.finished && data.time-data.visits.finished <= 3600000)
+    if (lane.delivery === undefined && data.visits.github[lane.project] === 'diverged' && data.visits.finished && data.time-data.visits.finished <= 3600000)
       notes.push(notice(name+' differed from GitHub at the last check.'));
     if (lane.worker === 'inspect-evidence') notes.push(notice(name+' · Project operator must verify the last run. '+lane.ready+' ready · no automatic retry.'));
     else if (lane.worker === 'inspect-recovery') notes.push(notice(name+' · Automatic recovery stopped. Project operator must check the last run.'));
@@ -259,7 +266,16 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
     }
     const pending = data.visits.pending[lane.project];
     field('Follow-up', [lane.attention.map(n=>n.kind+' · '+(n.goal ?? 'goal')).join(', '), pending === undefined ? 'Discovery unavailable' : pending+' '+(pending===1 ? 'opportunity' : 'opportunities')+' at last visit'].filter(Boolean).join(' · '));
-    field('GitHub · '+(lane.project==='maxxing'?'maxxing/landings':'main'), github==='unknown'?'No confirmed report':github+' at last visit · '+age(now,data.visits.finished));
+    if (lane.delivery) {
+      const proof = lane.delivery;
+      field(proof.stale ? 'GitHub · stale' : 'GitHub', 'main '+proof.main+' · maxxing/landings '+proof.audit+' · checked '+age(now,proof.observedAt));
+      for (const item of proof.items) {
+        field(item.goalId+' · '+item.destination, [item.candidate,age(now,item.landedAt),item.stage,
+          item.lastAction==='Pushed' ? 'Push attempted' : item.lastAction,
+          item.reason,item.decision ? 'Needs you' : null,item.next,item.retryAt ? new Date(item.retryAt).toLocaleString() : null].filter(Boolean).join(' · '));
+      }
+    } else if (lane.delivery === null) field('GitHub','Delivery unconfirmed · waiting for a fresh check');
+    else field('GitHub · '+(lane.project==='maxxing'?'maxxing/landings':'main'), github==='unknown'?'No confirmed report':github+' at last visit · '+age(now,data.visits.finished));
   }
   if (lane.thread) {
     const owner = el('p');

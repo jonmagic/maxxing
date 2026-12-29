@@ -2,7 +2,7 @@
 
 A goal can be ready while the machine is busy. A worker can be online while a project waits for a decision. A commit can land locally while GitHub still has yesterday's version. To tell those cases apart, follow the work across the loops below.
 
-The TypeScript engine and [dashboard](../dashboard/README.md) ship in this repository. The **MAXXING machine view** is the operator interface for a running portfolio. Its scheduled supervisor, host worker, resource controls and private journal live outside the repository. The timings here describe that installation. Running the [first queue](first-queue.md) starts none of those services.
+The TypeScript engine and [dashboard](../dashboard/README.md) ship in this repository. The **MAXXING machine view** is the operator interface for a running portfolio. Its host worker, resource controls and private journal live outside the repository. The timings here describe that installation. Running the [first queue](first-queue.md) starts none of those services.
 
 ![Three connected operating loops and the read-only viewer](diagrams/loops.svg)
 
@@ -11,12 +11,11 @@ The TypeScript engine and [dashboard](../dashboard/README.md) ship in this repos
 | Loop | Wake condition | What happens |
 | --- | --- | --- |
 | Conversation | A person asks a question, gives feedback or changes direction | The agent checks current evidence. It records relevant guidance privately, keeping questions distinct from authorization. |
-| Supervisor | Scheduled every 30 minutes, including quiet periods | A fresh session checks ownership, progress, stops and feedback for every project. It revisits predictions, looks for opportunities, decides whether to intervene and checks GitHub. A queued visit may start late. |
 | Portfolio worker | While signed in, usually 10 seconds between busy checks or 25 seconds between idle checks, plus inspection time | A login service inspects enrolled projects and selects eligible finite queues. It sleeps between checks. The service manager handles restarts. |
-| Admission | On a request for capacity, then about every 10 seconds during work | A shared queue checks pressure and leases. Up to three independent live projects may overlap. Local builds, fixtures and simulator jobs take exclusive access. |
+| Admission | On a request for capacity, then about every 10 seconds during work | A shared queue checks pressure and leases. Up to five independent live projects may overlap. Local builds, fixtures and simulator jobs take exclusive access. |
 | Engine | Once admitted, then after each attempt | A single launch can run several dependent goals. It stops at a wait condition. Selection, a running process and a verified result have different evidence. |
 | Recovery | After failure, a cooldown, an operator request or a restart | Classify the failure, try bounded repair if allowed, or park the goal. Unrelated ready work stays eligible. |
-| GitHub | At a verified integration or the next supervisor visit | The trusted operator checks the live remote, pushes eligible commits and reads the remote again. A hold or mismatch gets a reason and a next check. |
+| GitHub | On MAXXING worker visits, including quiet periods | The trusted operator checks the live remote, pushes eligible commits and reads the remote again. A hold or mismatch gets a reason and a next check. |
 | Machine view | While open, a snapshot on connection and a refresh check every five seconds | The read-only viewer follows local signals. It can show a prior GitHub observation without contacting GitHub. Closing the page leaves work running. |
 
 The standalone CLI also supports `--watch`. Its ten-minute check and earlier operator wakeups are independent of the supervisor. Use one owner per target. Starting a second watch beside an enrolled worker risks duplicate work.
@@ -58,7 +57,7 @@ Open the [portfolio view](../dashboard/README.md#maxxing-machine-view) to see ea
 
 ## Which changes reach GitHub?
 
-The portfolio keeps the engine's target, the operator's integration checkout and the GitHub ref separate. The worker never pushes. A trusted operator compares live branch SHAs on every visit, including quiet visits. It checks each commit and its metadata, privacy boundaries and the project's verification requirements before a normal fast-forward push of the exact revision. It reads the destination again before reporting success. No force push, automatic merge, unpublished checkout edits, credentials or private evidence go along for the ride.
+The portfolio keeps the engine's target, the operator's integration checkout and the GitHub ref separate. The worker invokes the [trusted MAXXING delivery operator](delivery.md) under admission. The operator compares live branch SHAs even when no feature is waiting. The old 30-minute supervisor schedule is retired. It checks each commit and its metadata, privacy boundaries and the project's verification requirements before a normal fast-forward push of the exact revision. It reads the destination again before reporting success. No force push, automatic merge, unpublished checkout edits, credentials or private evidence go along for the ride.
 
 - [Maxxing landings](https://github.com/jonmagic/maxxing/tree/maxxing/landings) preserve the audited linear self-improvement history. Each change requires matching trailers, landing events, exact candidate diff, passing gates, independent approval and fresh health. This branch can be ahead of the integrated code or lack newer documentation from `main`. Full-suite results and promotion to the running driver are separate.
 - [Maxxing main](https://github.com/jonmagic/maxxing) carries integrated project changes. Other applications use their own cleared development branches. Their operators handle integration after project checks. An unreviewed private target is never mirrored wholesale.

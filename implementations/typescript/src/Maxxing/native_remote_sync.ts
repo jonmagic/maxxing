@@ -1,6 +1,7 @@
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { publishVerified } from './native_git_history.ts';
 import { runCommand, type CommandResult } from './native_command.ts';
 import { executable, pinTargetGit } from './native_git.ts';
 import { withQueueState } from './native_state.ts';
@@ -12,17 +13,6 @@ type Direction = 'pull' | 'push';
 const ref = 'refs/heads/main';
 const fetchFlags = ['--quiet', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules'];
 const decoder = new TextDecoder('utf-8', { fatal: true });
-const pushPinFailure = 'Maxxing: remote main changed before push';
-// Git gives this engine-owned hook the advertised ref it will use as the expected old value.
-const pushPinHook = `#!/bin/sh
-if ! read -r source source_oid destination destination_oid ||
-   [ "$destination" != refs/heads/main ] ||
-   [ "$destination_oid" != "$MAXXING_SYNC_PUSH_BASE" ] ||
-   read -r extra; then
-  printf '%s\\n' '${pushPinFailure}' >&2
-  exit 1
-fi
-`;
 
 function demand(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -72,17 +62,17 @@ export async function syncTarget(direction: Direction, repository: string, state
         GIT_TERMINAL_PROMPT: '0', GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1',
       };
       const token = kind === 'https' ? process.env.MAXXING_SYNC_GITHUB_TOKEN : undefined;
-      function git(repo: string | null, args: readonly string[], protocol: 'file' | 'https' = 'file', stdin?: Buffer, pushBase?: string) {
+      function git(repo: string | null, args: readonly string[], protocol: 'file' | 'https' = 'file', stdin?: Buffer, hook?: string) {
         const auth = protocol === 'https' && token ? {
           ...env, GH_TOKEN: token, GH_HOST: 'github.com', GH_CONFIG_DIR: scratch, GH_NO_UPDATE_NOTIFIER: '1',
         } : env;
         const helper = protocol === 'https' && token ? '-c' : undefined;
         return runCommand([executable, '--no-replace-objects',
-          '-c', `core.hooksPath=${pushBase ? scratch : '/dev/null'}`, '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
+          '-c', `core.hooksPath=${hook ?? '/dev/null'}`, '-c', 'maintenance.auto=false', '-c', 'gc.auto=0',
           '-c', 'transfer.fsckObjects=true', '-c', 'http.followRedirects=false', '-c', 'credential.helper=',
           ...(helper ? [helper, 'credential.helper=!gh auth git-credential'] : []),
           ...(repo ? [`--git-dir=${repo}`] : []), ...args], {
-          cwd: scratch, env: { ...auth, GIT_ALLOW_PROTOCOL: protocol, ...(pushBase ? { MAXXING_SYNC_PUSH_BASE: pushBase } : {}) },
+          cwd: scratch, env: { ...auth, GIT_ALLOW_PROTOCOL: protocol },
           stdin, timeoutMs: 120_000, maxOutputBytes: 1024 * 1024,
         });
       }
@@ -112,13 +102,12 @@ export async function syncTarget(direction: Direction, repository: string, state
         await local.fastForward(after.commit, after.tree);
       } else {
         demand((await pinTargetGit(store, scope)).commit === local.commit, 'Local main changed before push');
-        writeFileSync(join(scratch, 'pre-push'), pushPinHook, { mode: 0o700, flag: 'wx' });
-        const push = await git(probe, ['push', '--porcelain', '--no-follow-tags', remote, `${after.commit}:${ref}`],
-          kind, undefined, before.commit);
-        demand(!push.stderr.toString('utf8').split('\n').includes(pushPinFailure), pushPinFailure);
-        succeeded(push, 'push');
-        const observed = succeeded(await git(probe, ['ls-remote', '--exit-code', remote, ref], kind), 'push verification');
-        demand(observed.toString('utf8') === `${after.commit}\t${ref}\n`, 'Remote main did not confirm the pushed tip');
+        await publishVerified(async (args, hook) => {
+          const result = await git(probe, args, kind, undefined, hook);
+          const changed = 'Maxxing: remote main changed before push';
+          demand(!result.stderr.toString('utf8').split('\n').includes(changed), changed);
+          return succeeded(result, hook ? 'push' : 'push verification');
+        }, scratch, remote, ref, before.commit, after.commit);
       }
       return { moved: true, commit: after.commit };
     });

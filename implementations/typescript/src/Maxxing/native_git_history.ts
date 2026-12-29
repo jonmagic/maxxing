@@ -1,3 +1,6 @@
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export const keys = ['Goal-Id', 'Ambition-Id', 'Contract-Hash'] as const;
@@ -122,4 +125,27 @@ export function rollbackBlobs(before: ReadonlyMap<string, TreeEntry>, after: Rea
   }
   requireThat(changes, 'rollback would not restore any authorized files');
   return blobs;
+}
+
+// Shared by sync-remote and the supervised operator.
+type Git = (args: string[], hook?: string) => Promise<Buffer>;
+
+export async function publishVerified(git: Git, scratch: string, remote: string, ref: string, before: string, after: string) {
+  if (!['refs/heads/main','refs/heads/maxxing/landings'].includes(ref) ||
+      ![before,after].every(id => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)) || before.length !== after.length)
+    throw Error('Invalid publication pin');
+  const changed = 'Maxxing: remote '+ref.slice(11)+' changed before push';
+  // Check the advertisement used by this very push, even if a rewind would
+  // still allow a fast-forward. Reject extra refs and never force.
+  writeFileSync(join(scratch,'pre-push'), `#!/bin/sh
+if ! read -r source source_oid destination destination_oid ||
+   [ "$destination" != "${ref}" ] || [ "$destination_oid" != "${before}" ] ||
+   [ "$source_oid" != "${after}" ] || read -r extra; then
+  printf '%s\\n' '${changed}' >&2
+  exit 1
+fi
+`, {mode:0o700,flag:'wx'});
+  await git(['push','--porcelain','--no-follow-tags','--recurse-submodules=no',remote,after+':'+ref],scratch);
+  const observed = await git(['ls-remote','--exit-code',remote,ref]);
+  if (observed.toString() !== after+'\t'+ref+'\n') throw Error('Remote '+ref.slice(11)+' did not confirm the pushed tip');
 }

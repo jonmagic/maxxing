@@ -2185,3 +2185,47 @@ test('browser: machine distinguishes selection, builds and stale data and has no
   assert.doesNotMatch(text(elements.get('events')!),/New project/);
   assert.doesNotMatch(source,/api\/actions|innerHTML|localStorage/);
 });
+
+test('supervised delivery needs both destinations and the actual private tip', async () => {
+  const { collectPortfolio } = await import('./portfolio.ts');
+  const f = fixture();
+  try {
+    const dir = join(f.root,'maxxing');
+    const goals = join(dir,'supervised/steering/.maxxing/goals');
+    mkdirSync(goals,{recursive:true});
+    for(const path of ['state','delivery']) mkdirSync(join(dir,path));
+    mkdirSync(join(f.root,'dispatch'));
+    writeFileSync(join(goals,'guide.md'),'---\nid: guide\ntitle: Guide\n---\nWrite guide.\n');
+    writeFileSync(join(f.root,'projects.json'),JSON.stringify([{slug:'maxxing',name:'MAXXING'}]),{mode:0o600});
+    writeFileSync(join(f.root,'dispatch/status.json'),JSON.stringify({
+      pid:process.pid,at:new Date().toISOString(),enrolled:['maxxing'],supervised:['maxxing'],projects:{maxxing:'rest'},
+    }));
+    const main = f.git('-C',f.repo,'rev-parse','HEAD');
+    const tip = f.land('guide');
+    const bare = join(dir,'target.git');
+    f.git('init','--bare','--quiet','--initial-branch=main','--template=',bare);
+    f.git('--git-dir='+bare,'fetch','--quiet',f.repo,'main:main');
+    const project = async () => {
+      const lane = (await collectPortfolio(f.root)).lanes[0];
+      assert.ok(!lane.error);
+      assert(!JSON.stringify(lane).includes('secret-receipt'));
+      return lane.delivery;
+    };
+    assert.equal(await project(),null);
+    const pending = {goalId:'guide',candidate:tip,destination:'main',landedAt:1,stage:'awaiting-integration',
+      retryAt:0,lastAction:'observe',reason:null,detail:'secret-receipt'};
+    const published = {...pending,destination:'maxxing/landings',stage:'published',confirmed:tip,integrated:tip};
+    const save = (rows:unknown[]) => writeFileSync(join(dir,'delivery/delivery.json'),
+      JSON.stringify({version:1,observedAt:Date.now(),main,audit:tip,tip,rows}));
+    save([published]);
+    assert.equal(await project(),null);
+    save([published,pending]);
+    const view = await project();
+    assert.equal(view?.pending,1);
+    assert.equal(view?.items[0].destination,'main');
+    assert.equal(view?.decisions,0);
+    f.land('later');
+    f.git('--git-dir='+bare,'fetch','--quiet',f.repo,'main:main');
+    assert.equal(await project(),null);
+  } finally {clean(f)}
+});

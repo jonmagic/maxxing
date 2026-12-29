@@ -5,6 +5,7 @@ import { constants } from 'node:fs';
 import { lstat, open, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseJson } from '../implementations/typescript/src/Maxxing/native_contracts.ts';
+import { projectDelivery } from './delivery.ts';
 import { ownership } from './ownership.ts';
 import { alive, readBounded, readTail, runStatus } from './status.ts';
 
@@ -182,7 +183,7 @@ export async function collectPortfolio(root: string) {
     const stage = online && dispatch.projects?.portfolio === 'inspect-registry' ? 'registry-unavailable' :
       ['inspect-TimeoutExpired','inspect-CalledProcessError'].includes(rawStage) ? 'status-unavailable' :
       discovery && rawStage === 'discover' ? 'plan' : rawStage;
-    const worker = fixed(stage, ['operator-owned','bootstrap-pending','provider-cooldown','planner-cooldown','plan','recover','dispatch','rest',
+    const worker = fixed(stage, ['operator-owned','bootstrap-pending','provider-cooldown','delivery','planner-cooldown','plan','recover','dispatch','rest',
       'empty-pass-limit','escalations-pending','startup-wait','socket-wait','decision','probe','inspect-startup','inspect-startup-limit','inspect-recovery','inspect-evidence','inspect-interruption','changed-base',
       'changed-inputs','inspect-status','inspect-attempt','await-review','retry-wait','PROVIDER-HOLD','no-ready-goal',
       'registry-unavailable','status-unavailable']) ??
@@ -217,6 +218,25 @@ export async function collectPortfolio(root: string) {
     const tip = finite && last && run.goals.length && run.stats.landed === run.goals.length &&
       await directory(refs) && await directory(join(refs,'heads'))
       ? (await readBounded(join(refs,'heads/main'), 66, true).catch(() => undefined))?.trim() : undefined;
+    let delivery: ReturnType<typeof projectDelivery> | undefined;
+    if (project === 'maxxing' && supervised && last) {
+      delivery = null;
+      try {
+        if (await directory(refs) && await directory(join(refs,'heads')) && await directory(join(base,'delivery'))) {
+          const head = (await readBounded(join(refs,'heads/main'), 66, true))?.trim();
+          const report = await readBounded(join(base,'delivery/delivery.json'), 1024*1024, true);
+          if (head && head.startsWith(last.commit) && report) {
+            const input = parseJson(report) as {rows: {candidate:string}[]};
+            const view = projectDelivery(input, head, observed);
+            if (view) {
+              const candidates = new Set(input.rows.map(r => r.candidate));
+              if (candidates.size * 2 === input.rows.length &&
+                  run.landings.every(l => [...candidates].some(id => id.startsWith(l.commit)))) delivery = view;
+            }
+          }
+        }
+      } catch { /* No current proof. Never substitute a historical visit. */ }
+    }
     const pendingVerification = !!tip && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tip) &&
       tip !== registration.base && tip.startsWith(last.commit);
     // A slot heartbeat does not establish progress. Ignore time in the admission
@@ -239,7 +259,7 @@ export async function collectPortfolio(root: string) {
     const [latest, deferred] = run.engine.events;
     const budgetUntil = latest?.kind === 'plan.skipped' && latest.category === 'budget-exhausted' &&
       deferred?.kind === 'goal.deferred' && deferred.retryAt && deferred.retryAt > observed ? deferred.retryAt : null;
-    return { ...common, budgetUntil, pendingVerification, checkLauncher, launcherBusy, attribution, error: false as const, hold, paused, draining: !!run.engine.draining, engine: run.engine.state,
+    return { ...common, delivery, budgetUntil, pendingVerification, checkLauncher, launcherBusy, attribution, error: false as const, hold, paused, draining: !!run.engine.draining, engine: run.engine.state,
       attempt: attempt && { live: attempt.live && !!attempt.updatedAt && observed >= attempt.updatedAt && observed - attempt.updatedAt < 35000,
         baseline: attempt.phase === 'health-checking' && !run.engine.events.some(e => e.attemptId === attempt.attemptId && e.kind === 'review.finished' && e.outcome === 'approved'), goal: slug(attempt.goalId), since: attempt.startedAt,
         phase: fixed(attempt.phase, ['decision-recorded','building','checking','reviewing','health-checking','health','landing','planning','repairing','preparing','awaiting-approval','rolling-back']) },
