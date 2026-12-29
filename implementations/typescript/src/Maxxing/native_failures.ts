@@ -59,10 +59,14 @@ export function classifyFailure(error: unknown): FailureCategory {
 }
 
 export function boundDiagnostic(text: string, limit = 1000): string {
+  return boundDiagnosticWithPrefix(text, limit, Math.min(256, Math.floor(limit / 3)));
+}
+
+function boundDiagnosticWithPrefix(text: string, limit: number, head: number): string {
   const bytes = Buffer.from(text);
   if (bytes.length <= limit) return text;
   const marker = '[truncated]';
-  let end = Math.min(256, Math.floor(limit / 3));
+  let end = head;
   while ((bytes[end] & 0xc0) === 0x80) end--;
   let start = bytes.length - (limit - end - marker.length);
   while ((bytes[start] & 0xc0) === 0x80) start++;
@@ -150,12 +154,20 @@ function planningEvidence(stateDir: string, row: AttemptRecord) {
   }
   const gate = readLocalState(join(folder, 'gate.json'));
   if (!gate) return summary;
-  const results: unknown = JSON.parse(gate).results;
-  if (!Array.isArray(results)) throw new Error('Invalid gate evidence');
-  const failed = results.find(result => result.passed === false);
-  const tail = (stream: string) => sanitizeSummary(Buffer.from(stream, 'base64').toString('utf8'), 'tail');
-  return { ...summary, gate: failed ? { termination: failed.termination, exitCode: failed.exitCode,
-    stdout: tail(failed.stdout), stderr: tail(failed.stderr) } : 'passed' };
+  try {
+    const results: unknown = JSON.parse(gate).results;
+    if (!Array.isArray(results)) throw new Error('Invalid gate evidence');
+    const failed = results.find(result => result.passed === false);
+    const tail = (stream: string) => {
+      if (typeof stream !== 'string') throw new Error('Invalid gate evidence');
+      return sanitizeSummary(Buffer.from(stream, 'base64').toString('utf8'), 'tail');
+    };
+    return { ...summary, gate: failed ? { termination: typeof failed.termination === 'string' ? sanitizeSummary(failed.termination, 'tail') : undefined,
+      exitCode: typeof failed.exitCode === 'number' ? failed.exitCode : undefined,
+      stdout: tail(failed.stdout), stderr: tail(failed.stderr) } : 'passed' };
+  } catch {
+    return { ...summary, gate: 'unreadable' };
+  }
 }
 
 export type PlanningEvidence = readonly ReturnType<typeof planningEvidence>[];
@@ -240,7 +252,16 @@ export function goalAttempts(state: AttemptState, goalId: string, contractHash: 
     },
     strategy: () => nextStrategy(history),
     previous: () => history.at(-1),
-    diagnostic: () => diagnostic,
+    diagnostic: () => {
+      const latest = history.at(-1);
+      if (latest?.outcome !== 'failed' || latest.category !== 'patch-failed') return diagnostic;
+      if (diagnostic === 'Invalid target edit path') {
+        return 'Invalid target edit path. Every edit needs its own string path, even for repeated edits to the same file.';
+      }
+      return diagnostic === 'Builder reply rejected before checks: Invalid native contract: trailing JSON data'
+        ? `${diagnostic}. Return one JSON object with one edits array. Stop at the closing brace. Do not append explanations or a corrected patch.`
+        : diagnostic;
+    },
     begin(id: string, strategy: Strategy, route: { provider: string; model: string }) {
       if (active) throw new Error('Previous attempt is still active');
       const sink = state.events as { begin?: unknown; emit?: unknown } | null | undefined;
@@ -259,9 +280,12 @@ export function goalAttempts(state: AttemptState, goalId: string, contractHash: 
       if (!active) return;
       const { id, strategy, events } = active;
       const category = classifyFailure(error);
-      const message = boundDiagnostic(failureMessage(error));
+      const raw = failureMessage(error);
+      const bounded = boundDiagnostic(raw);
+      const message = category === 'check-failed' && raw.startsWith('Target checks rejected the candidate: {"args":')
+        ? boundDiagnosticWithPrefix(raw, 1000, 600) : bounded;
       const row: AttemptRecord = { attempt: id, strategy, outcome: 'failed', category, tree,
-        timestamp: new Date().toISOString(), signature: failureSignature(category, message) };
+        timestamp: new Date().toISOString(), signature: failureSignature(category, bounded) };
       try {
         if (countedFailure === undefined && isCounted(category)) onCounted?.(error);
         events?.emit({ kind: 'attempt.failed', outcome: 'failed', category, summary: `Attempt failed: ${category}` });

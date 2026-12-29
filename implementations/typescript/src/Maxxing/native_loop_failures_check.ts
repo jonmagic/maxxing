@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,9 +8,10 @@ import { requestGoalRetry } from './native_actions.ts';
 import { openEngineEvents } from './native_events.ts';
 import { BudgetExhausted, EngineFailure, goalAttempts, openFailureHistory } from './native_failures.ts';
 import { NativeInferenceError } from './native_inference.ts';
-import { parseFailures, recordFailure, repositoryLoopState, runLoop } from './native_loop.ts';
+import { isActiveWatch, parseFailures, recordFailure, repositoryLoopState, runLoop, watchRepository } from './native_loop.ts';
 import { openOperatorGate } from './native_operator_gate.ts';
 import { readEvents } from './native_operator_state.ts';
+import { buildOperatorStatus } from './native_status.ts';
 import { runLandingHandoff } from './native_target_loop.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
@@ -285,6 +287,53 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     await plan(false);
     assert.deepEqual(dispatches, ['first', 'next']);
 
+    const parkedRun = async (mode: 'watch' | 'ordinary' | 'direct' | 'finite', exhausted = false) => {
+      const landedNow = new Set<string>();
+      const ran: string[] = [];
+      const memory = new Map<string, unknown>();
+      if (exhausted) {
+        memory.set('planner.json', { ambitionHash: createHash('sha256').update('Find unrelated work').digest('hex'),
+          landingTip: '9'.repeat(40), finishedAt: 0, emptyPasses: 3 });
+      }
+      let asked = 0;
+      const parkedFailures = JSON.stringify(Object.fromEntries(['p1', 'p2', 'p3'].map(id => [id, { count: 2, reason: 'parked' }])));
+      const run = (signal?: AbortSignal) => runLoop([goal('p1'), goal('p2'), goal('p3'), goal('dependent', 'p1')], {
+        readLanded: () => landedNow,
+        runGoal(id) { ran.push(id); landedNow.add(id); },
+        reportFailure(_id, error) { throw error; },
+      }, {
+        objective: 'Find unrelated work', reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'low' },
+        manifestGoals: [], target: { scope: () => true, checks: [['true']], workspace: true },
+        ...(mode === 'direct' && { continuous: true }), watching: isActiveWatch(signal),
+        readTip: () => '9'.repeat(40), readObjective: () => 'Find unrelated work',
+        readTree: () => ({ paths: ['file'], sizes: new Map([['file', 42]]) }),
+        async infer() {
+          asked++;
+          return JSON.stringify({ goals: [proposal('independent', 'done')].map(item => ({ ...item, dependsOn: [] })) });
+        },
+        now: () => 1_000_000, readFailures: () => parkedFailures,
+        readState: file => memory.get(file), writeState: (file, value) => { memory.set(file, value); },
+      });
+      if (mode === 'watch') {
+        let result: Awaited<ReturnType<typeof run>> | undefined;
+        await watchRepository(async signal => {
+          result = await run(signal);
+          process.emit('SIGINT');
+          return 0;
+        }, state);
+        assert.ok(result);
+      } else {
+        await run(mode === 'ordinary' ? new AbortController().signal : undefined);
+      }
+      return { ran, asked, admitted: memory.has('admitted.json') };
+    };
+    assert.deepEqual(await parkedRun('watch'), { ran: ['independent'], asked: 1, admitted: true });
+    assert.deepEqual(await parkedRun('direct'), { ran: ['independent'], asked: 1, admitted: true });
+    assert.deepEqual(await parkedRun('ordinary'), { ran: [], asked: 0, admitted: false });
+    assert.deepEqual(await parkedRun('finite'), { ran: [], asked: 0, admitted: false });
+    assert.deepEqual(await parkedRun('watch', true), { ran: [], asked: 0, admitted: false });
+    assert.deepEqual(await parkedRun('direct', true), { ran: [], asked: 0, admitted: false });
+
     const files = repositoryLoopState(state);
     const operator = openOperatorGate(state, openEngineEvents(state));
     const attempts: Array<string | undefined> = [];
@@ -331,6 +380,52 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     assert.equal(readEvents(state, { kind: 'plan.skipped' }).at(-1)?.category, 'retry-pending');
     assert.equal((await runTarget()).status, 0);
     assert.deepEqual(work, ['core', 'independent', 'core', 'plan']);
+
+    const recovered = mkdtempSync(join(tmpdir(), 'maxxing-invalid-recovery-'));
+    try {
+      const recoveredEvents = openEngineEvents(recovered);
+      const recoveredFiles = repositoryLoopState(recovered);
+      let replies = 0;
+      const invalidPlan = (continuous: boolean, now: number) => runLoop([], {
+        readLanded: () => new Set(), runGoal: () => assert.fail('Unexpected dispatch'), reportFailure: () => assert.fail('Not a goal'),
+      }, {
+        ...recoveredFiles, objective: 'Plan work', manifestGoals: [], continuous,
+        reviewer: { provider: 'copilot', model: 'fixture', effort: 'low' },
+        target: { scope: () => true, checks: [['true']], workspace: true },
+        readTip: () => 'e'.repeat(40), readObjective: () => 'Plan work', now: () => now, readTree: () => [],
+        async infer() { replies++; return 'private reply'; },
+      }, undefined, { events: recoveredEvents, history: openFailureHistory(recovered, recoveredEvents) });
+      await assert.rejects(invalidPlan(false, 0), /Invalid planner reply/);
+      assert.equal(replies, 1);
+      const rejected = await invalidPlan(true, 600_000);
+      assert.equal(rejected.status, 0);
+      assert.equal(replies, 2);
+      const finished = readEvents(recovered, { kind: 'plan.finished' }).at(-1);
+      assert.equal(finished?.outcome, 'rejected');
+      assert.equal(finished?.category, 'invalid-reply');
+      assert.equal((recoveredFiles.readState('planner.json') as { emptyPasses: number }).emptyPasses, 2);
+      await assert.rejects(invalidPlan(true, 1_200_000), /Invalid planner reply/);
+
+      const pending = new Set<string>();
+      const reviewed = await runLoop([goal('reviewed')], {
+        readLanded: () => pending,
+        runGoal() { throw new Error('Invalid independent verdict'); },
+        reportFailure() {},
+      }, {
+        ...recoveredFiles, objective: 'Finish', manifestGoals: [], continuous: true,
+        reviewer: { provider: 'copilot', model: 'fixture', effort: 'low' },
+        target: { scope: () => true, checks: [['true']], workspace: true },
+        readTip: () => 'f'.repeat(40), readObjective: () => 'Finish', readTree: () => [],
+        async infer() { return assert.fail('Retry must not plan'); }, now: () => 0,
+      }, undefined, { events: recoveredEvents, history: openFailureHistory(recovered, recoveredEvents) });
+      assert.deepEqual(reviewed, { line: 'plan skipped: retry-pending', status: 1 });
+      const skipped = readEvents(recovered, { kind: 'plan.skipped' }).at(-1);
+      assert.equal(skipped?.goalId, 'reviewed');
+      assert.equal(skipped?.category, 'retry-pending');
+      assert.match(String(skipped?.summary), /review-invalid/);
+    } finally {
+      rmSync(recovered, { recursive: true });
+    }
 
     const failPlan = (prepare: boolean) => runLoop([], {
       readLanded: () => new Set(), runGoal: () => assert.fail('Unexpected dispatch'), reportFailure: () => assert.fail('Not a goal'),
@@ -461,6 +556,39 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     writeState() { assert.fail('Wrote planner state despite pending escalations cap'); },
   }), { line: 'plan skipped: escalations-pending', status: 1 });
 
+  // A retry request unparks its goal, so it no longer counts toward the cap.
+  let retriedPlans = 0;
+  assert.deepEqual(await runLoop([goal('esc-1', 'esc-2'), goal('esc-2'), goal('esc-3')], {
+    readLanded: () => new Set(),
+    runGoal() { assert.fail('Dispatched parked or blocked goal'); },
+    reportFailure() { assert.fail('Reported failure without dispatch'); },
+  }, {
+    objective: 'Refresh the guide',
+    reviewer: { provider: 'copilot', model: 'fixture-reviewer', effort: 'medium' },
+    manifestGoals: [],
+    readTip: () => '9'.repeat(40),
+    readTree: () => ({ paths: ['file'], sizes: new Map([['file', 42]]) }),
+    readObjective: () => 'Refresh the guide',
+    async infer(_route, prompt) {
+      retriedPlans++;
+      assert.deepEqual(JSON.parse(prompt).friction, [
+        { id: 'esc-2', reason: 'failed two' }, { id: 'esc-3', reason: 'failed three' },
+      ]);
+      return '{"goals":[],"reason":"fixture"}';
+    },
+    now: () => 10_000,
+    readFailures: () => escalationFiles.get('failures.json') ?? null,
+    readState(file) {
+      const raw = escalationFiles.get(file);
+      return raw === undefined ? undefined : JSON.parse(raw);
+    },
+    writeState() {},
+  }, undefined, undefined, {
+    boundary: () => ({ stop: undefined, dismissed: new Set<string>(), retries: new Set(['esc-1']) }),
+    retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+  }), { line: 'planned none: fixture', status: 1 });
+  assert.equal(retriedPlans, 1);
+
   const unavailable = new NativeInferenceError('fixture provider unavailable');
   const resumed = new Set<string>();
   const providerIO = {
@@ -532,7 +660,14 @@ async function validateHandoffs(): Promise<void> {
   assert.equal(await run(store, { validate: () => assert.fail('Replay reran validation') }), 'passed');
   const [[key, receipt]] = [...store] as [[string, Record<string, unknown>]];
   for (const bad of [{ ...receipt, tip: 'a'.repeat(40) }, { ...receipt, outcome: 'started' }, { ...receipt, extra: 1 }, null, 'x']) {
-    assert.equal(await run(new Map([[key, bad]]), { validate: () => assert.fail('Trusted a bad receipt') }), 'blocked');
+    const repaired = new Map<string, unknown>([[key, bad]]);
+    const repairCalls: string[] = [];
+    assert.equal(await run(repaired, {}, repairCalls), 'passed');
+    assert.deepEqual(repairCalls, ['validate', 'write']);
+    assert.deepEqual(repaired.get(key), receipt);
+    assert.equal(await run(repaired, { validate: () => assert.fail('Replay reran validation') }), 'passed');
+    assert.equal(await run(new Map([[key, bad]]), { validate: () => false }), 'failed');
+    assert.equal(await run(new Map([[key, bad]]), { current: () => false, validate: () => assert.fail('Ran while held') }), 'blocked');
   }
   const failed = new Map<string, unknown>();
   assert.equal(await run(failed, { validate: () => false }), 'failed');
@@ -571,4 +706,26 @@ async function validateHandoffs(): Promise<void> {
   const gated: string[] = [];
   await assert.rejects(attempt(() => false, bad, new Set(), gated), /handoff stopped/);
   assert.deepEqual(gated, ['first']);
+
+  // A stopped handoff keeps a landed goal visible as needing a decision, and a passing verification clears it.
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-handoff-status-'));
+  try {
+    mkdirSync(join(dir, 'escalations'));
+    writeFileSync(join(dir, 'escalations', 'first.json'), '{}');
+    const failureRow = { count: 1, reason: 'Landing first failed project verification; fix main and restart to continue' };
+    writeFileSync(join(dir, 'failures.json'), JSON.stringify({ first: failureRow }));
+    const entry = { id: 'first', title: 'First', priority: 1, dependsOn: [], contractHashes: [contractHash], approval: 'auto', source: 'fixture' } as const;
+    const dependent = { ...entry, id: 'second', dependsOn: ['first'] };
+    const landing = { commit: tip, time: 1, subject: 'Land', goalId: 'first', contractHash, files: [] };
+    const status = () => buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [entry, dependent], invalid: [] },
+      landings: { landings: [landing], rolledBack: [], truncated: false }, isAlive: () => true });
+    const held = status();
+    assert.equal(held.goalStates.first, 'escalated');
+    assert.equal(held.needsYou.find(item => item.kind === 'escalated')?.goalId, 'first');
+    assert.equal(held.goalStates.second, 'ready', 'landing credit for dependents is unchanged');
+    writeFileSync(join(dir, 'failures.json'), '{}');
+    assert.equal(status().goalStates.first, 'landed');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }

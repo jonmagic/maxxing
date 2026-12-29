@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openEngineEvents } from './native_events.ts';
+import { openFailureHistory } from './native_failures.ts';
 import { parseQueue } from './native_contracts.ts';
 import {
-  decodeSavedProposals, hasInvalidExpectedOutput, loopSnapshot, mergeRegressionChecks, readLandedTrailers, runLoop,
+  decodeSavedProposals, hasInvalidExpectedOutput, loopSnapshot, mergeRegressionChecks, readLandedTrailers, resetDismissedWindow, runLoop,
   singleGoalManifest, splitLoopManifest,
 } from './native_loop.ts';
 import { planPrompt, type ProposedGoal } from './native_planner.ts';
@@ -11,7 +16,34 @@ import { computeSteeringHash, parseSteeringConfig } from './native_steering.ts';
 
 const goal = (id: string, ...dependsOn: string[]) => ({ id, dependsOn });
 
+function validateMalformedGateEvidence(): void {
+  const state = mkdtempSync(join(tmpdir(), 'maxxing-gate-evidence-'));
+  try {
+    const history = openFailureHistory(state, openEngineEvents(state));
+    const hash = 'd'.repeat(64);
+    const bodies = ['{not json', '{"results":"nope"}', '{"results":[null]}',
+      JSON.stringify({ results: [{ passed: false, stdout: 7, stderr: 'token=private-key' }] })];
+    const attempts = [...bodies.map((_, i) => String(i).repeat(32)), 'e'.repeat(32)];
+    for (const [i, attempt] of attempts.entries()) {
+      if (i < bodies.length) {
+        mkdirSync(join(state, 'evidence', attempt), { recursive: true, mode: 0o700 });
+        writeFileSync(join(state, 'evidence', attempt, 'gate.json'), bodies[i]!, { mode: 0o600 });
+      }
+      history.record('goal', hash, { attempt, outcome: 'failed', category: 'check-failed', strategy: 'direct', timestamp: new Date().toISOString() });
+      const rows = history.evidence(hash) ?? [];
+      const row = rows[rows.length - 1] as { attempt: string; gate?: unknown };
+      assert.equal(row.attempt, attempt);
+      if (i < bodies.length) assert.equal(row.gate, 'unreadable', `malformed gate ${i} degrades to fallback evidence`);
+      else assert.equal(row.gate, undefined, 'missing gate stays summary-only');
+      assert.doesNotMatch(JSON.stringify(rows), /private-key/);
+    }
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+}
+
 export async function validateLoopPlannerFixture(): Promise<void> {
+  validateMalformedGateEvidence();
   const objective = ' Refresh the guide \u00e9 ';
   const queueSettings = {
     openAiCallsPerDay: 2,
@@ -286,6 +318,8 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     assert.equal(landed.size, workspace ? 4 : 0);
     assert.equal((state.get('proposals.json') as unknown[]).length, workspace ? 0 : 3);
   }
+  const batch = (ids: string[]) => JSON.stringify({ goals: ids.map((id, index) =>
+    ({ ...first, id, dependsOn: index === 0 ? [] : [ids[index - 1]], editableFiles: [readOnly], contextFiles: [], checks: [] })) });
   for (const ids of [['batch-a', 'batch-b'], ['batch-a', 'batch-b', 'batch-c']]) {
     const state = new Map<string, unknown>();
     const landed = new Set<string>();
@@ -316,9 +350,195 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     }
     assert.equal(treeReads, 1, 'target proposal admission reads the planner tree once for the batch');
   }
+  {
+    const state = new Map<string, unknown>();
+    let seen: { dismissedGoalIds?: unknown; friction?: unknown; held?: unknown } | undefined;
+    await assert.rejects(runLoop([], {
+      readLanded: () => new Set(),
+      runGoal() { assert.fail('Dispatched a dismissed goal'); },
+      reportFailure(_id, error) { throw error; },
+    }, {
+      objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
+      readTip: () => view.landingTip, readObjective: () => objective,
+      readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
+      async infer(_route, prompt) {
+        seen = JSON.parse(prompt);
+        return batch(['dismissed-old']);
+      },
+      now: () => wake, readFailures: () => null, readState: file => state.get(file),
+      writeState(file, value) { state.set(file, value); },
+    }, undefined, undefined, {
+      boundary: () => ({ stop: undefined, dismissed: new Set(['dismissed-old']), retries: new Set<string>() }),
+      retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+    }), /Invalid planner reply/);
+    assert.deepEqual(seen?.dismissedGoalIds, ['dismissed-old']);
+    assert.deepEqual(seen?.friction, []);
+    assert.deepEqual(seen?.held, []);
+    assert.equal(state.has('admitted.json'), false);
+    assert.equal('attention' in (seen ?? {}), false, 'attention is omitted when no hints are supplied');
+  }
+  const structured = [{
+    id: 'rescue-a', reason: 'stale', file: '/x/private/dir/native_loop.ts', changes: 7, emptyMentions: 3,
+    planningHint: `compare churn token=abc123 ${'p'.repeat(400)}`, researchHint: 'check empty mentions',
+  }, { id: 'rescue-b', reason: 'quiet', file: 'a.ts', changes: -1, emptyMentions: 1.5, planningHint: 42 }];
+  const lateNeglected = [
+    ...Array.from({ length: 5 }, (_, index) => ({ id: `busy${index}`, reason: 'noisy', file: `busy${index}.ts`, changes: 20, emptyMentions: 1 })),
+    { id: 'neglected-late', reason: 'quiet', file: 'quiet.ts', changes: 0, emptyMentions: 9 },
+  ];
+  assert.equal(lateNeglected.slice(0, 5).some(item => item.id === 'neglected-late'), false, 'source-order truncation drops the late neglected item');
+  for (const hints of [undefined, Array.from({ length: 8 }, (_, index) => ({ id: `n${index}`, reason: `stale ${index} token=abc123 ${'x'.repeat(400)}` })), structured, lateNeglected]) {
+    let seen: { attention?: Record<string, unknown>[] } | undefined;
+    await assert.rejects(runLoop([], {
+      readLanded: () => new Set(),
+      runGoal() { assert.fail('Dispatched a dismissed goal'); },
+      reportFailure(_id, error) { throw error; },
+    }, {
+      objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
+      readTip: () => view.landingTip, readObjective: () => objective,
+      readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
+      ...(hints && { readAttention: () => hints as never }),
+      async infer(_route, prompt) {
+        seen = JSON.parse(prompt);
+        return batch(['dismissed-old']);
+      },
+      now: () => wake, readFailures: () => null, readState: () => undefined,
+      writeState() {},
+    }, undefined, undefined, {
+      boundary: () => ({ stop: undefined, dismissed: new Set(['dismissed-old']), retries: new Set<string>() }),
+      retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+    }), /Invalid planner reply/);
+    if (!hints) assert.equal(seen && 'attention' in seen, false);
+    else if (hints === lateNeglected) {
+      assert.equal(seen?.attention?.length, 5);
+      assert.equal(seen?.attention?.[0]?.id, 'neglected-late', 'neglected workflow is ranked first');
+      assert.deepEqual(seen?.attention?.slice(1).map(item => item.id), ['busy0', 'busy1', 'busy2', 'busy3']);
+    } else if (hints === structured) {
+      const [a, b] = seen?.attention ?? [];
+      assert.equal(seen?.attention?.length, 2);
+      assert.equal(a?.file, 'private/dir/native_loop.ts');
+      assert.equal(b?.file, 'a.ts');
+      assert.equal(a?.changes, 7);
+      assert.equal(a?.emptyMentions, 3);
+      assert.ok(String(a?.planningHint).length <= 160 && !String(a?.planningHint).includes('abc123'));
+      assert.equal(a?.researchHint, 'check empty mentions');
+      assert.deepEqual(Object.keys(b ?? {}).sort(), ['file', 'id', 'reason'], 'invalid counters and hints are dropped');
+    } else {
+      assert.equal(seen?.attention?.length, 5);
+      assert.deepEqual(seen?.attention?.map(item => item.id), ['n0', 'n1', 'n2', 'n3', 'n4']);
+      assert.ok(seen?.attention?.every(item => String(item.reason).length <= 240 && !String(item.reason).includes('abc123') && Object.keys(item).length === 2));
+    }
+  }
+  {
+    const hillIds = ['hill-a', 'hill-b', 'hill-c', 'hill-d'];
+    const run = async (history: string[], injected?: boolean) => {
+      const entries = history.map((ambitionId, index) => ({
+        id: `past-${index}`, ambitionId, title: 'Past', body: 'Acceptance: ok', editableFiles: [readOnly], contextFiles: [],
+        checks: [{ args: ['true'], expectedOutput: '' }],
+      }));
+      let seen: { attention?: Record<string, unknown>[] } | undefined;
+      await assert.rejects(runLoop([], {
+        readLanded: () => new Set(entries.map(entry => entry.id)),
+        runGoal() { assert.fail('Dispatched a landed goal'); },
+        reportFailure(_id, error) { throw error; },
+      }, {
+        objective, reviewer, manifestGoals: [],
+        target: { scope: path => path === readOnly, checks: [['true']], workspace: true, hillIds },
+        readTip: () => view.landingTip, readObjective: () => objective,
+        readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
+        ...(injected && { readAttention: () => [{ id: 'given', reason: 'supplied' }] }),
+        async infer(_route, prompt) {
+          seen = JSON.parse(prompt);
+          return batch(['dismissed-old']);
+        },
+        now: () => wake, readFailures: () => null, readState: file => file === 'admitted.json' ? entries : undefined,
+        writeState() {},
+      }, undefined, undefined, {
+        boundary: () => ({ stop: undefined, dismissed: new Set(['dismissed-old']), retries: new Set<string>() }),
+        retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+      }), /Invalid planner reply/);
+      assert.ok(seen, 'planner prompt was captured');
+      return (seen as { attention?: Record<string, unknown>[] } | undefined)?.attention;
+    };
+    const rep = (id: string, count: number) => Array.from({ length: count }, () => id);
+    const hints = await run([...rep('hill-a', 3), ...rep('hill-b', 3), ...rep('unknown-hill', 4)]);
+    assert.deepEqual(hints?.map(item => item.id), ['hill-c', 'hill-d']);
+    assert.match(String(hints?.[0]?.reason), /admissions/);
+    assert.match(String(hints?.[0]?.planningHint), /not proof/);
+    assert.match(String(hints?.[0]?.researchHint), /control/);
+    assert.ok(!JSON.stringify(hints).includes('unknown-hill'), 'unknown history identifiers are never emitted');
+    assert.deepEqual((await run([...rep('hill-c', 5), ...rep('hill-a', 13), ...rep('hill-b', 12)]))?.map(item => item.id), ['hill-c', 'hill-d'],
+      'admissions outside the last 25 do not represent a hill');
+    const sparse = await run([...rep('hill-a', 2), ...rep('hill-b', 2), ...rep('unknown-hill', 21)]);
+    assert.deepEqual(sparse?.map(item => item.id), ['hill-c', 'hill-d'], 'unknown identifiers are not evidence');
+    assert.ok(!JSON.stringify(sparse).includes('unknown-hill'));
+    assert.deepEqual((await run(rep('hill-a', 4)))?.map(item => item.id), ['hill-b', 'hill-c', 'hill-d'],
+      'few matching admissions still surface absent active hills');
+    assert.deepEqual((await run(rep('unknown-hill', 3)))?.map(item => item.id), hillIds, 'only unknown admissions leave every active hill absent');
+    assert.equal(await run([...rep('hill-a', 3), ...rep('hill-b', 3), ...rep('hill-c', 2), ...rep('hill-d', 2)]), undefined, 'all hills represented');
+    assert.equal(await run([]), undefined, 'missing history');
+    assert.deepEqual((await run(rep('hill-a', 6), true))?.map(item => item.id), ['given', 'hill-b', 'hill-c', 'hill-d'],
+      'supplied file attention is merged ahead of admission-gap hints');
+    assert.deepEqual((await run([...rep('hill-a', 3), ...rep('hill-b', 3), ...rep('hill-c', 2), ...rep('hill-d', 2)], true))?.map(item => item.id), ['given'],
+      'supplied attention alone when every hill is represented');
+    assert.ok(!JSON.stringify(await run(rep('hill-a', 6), true)).includes('unknown'), 'unknown hills stay omitted in merged hints');
+  }
+  {
+    resetDismissedWindow();
+    const tick = async (dismissed: Set<string>, proposed = 'dismissed-none') => {
+      const state = new Map<string, unknown>();
+      const dispatched: string[] = [];
+      let seen: { dismissedGoalIds?: string[]; held?: unknown } | undefined;
+      const run = runLoop([], {
+        readLanded: () => new Set(dispatched),
+        runGoal(id) { dispatched.push(id); },
+        reportFailure(_id, error) { throw error; },
+      }, {
+        objective, reviewer, manifestGoals: [], target: { scope: path => path === readOnly, checks: [['true']], workspace: true },
+        readTip: () => view.landingTip, readObjective: () => objective,
+        readTree: () => ({ paths: [readOnly], sizes: new Map([[readOnly, 100]]) }),
+        async infer(_route, prompt) {
+          seen = JSON.parse(prompt);
+          return batch([proposed]);
+        },
+        now: () => wake, readFailures: () => null, readState: file => state.get(file),
+        writeState(file, value) { state.set(file, value); },
+      }, undefined, undefined, {
+        boundary: () => ({ stop: undefined, dismissed, retries: new Set<string>() }),
+        retry: () => undefined, async approve() { assert.fail('Unexpected approval'); },
+      });
+      if (dismissed.has(proposed)) {
+        await assert.rejects(run, /Invalid planner reply/);
+        assert.deepEqual(dispatched, []);
+      } else {
+        await run;
+        assert.deepEqual(dispatched, [proposed]);
+      }
+      assert.deepEqual(seen?.held, []);
+      return seen?.dismissedGoalIds;
+    };
+    const ids = Array.from({ length: 25 }, (_, index) => `d${String(index + 1).padStart(2, '0')}`);
+    const dismissed = new Set(ids);
+    assert.deepEqual(await tick(dismissed), ids.slice(-20));
+    dismissed.add('a-newest');
+    const second = await tick(dismissed);
+    assert.deepEqual(second, [...ids.slice(-19), 'a-newest']);
+    assert.notDeepEqual(second, [...dismissed].sort().slice(-20), 'window is recency, not lexicographic tail');
+    dismissed.add('b-newer');
+    dismissed.add('c-newer');
+    const third = await tick(dismissed);
+    assert.deepEqual(third, [...ids.slice(-17), 'a-newest', 'b-newer', 'c-newer']);
+    assert.equal(third?.includes('d01'), false);
+    assert.deepEqual(await tick(dismissed, 'd01'), third);
+    dismissed.delete('d01');
+    assert.equal((await tick(dismissed, 'd01'))?.includes('d01'), false);
+    resetDismissedWindow();
+    const producerOrder = [...ids].reverse();
+    assert.deepEqual(await tick(new Set(producerOrder)), producerOrder.slice(-20), 'initial window keeps producer order');
+    resetDismissedWindow();
+  }
   const cases: {
     name: string;
-    last?: PassRecord;
+    last?: unknown;
     now?: number;
     raw?: string;
     prior?: ProposedGoal[];
@@ -460,6 +680,16 @@ export async function validateLoopPlannerFixture(): Promise<void> {
     },
     { name: 'cooldown skips', last: last(2), now: wake - 1, line: 'plan skipped: cooldown' },
     { name: 'three empty passes skip after cooldown', last: last(3), line: 'plan skipped: empty-pass-limit' },
+    ...[
+      ['malformed record', 'not-a-record'],
+      ['missing fields', { ambitionHash: view.ambitionHash }],
+      ['non-finite finishedAt', { ...last(2), finishedAt: null }],
+      ['non-integer emptyPasses', { ...last(2), emptyPasses: 1.5 }],
+      ['negative emptyPasses', { ...last(2), emptyPasses: -1 }],
+    ].map(([reason, record]) => ({
+      name: `${reason} in planner.json is ignored and planning proceeds`,
+      last: record, now: wake - 1, raw: empty, emptyPasses: 1, line: 'planned none:  Nothing timely ',
+    })),
     {
       name: 'new main tip resets the empty count', last: { ...last(3), landingTip: 'old-tip' }, raw: empty,
       emptyPasses: 1, line: 'planned none:  Nothing timely ',

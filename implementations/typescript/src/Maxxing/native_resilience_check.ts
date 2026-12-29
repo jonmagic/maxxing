@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openConnectivity, providerFailure } from './native_connectivity.ts';
 import { openEngineEvents } from './native_events.ts';
 import { canRepairCandidate, classifyFailure, EngineFailure, failureSignature, goalAttempts, isCounted,
   nextStrategy, openFailureHistory, oscillates, strategyInstruction, type AttemptRecord } from './native_failures.ts';
+import { derivePreventionTasks, findImprovementProposals } from './native_improvements.ts';
 import { runLoop } from './native_loop.ts';
 import { planTargetProposals, targetProposal } from './native_planner.ts';
 import { buildTriagePrompt, canRunTriage, parseTriageReply } from './native_triage.ts';
@@ -14,6 +15,9 @@ import { detectLandedReversal, validateAllowReversalGlobs, type LandedCommitSnap
 import { applyReviewerBaseline, compareReviewerBaseline, corpusHash, evaluateReviewerCorpus, formatEvalReport,
   formatEvalReportJson, starterReviewerCorpus } from './native_eval_reviewer.ts';
 import { reviewVerdict } from './native_review.ts';
+import { buildOperatorStatus, formatOperatorStatus } from './native_status.ts';
+import { appendEvent } from './native_operator_state.ts';
+import { landedGoalIds, parseLandingLog } from './native_landings.ts';
 
 function validateReversalGuard(): void {
   const live: LandedCommitSnapshot[] = [
@@ -232,7 +236,324 @@ async function validateProposalProvenance(): Promise<void> {
   }
 }
 
+function validateHeartbeatAttemptNumber(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-heartbeat-'));
+  const record = { version: 1, pid: process.pid, goalId: 'one', attemptId: 'attempt-1',
+    startedAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:01.000Z' };
+  const status = (extra: Record<string, unknown>) => {
+    writeFileSync(join(dir, 'active-attempt.json'), JSON.stringify({ ...record, ...extra }));
+    return buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true });
+  };
+  try {
+    const control = status({});
+    assert.equal(control.active?.attemptNumber, 1);
+    assert.equal(control.warnings.includes('active-attempt.json: invalid heartbeat'), false);
+    assert.equal(status({ attemptNumber: 3 }).active?.attemptNumber, 3);
+    for (const bad of [0, -1, 1.5, Number.NaN, '2', null]) {
+      const result = status({ attemptNumber: bad });
+      assert.equal(result.active, undefined);
+      assert.ok(result.warnings.includes('active-attempt.json: invalid heartbeat'));
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function validateLandedHeldProposals(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-held-'));
+  try {
+    writeFileSync(join(dir, 'proposals.json'), JSON.stringify([
+      { id: 'held-landed', title: 'Landed', reason: 'needs-human' },
+      { id: 'held-open', title: 'Open', reason: 'needs-human' },
+    ]));
+    const landing = { commit: 'c'.repeat(40), time: 1, subject: 'Land', goalId: 'held-landed', files: [] };
+    const status = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [landing], rolledBack: [], truncated: false }, isAlive: () => true });
+    const text = JSON.stringify(status.needsYou);
+    assert.equal(text.includes('held-landed'), false);
+    assert.equal(text.includes('held-open'), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function validateMixedHashLandings(): void {
+  const current = 'a'.repeat(64);
+  const stale = 'b'.repeat(64);
+  const record = (digit: string, trailers: string): string => `\x1e${digit.repeat(40)}\x1f1\x1fLand\x1f${trailers}\x1f\n`;
+  const landed = (output: string): string[] => [...landedGoalIds(parseLandingLog(output).landings,
+    [{ id: 'mixed', contractHashes: [current] }])];
+  const mixed = record('1', `Goal-Id: mixed\nContract-Hash: ${stale}\n`) + record('2', 'Goal-Id: mixed\n');
+  assert.deepEqual(landed(mixed), ['mixed'], 'hashed and hashless landings for one goal are credited');
+  assert.deepEqual(landed(record('1', `Goal-Id: mixed\nContract-Hash: ${stale}\n`)
+    + record('2', `Goal-Id: mixed\nContract-Hash: ${'c'.repeat(64)}\n`)), [], 'only mismatched hashed landings stay uncredited');
+  assert.deepEqual(landed(record('2', `Goal-Id: mixed\nContract-Hash: ${current}\n`)), ['mixed']);
+  for (const trailers of ['Goal-Id: mixed\ngoal-id: mixed\n', 'Goal-Id: mixed\nGOAL-ID:\n', `Goal-Id: mixed\nContract-Hash: ${current}\ncontract-hash: ${current}\n`,
+    'Goal-Id: mixed\nContract-Hash:\ncontract-hash: \n']) {
+    assert.deepEqual(landed(record('3', trailers)), [], `duplicate trailers rejected: ${JSON.stringify(trailers)}`);
+  }
+}
+
+function validateRollbackOrder(): void {
+  const target = '1'.repeat(40);
+  const record = (hash: string, trailers: string): string => `\x1e${hash}\x1f1\x1fLand\x1f${trailers}\x1f\n`;
+  const landed = (output: string): string[] => [...landedGoalIds(parseLandingLog(output).landings, [{ id: 'rb', contractHashes: [] }])];
+  const land = record(target, 'Goal-Id: rb\n');
+  const rollback = record('2'.repeat(40), `Rollback-Of: ${target}\n`);
+  assert.deepEqual(landed(rollback + land), [], 'newest-first rollback suppresses the landing');
+  assert.deepEqual(landed(land + rollback), [], 'out-of-order rollback still suppresses the landing');
+  assert.deepEqual(landed(land + record('2'.repeat(40), `rollback-of: ${target}\n`)), ['rb'], 'rollback trailer is case-exact');
+  assert.deepEqual(landed(land), ['rb']);
+}
+
+function validateEscalatedSummaryRedaction(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-escalated-'));
+  const goal = { id: 'esc-goal', title: 'Escalated', priority: 1, dependsOn: [], contractHashes: ['a'.repeat(64)],
+    approval: 'auto', source: 'fixture' } as const;
+  try {
+    mkdirSync(join(dir, 'escalations'));
+    writeFileSync(join(dir, 'escalations', 'esc-goal.json'), '{}');
+    writeFileSync(join(dir, 'events.jsonl'), `${JSON.stringify({ version: 1, ts: '2026-01-01T00:00:00.000Z', kind: 'goal.escalated',
+      goalId: 'esc-goal', category: 'check-failed', summary: 'token=abc123SECRET\u001b[31m\nsk-live999 https://u:p@example.com/x' })}\n`);
+    const status = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [goal], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true });
+    const item = status.needsYou.find(entry => entry.kind === 'escalated');
+    assert.ok(item);
+    assert.equal(/abc123SECRET|sk-live999|u:p@|[\u0000-\u001f\u007f-\u009f]/.test(item.summary), false);
+    assert.ok(item.summary.endsWith('(check-failed)'));
+    assert.equal(item.retryResetsFailures, true);
+    assert.ok(item.command.includes('esc-goal'));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function validateNeedsYouLimitGuard(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-limit-'));
+  try {
+    writeFileSync(join(dir, 'proposals.json'), JSON.stringify(Array.from({ length: 7 }, (_, index) =>
+      ({ id: `held-${index}`, title: `Held ${index}`, reason: 'needs-human' }))));
+    const status = (needsYouLimit: number) => buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, needsYouLimit });
+    const all = status(Infinity);
+    assert.equal(all.needsYou.length, 7);
+    assert.equal(all.needsYouOverflow, 0);
+    for (const bad of [Number.NaN, -1, 1.5, -Infinity]) {
+      const result = status(bad);
+      assert.equal(result.needsYou.length, 5);
+      assert.equal(result.needsYouOverflow, 2);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function validateProviderHealthUnusableCategory(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-health-'));
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  const status = (providers: Record<string, unknown>) => {
+    writeFileSync(join(dir, 'provider-health.json'), JSON.stringify({ providers }));
+    return buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+  };
+  const healthy = { status: 'ok', consecutiveFailures: 0, backoffUntil: null, lastCategory: null, updatedAt: '' };
+  const blocked = (lastCategory: unknown) => ({ status: 'down', consecutiveFailures: 3,
+    backoffUntil: '2026-01-02T00:00:00.000Z', lastCategory, updatedAt: '' });
+  const warning = 'Invalid provider-health.json';
+  try {
+    const control = status({ alpha: healthy });
+    assert.equal(control.warnings.includes(warning), false);
+    assert.equal(status({ alpha: healthy, beta: blocked('rate-limit') }).warnings.includes(warning), false);
+    const mixed = status({ alpha: healthy, beta: blocked('mystery') });
+    assert.ok(mixed.warnings.includes(warning));
+    assert.equal(mixed.providers.length, 2);
+    assert.equal(mixed.providers.find(provider => provider.name === 'beta')?.backingOff, true);
+    assert.equal(mixed.providers.find(provider => provider.name === 'alpha')?.backingOff, false);
+    assert.equal(mixed.warnings.some(text => text.includes('mystery') || text.includes('beta')), false);
+    for (const bad of [0, {}]) {
+      const nonString = status({ alpha: healthy, beta: blocked(bad) });
+      assert.ok(nonString.warnings.includes(warning));
+      assert.equal(nonString.providers.find(provider => provider.name === 'beta')?.backingOff, true);
+      assert.equal(nonString.warnings.some(text => text.includes('beta')), false);
+    }
+    for (const bad of [0, {}, '']) {
+      const badDeadline = status({ alpha: healthy, beta: { ...blocked('rate-limit'), backoffUntil: bad } });
+      assert.ok(badDeadline.warnings.includes(warning));
+      assert.equal(badDeadline.providers.length, 2);
+      assert.ok(badDeadline.providers.some(provider => provider.name === 'beta' && provider.status === 'down'));
+      assert.equal(badDeadline.warnings.some(text => text.includes('beta')), false);
+    }
+    const omitted = blocked(null) as Record<string, unknown>;
+    delete omitted.lastCategory;
+    assert.equal(status({ alpha: healthy, beta: omitted }).warnings.includes(warning), false);
+    assert.equal(status({ alpha: healthy, beta: blocked(null) }).warnings.includes(warning), false);
+    // JSON.stringify turns NaN/Infinity into null, so write raw text for the Infinity case.
+    for (const bad of [null, 'three', {}, true]) {
+      const badCount = status({ alpha: healthy, beta: { ...blocked('rate-limit'), consecutiveFailures: bad } });
+      assert.ok(badCount.warnings.includes(warning));
+      assert.equal(badCount.providers.length, 2);
+      assert.equal(badCount.providers.find(provider => provider.name === 'alpha')?.backingOff, false);
+      assert.equal(badCount.warnings.some(text => text.includes('beta') || text.includes('three')), false);
+    }
+    writeFileSync(join(dir, 'provider-health.json'),
+      `{"providers":{"alpha":${JSON.stringify(healthy)},"beta":${JSON.stringify(blocked('rate-limit')).replace('"consecutiveFailures":3', '"consecutiveFailures":1e999')}}}`);
+    const infinite = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+    assert.ok(infinite.warnings.includes(warning));
+    assert.equal(infinite.providers.length, 2);
+    assert.equal(infinite.providers.every(provider => Number.isFinite(provider.consecutiveFailures)), true);
+    const garbled = status({ alpha: healthy, beta: { ...blocked('rate-limit'), backoffUntil: 'not-a-time' } });
+    assert.ok(garbled.warnings.includes(warning));
+    assert.equal(garbled.providers.length, 2);
+    assert.ok(garbled.providers.some(provider => provider.name === 'beta' && provider.status === 'down'));
+    assert.equal(garbled.warnings.some(text => text.includes('not-a-time') || text.includes('beta')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function validateProviderFailureRetainedWhileBackedOff(): void {
+  const dir = mkdtempSync(join(tmpdir(), 'maxxing-retain-'));
+  const now = new Date('2026-01-01T00:00:00.000Z');
+  const event = (kind: string, attemptId: string, category?: string) => JSON.stringify({ version: 1, ts: '2026-01-01T00:00:00.000Z',
+    kind, goalId: 'g', attemptId, summary: '', ...(category ? { category } : {}) });
+  const status = (backingOff: boolean) => {
+    writeFileSync(join(dir, 'events.jsonl'), [event('attempt.started', 'a1'), event('attempt.failed', 'a1', 'rate-limit'),
+      event('attempt.started', 'a2'), event('attempt.failed', 'a2', 'check-failed')].join('\n') + '\n');
+    writeFileSync(join(dir, 'provider-health.json'), JSON.stringify({ providers: { alpha: backingOff
+      ? { status: 'down', consecutiveFailures: 3, backoffUntil: '2026-01-02T00:00:00.000Z', lastCategory: 'rate-limit', updatedAt: '' }
+      : { status: 'ok', consecutiveFailures: 0, backoffUntil: null, lastCategory: null, updatedAt: '' } } }));
+    return buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+      landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+  };
+  try {
+    const admission = (...rows: string[]) => {
+      writeFileSync(join(dir, 'events.jsonl'), rows.join('\n') + '\n');
+      rmSync(join(dir, 'provider-health.json'), { force: true });
+      const built = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+        landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+      return { built, text: formatOperatorStatus(built) };
+    };
+    const blockedAdmission = admission(event('attempt.started', 'a1'), event('attempt.failed', 'a1', 'budget-exhausted'));
+    assert.deepEqual(blockedAdmission.built.resourceAdmissionBlock, { goalId: 'g' });
+    assert.equal(blockedAdmission.built.lastProviderFailure, undefined);
+    assert.equal(blockedAdmission.built.readyFailures, undefined);
+    assert.match(blockedAdmission.text, /Resource admission: g blocked by machine\/quota admission/);
+    const reasoned = (summary: string) => admission(event('attempt.started', 'a1'),
+      JSON.stringify({ version: 1, ts: '2026-01-01T00:00:00.000Z', kind: 'attempt.failed', goalId: 'g', attemptId: 'a1', category: 'budget-exhausted', summary }));
+    for (const reason of ['machine', 'quota', 'forecast']) {
+      const specific = reasoned(`Resource admission wait: ${reason}`);
+      assert.deepEqual(specific.built.resourceAdmissionBlock, { goalId: 'g', reason });
+      assert.match(specific.text, new RegExp(`Resource admission: g blocked by ${reason} admission`));
+    }
+    const malformed = reasoned('Resource admission wait: disk');
+    assert.deepEqual(malformed.built.resourceAdmissionBlock, { goalId: 'g' });
+    assert.match(malformed.text, /blocked by machine\/quota admission/);
+    const recovered = admission(event('attempt.failed', 'a1', 'budget-exhausted'), event('attempt.succeeded', 'a2'));
+    assert.equal(recovered.built.resourceAdmissionBlock, undefined);
+    assert.doesNotMatch(recovered.text, /Resource admission/);
+    const providerOnly = admission(event('attempt.failed', 'a1', 'rate-limit'));
+    assert.equal(providerOnly.built.resourceAdmissionBlock, undefined);
+    assert.equal(status(false).lastProviderFailure, undefined);
+    assert.deepEqual(status(true).lastProviderFailure, { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
+    const downStatus = (backoffUntil: string | null) => {
+      writeFileSync(join(dir, 'events.jsonl'), [event('attempt.started', 'a1'), event('attempt.failed', 'a1', 'rate-limit')].join('\n') + '\n');
+      writeFileSync(join(dir, 'provider-health.json'), JSON.stringify({ providers: { alpha:
+        { status: 'down', consecutiveFailures: 3, backoffUntil, lastCategory: 'rate-limit', updatedAt: '' } } }));
+      const built = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+        landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+      return { built, text: formatOperatorStatus(built) };
+    };
+    for (const expired of [null, '2025-12-31T00:00:00.000Z']) {
+      const { built, text } = downStatus(expired);
+      assert.equal(built.providers[0]?.backingOff, false);
+      assert.match(text, /Provider: alpha down \(rate-limit\) - no active backoff, recovery possible now/);
+      assert.doesNotMatch(text, /Engine: backoff/);
+      assert.deepEqual(built.warnings, []);
+    }
+    const blocked = downStatus('2026-01-02T00:00:00.000Z');
+    assert.equal(blocked.built.providers[0]?.backingOff, true);
+    assert.match(blocked.text, /Provider: alpha down until 2026-01-02T00:00:00.000Z \(rate-limit\)/);
+    assert.doesNotMatch(blocked.text, /recovery possible/);
+    assert.match(blocked.text, /Engine: backoff/);
+    assert.deepEqual(blocked.built.lastProviderFailure, { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
+    const phased = (phase: string) => JSON.stringify({ version: 1, ts: '2026-01-01T00:00:00.000Z', kind: 'attempt.phase',
+      goalId: 'g', attemptId: 'a1', summary: `Attempt phase: ${phase}` });
+    const interleaved = (withPhase: boolean, phase = 'reviewing') => {
+      writeFileSync(join(dir, 'events.jsonl'), [event('attempt.started', 'a1'), ...(withPhase ? [phased(phase)] : []),
+        event('attempt.started', 'a2'), event('attempt.failed', 'a2', 'check-failed'), event('attempt.succeeded', 'a3'),
+        event('attempt.failed', 'a1', 'rate-limit'), event('attempt.failed', 'a4', 'check-failed')].join('\n') + '\n');
+      return buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+        landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now }).lastProviderFailure;
+    };
+    assert.deepEqual(interleaved(true, 'reviewing'), { goalId: 'g', category: 'rate-limit', phase: 'reviewing' });
+    assert.deepEqual(interleaved(true, 'building'), { goalId: 'g', category: 'rate-limit', phase: 'building' });
+    assert.deepEqual(interleaved(false), { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
+    const unusable = (raw: string) => {
+      writeFileSync(join(dir, 'events.jsonl'), [event('attempt.started', 'a1'), event('attempt.failed', 'a1', 'rate-limit')].join('\n') + '\n');
+      writeFileSync(join(dir, 'provider-health.json'), raw);
+      return buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+        landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+    };
+    for (const raw of ['{not json', JSON.stringify({ providers: [] })]) {
+      const built = unusable(raw);
+      assert.ok(built.warnings.includes('Invalid provider-health.json'));
+      assert.equal(built.lastProviderFailure, undefined);
+      assert.equal(built.providerBlockingUnknown, true);
+      assert.match(formatOperatorStatus(built), /Provider recovery: unknown/);
+    }
+    for (const raw of ['{not json', JSON.stringify({ providers: [] })]) {
+      writeFileSync(join(dir, 'events.jsonl'), [event('attempt.started', 'a1'), event('attempt.failed', 'a1', 'check-failed')].join('\n') + '\n');
+      writeFileSync(join(dir, 'provider-health.json'), raw);
+      const noEvidence = buildOperatorStatus({ target: dir, stateDir: dir, goals: { goals: [], invalid: [] },
+        landings: { landings: [], rolledBack: [], truncated: false }, isAlive: () => true, now });
+      assert.ok(noEvidence.warnings.includes('Invalid provider-health.json'));
+      assert.equal(noEvidence.providerBlockingUnknown, undefined);
+      assert.equal(formatOperatorStatus(noEvidence).includes('Provider recovery: unknown'), false);
+    }
+    const mixed = unusable(JSON.stringify({ providers: {
+      alpha: { status: 'down', consecutiveFailures: 3, backoffUntil: '2026-01-02T00:00:00.000Z', lastCategory: 'rate-limit', updatedAt: '' },
+      beta: 'corrupt' } }));
+    assert.ok(mixed.warnings.includes('Invalid provider-health.json'));
+    assert.equal(mixed.providers.find(provider => provider.name === 'alpha')?.backingOff, true);
+    assert.deepEqual(mixed.lastProviderFailure, { goalId: 'g', category: 'rate-limit', phase: 'unknown' });
+    const mixedBadBackoff = unusable(JSON.stringify({ providers: {
+      alpha: { status: 'down', consecutiveFailures: 3, backoffUntil: '2026-01-02T00:00:00.000Z', lastCategory: 'bogus', updatedAt: '' },
+      beta: 'corrupt' } }));
+    assert.ok(mixedBadBackoff.warnings.includes('Invalid provider-health.json'));
+    assert.equal(mixedBadBackoff.lastProviderFailure, undefined);
+    assert.equal(mixedBadBackoff.providerBlockingUnknown, undefined);
+    assert.equal(mixedBadBackoff.providers.find(provider => provider.name === 'alpha')?.backingOff, true);
+    assert.doesNotMatch(formatOperatorStatus(mixedBadBackoff), /Provider recovery: unknown/);
+    assert.equal(formatOperatorStatus(mixed).includes('Provider recovery: unknown'), false);
+    assert.equal(mixed.providerBlockingUnknown, undefined);
+    const healthyBuilt = unusable(JSON.stringify({ providers: { alpha:
+      { status: 'ok', consecutiveFailures: 0, backoffUntil: null, lastCategory: null, updatedAt: '' } } }));
+    assert.deepEqual(healthyBuilt.warnings, []);
+    assert.equal(formatOperatorStatus(healthyBuilt).includes('Provider recovery'), false);
+    for (const backoffUntil of ['not-a-date', 7, '']) {
+      const built = unusable(JSON.stringify({ providers: { alpha:
+        { status: 'down', consecutiveFailures: 3, backoffUntil, lastCategory: 'rate-limit', updatedAt: '' } } }));
+      assert.ok(built.warnings.includes('Invalid provider-health.json'));
+      const text = formatOperatorStatus(built);
+      assert.doesNotMatch(text, /recovery possible now/);
+      if (built.providers.length) assert.match(text, /Provider: alpha down.*recovery state unknown/);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export async function validateResilienceFixture(): Promise<void> {
+  validateHeartbeatAttemptNumber();
+  validateProviderFailureRetainedWhileBackedOff();
+  validateProviderHealthUnusableCategory();
+  validateNeedsYouLimitGuard();
+  validateEscalatedSummaryRedaction();
+  validateLandedHeldProposals();
+  validateMixedHashLandings();
+  validateRollbackOrder();
   await validateProposalProvenance();
   await validateLandedOnlyDependency();
   validateReversalGuard();
@@ -301,6 +622,218 @@ export async function validateResilienceFixture(): Promise<void> {
     assert.match(file, /^improve-[a-f0-9]{20}\.json$/);
     assert.deepEqual(duplicates, []);
     assert.deepEqual(read(`improvements/${file}`).goals.sort(), ['one', 'two']);
+
+    const duplicateState = mkdtempSync(join(tmpdir(), 'maxxing-duplicate-'));
+    try {
+      const signature = failureSignature('check-failed', 'shared failure');
+      const failed = (attempt: string) => ({ attempt, strategy: 'direct', outcome: 'failed', category: 'check-failed',
+        timestamp: '2026-01-01T00:00:00Z', signature });
+      writeFileSync(join(duplicateState, 'attempt-history.json'), JSON.stringify({
+        ['1'.repeat(64)]: { goalId: 'g1', history: { attempts: [failed('dup'), failed('u1')] } },
+        ['2'.repeat(64)]: { goalId: 'g2', history: { attempts: [failed('dup'), failed('u2')] } },
+      }));
+      const { proposals } = findImprovementProposals(duplicateState);
+      assert.equal(proposals.length, 1);
+      assert.deepEqual(proposals[0].goals, ['g1', 'g2']);
+      assert.equal(proposals[0].occurrences, 4);
+      writeFileSync(join(duplicateState, 'events.jsonl'), '{"version":1,');
+      assert.throws(() => findImprovementProposals(duplicateState), /Incomplete event journal/);
+    } finally {
+      rmSync(duplicateState, { recursive: true });
+    }
+
+    for (const [counts, expected] of [[[0, -2], 0], [[0.5, 0], 0], [[5, 1], 6]] as const) {
+      const ledgerState = mkdtempSync(join(tmpdir(), 'maxxing-ledger-'));
+      try {
+        writeFileSync(join(ledgerState, 'failures.json'), JSON.stringify({
+          g1: { reason: 'shared ledger failure', count: counts[0] },
+          g2: { reason: 'shared ledger failure', count: counts[1] },
+        }));
+        const { proposals } = findImprovementProposals(ledgerState);
+        assert.equal(proposals.length, expected ? 1 : 0);
+        if (expected) assert.equal(proposals[0].occurrences, expected);
+      } finally {
+        rmSync(ledgerState, { recursive: true });
+      }
+    }
+
+    for (const [reason, visible, hidden] of [
+      ['x', 'Latest recorded reason: x', undefined],
+      ['failed token=abc123secret at https://user:pw@example.com/p Bearer zzz9 ghp_abcdef123',
+        'Latest recorded reason: failed [redacted] at [redacted URL]', /abc123secret|user:pw|zzz9|ghp_abcdef123/],
+    ] as const) {
+      const reasonState = mkdtempSync(join(tmpdir(), 'maxxing-reason-'));
+      try {
+        writeFileSync(join(reasonState, 'failures.json'), JSON.stringify({
+          g1: { reason, count: 1 }, g2: { reason, count: 1 },
+        }));
+        const { markdownDraft } = findImprovementProposals(reasonState).proposals[0];
+        assert.ok(markdownDraft.includes(visible));
+        if (hidden) assert.doesNotMatch(markdownDraft, hidden);
+      } finally {
+        rmSync(reasonState, { recursive: true });
+      }
+    }
+
+    for (const history of [undefined, '{}']) {
+      const emptyState = mkdtempSync(join(tmpdir(), 'maxxing-empty-journal-'));
+      try {
+        if (history) writeFileSync(join(emptyState, 'attempt-history.json'), history);
+        assert.deepEqual(findImprovementProposals(emptyState).proposals, []);
+        assert.deepEqual(derivePreventionTasks(emptyState), []);
+        writeFileSync(join(emptyState, 'events.jsonl'), '{"version":1,');
+        assert.throws(() => findImprovementProposals(emptyState), /Incomplete event journal/);
+      } finally {
+        rmSync(emptyState, { recursive: true });
+      }
+    }
+
+    const legacyState = mkdtempSync(join(tmpdir(), 'maxxing-legacy-'));
+    try {
+      const signature = failureSignature('check-failed', 'shared failure');
+      const row = (attempt: string, signed: boolean) => ({ attempt, strategy: 'direct', outcome: 'failed',
+        category: 'check-failed', timestamp: '2026-01-01T00:00:00Z', ...(signed ? { signature } : {}) });
+      const goals = [['a-signed', '1', true], ['b-legacy', '2', false]] as const;
+      writeFileSync(join(legacyState, 'attempt-history.json'), JSON.stringify(Object.fromEntries(goals.map(
+        ([goalId, digit, signed]) => [digit.repeat(64), { goalId,
+          history: { diagnostic: 'shared failure', attempts: [row(`${goalId}-1`, signed), row(`${goalId}-2`, signed)] } }]))));
+      for (const [goalId, digit] of goals) {
+        const common = { goalId, contractHash: digit.repeat(64), summary: 'Fixture' };
+        for (const n of ['1', '2']) {
+          appendEvent(legacyState, { ...common, kind: 'attempt.started', attemptId: `${goalId}-${n}` });
+          appendEvent(legacyState, { ...common, kind: 'attempt.failed', attemptId: `${goalId}-${n}`, category: 'check-failed' });
+        }
+      }
+      const [proposal] = findImprovementProposals(legacyState).proposals;
+      assert.deepEqual(proposal.retryReplay, { discoveryGoal: 'a-signed', repeated: 1, changed: 0, successesAtRisk: 0,
+        unscored: 0, recommendation: 'investigate' });
+      appendFileSync(join(legacyState, 'events.jsonl'), '{"version":1,');
+      assert.throws(() => findImprovementProposals(legacyState), /Incomplete event journal/);
+    } finally {
+      rmSync(legacyState, { recursive: true });
+    }
+
+    const ambiguousState = mkdtempSync(join(tmpdir(), 'maxxing-ambiguous-'));
+    try {
+      const signature = failureSignature('check-failed', 'shared failure');
+      const row = (attempt: string) => ({ attempt, strategy: 'direct', outcome: 'failed', category: 'check-failed',
+        timestamp: '2026-01-01T00:00:00Z', signature });
+      const goals = [['a', '5', ['a-1', 'a-2']], ['b', '6', ['dup', 'dup']]] as const;
+      writeFileSync(join(ambiguousState, 'attempt-history.json'), JSON.stringify(Object.fromEntries(goals.map(
+        ([goalId, digit, ids]) => [digit.repeat(64), { goalId, history: { attempts: ids.map(row) } }]))));
+      for (const [goalId, digit, ids] of goals) {
+        for (const id of ids) {
+          const common = { goalId, contractHash: digit.repeat(64), summary: 'Fixture' };
+          appendEvent(ambiguousState, { ...common, kind: 'attempt.started', attemptId: id });
+          appendEvent(ambiguousState, { ...common, kind: 'attempt.failed', attemptId: id, category: 'check-failed' });
+        }
+      }
+      const [proposal] = findImprovementProposals(ambiguousState).proposals;
+      assert.ok(proposal.retryReplay && proposal.retryReplay.unscored > 0);
+      assert.equal(proposal.retryReplay.repeated, 0);
+      assert.equal(proposal.retryReplay.recommendation, 'insufficient-evidence');
+    } finally {
+      rmSync(ambiguousState, { recursive: true });
+    }
+
+    for (const [between, expected, other] of [
+      [undefined, { repeated: 1, unscored: 0 }, undefined],
+      ['approval.stale', { repeated: 0, unscored: 1 }, undefined],
+      ['approval.decided', { repeated: 0, unscored: 1 }, undefined],
+      ['approval.decided', { repeated: 1, unscored: 0 }, 'c'],
+      ['action.applied', { repeated: 1, unscored: 0 }, 'c'],
+    ] as const) {
+      const interventionState = mkdtempSync(join(tmpdir(), 'maxxing-intervention-'));
+      try {
+        const signature = failureSignature('check-failed', 'shared failure');
+        const row = (attempt: string) => ({ attempt, strategy: 'direct', outcome: 'failed', category: 'check-failed',
+          timestamp: '2026-01-01T00:00:00Z', signature });
+        writeFileSync(join(interventionState, 'attempt-history.json'), JSON.stringify(Object.fromEntries(['a', 'b'].map(
+          (goalId, i) => [String(i + 3).repeat(64), { goalId,
+            history: { attempts: [row(`${goalId}-1`), row(`${goalId}-2`)] } }]))));
+        for (const [i, goalId] of ['a', 'b'].entries()) {
+          const common = { goalId, contractHash: String(i + 3).repeat(64), summary: 'Fixture' };
+          for (const n of ['1', '2']) {
+            if (goalId === 'b' && n === '2' && between) appendEvent(interventionState, { ...common, ...(other && { goalId: other }), kind: between, attemptId: 'b-1' });
+            appendEvent(interventionState, { ...common, kind: 'attempt.started', attemptId: `${goalId}-${n}` });
+            appendEvent(interventionState, { ...common, kind: 'attempt.failed', attemptId: `${goalId}-${n}`, category: 'check-failed' });
+          }
+        }
+        const [proposal] = findImprovementProposals(interventionState).proposals;
+        assert.equal(proposal.retryReplay?.repeated, expected.repeated);
+        assert.equal(proposal.retryReplay?.unscored, expected.unscored);
+      } finally {
+        rmSync(interventionState, { recursive: true });
+      }
+    }
+
+    for (const [boundary, expected] of [
+      [undefined, { repeated: 1, unscored: 0 }],
+      ['engine.paused', { repeated: 0, unscored: 1 }],
+      ['engine.draining', { repeated: 0, unscored: 1 }],
+    ] as const) {
+      const boundaryState = mkdtempSync(join(tmpdir(), 'maxxing-boundary-'));
+      try {
+        const signature = failureSignature('check-failed', 'shared failure');
+        const row = (attempt: string) => ({ attempt, strategy: 'direct', outcome: 'failed', category: 'check-failed',
+          timestamp: '2026-01-01T00:00:00Z', signature });
+        writeFileSync(join(boundaryState, 'attempt-history.json'), JSON.stringify(Object.fromEntries(['a', 'b'].map(
+          (goalId, i) => [String(i + 3).repeat(64), { goalId,
+            history: { attempts: [row(`${goalId}-1`), row(`${goalId}-2`)] } }]))));
+        for (const [i, goalId] of ['a', 'b'].entries()) {
+          const common = { goalId, contractHash: String(i + 3).repeat(64), summary: 'Fixture' };
+          for (const n of ['1', '2']) {
+            appendEvent(boundaryState, { ...common, kind: 'attempt.started', attemptId: `${goalId}-${n}` });
+            if (goalId === 'b' && n === '2' && boundary) appendEvent(boundaryState, { ...common, kind: boundary });
+            appendEvent(boundaryState, { ...common, kind: 'attempt.failed', attemptId: `${goalId}-${n}`, category: 'check-failed' });
+          }
+        }
+        const [proposal] = findImprovementProposals(boundaryState).proposals;
+        assert.equal(proposal.retryReplay?.repeated, expected.repeated);
+        assert.equal(proposal.retryReplay?.unscored, expected.unscored);
+      } finally {
+        rmSync(boundaryState, { recursive: true });
+      }
+    }
+
+    const outcomes = new Map<string, string>();
+    for (const [name, after, expected] of [
+      ['control', [], 'pending'],
+      ['same', [['attempt.started', 'p-2', 'a'], ['attempt.succeeded', 'p-2', 'a']], 'recovered'],
+      ['again', [['attempt.started', 'p-2', 'a'], ['attempt.failed', 'p-2', 'a']], 'failed-again'],
+      ['other', [['action.applied', 'p-1', 'a'], ['attempt.started', 'p-2', 'a'], ['attempt.succeeded', 'p-2', 'a']], 'interrupted'],
+      ['newcontract', [['attempt.started', 'p-2', 'b'], ['attempt.succeeded', 'p-2', 'b']], 'interrupted'],
+      ['restart', [['attempt.started', 'p-2', 'a'], ['engine.started', 'p-2', 'a'], ['attempt.succeeded', 'p-2', 'a']], 'interrupted'],
+      ['restartfail', [['attempt.started', 'p-2', 'a'], ['engine.started', 'p-2', 'a'], ['attempt.failed', 'p-2', 'a']], 'interrupted'],
+      ['predispatch', [['engine.started', 'p-2', 'a'], ['attempt.started', 'p-2', 'a'], ['attempt.succeeded', 'p-2', 'a']], 'recovered'],
+      ['predispatchfail', [['engine.started', 'p-2', 'a'], ['attempt.started', 'p-2', 'a'], ['attempt.failed', 'p-2', 'a']], 'failed-again'],
+      ['repeatstart', [['engine.started', 'p-2', 'a'], ['engine.started', 'p-2', 'a']], 'pending'],
+    ] as const) {
+      const preventionState = mkdtempSync(join(tmpdir(), 'maxxing-prevention-'));
+      try {
+        const common = { goalId: 'p', contractHash: 'a'.repeat(64), summary: 'Fixture' };
+        appendEvent(preventionState, { ...common, kind: 'attempt.started', attemptId: 'p-1' });
+        appendEvent(preventionState, { ...common, kind: 'attempt.failed', attemptId: 'p-1', category: 'check-failed' });
+        appendEvent(preventionState, { ...common, kind: 'action.applied', category: 'retry', summary: 'Retry requested with guidance' });
+        for (const [kind, attemptId, hash] of after) {
+          appendEvent(preventionState, { ...common, contractHash: hash.repeat(64), kind, attemptId,
+            ...(kind === 'action.applied' && { category: 'other', summary: 'Unrelated' }) });
+        }
+        const tasks = derivePreventionTasks(preventionState);
+        assert.equal(tasks.length, 1);
+        assert.equal(tasks[0].outcome, expected);
+        outcomes.set(name, tasks[0].comparison);
+      } finally {
+        rmSync(preventionState, { recursive: true });
+      }
+    }
+    assert.equal(new Set(outcomes.values()).size, 4);
+    assert.equal(outcomes.get('other'), outcomes.get('newcontract'));
+    assert.equal(outcomes.get('restart'), outcomes.get('other'));
+    assert.equal(outcomes.get('restartfail'), outcomes.get('other'));
+    assert.equal(outcomes.get('predispatch'), outcomes.get('same'));
+    assert.equal(outcomes.get('predispatchfail'), outcomes.get('again'));
+    assert.equal(outcomes.get('repeatstart'), outcomes.get('control'));
 
     let now = Date.UTC(2026, 0, 1);
     const health = openConnectivity(root, events, () => now);

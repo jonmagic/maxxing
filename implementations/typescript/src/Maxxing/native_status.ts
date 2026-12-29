@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { isCounted, type FailureCategory } from './native_failures.ts';
 import { goalHash, targetGoalHash } from './native_contracts.ts';
-import { boundInferenceUsage } from './native_events.ts';
+import { boundInferenceUsage, sanitizeSummary } from './native_events.ts';
 import { landedGoalIds, readLandings } from './native_landings.ts';
 import type { GitRunner, Landing, LandingHistory } from './native_landings.ts';
 import { loadMarkdownGoals } from './native_markdown_goals.ts';
@@ -158,10 +158,11 @@ export function parseActiveAttempt(value: unknown, isAlive: ProcessProbe): Activ
   const { pid, goalId, attemptId, attemptNumber, startedAt, updatedAt } = value;
   if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || !isGoalId(goalId) || typeof attemptId !== 'string' ||
     typeof startedAt !== 'string' || typeof updatedAt !== 'string') return undefined;
+  if (attemptNumber !== undefined && (typeof attemptNumber !== 'number' || !Number.isSafeInteger(attemptNumber) || attemptNumber <= 0)) return undefined;
   const optional = Object.fromEntries((['strategy', 'phase', 'provider', 'model'] as const)
     .flatMap(key => optionalString(value[key]) ? [[key, value[key]]] : []));
   return Object.freeze({
-    pid, goalId, attemptId, attemptNumber: typeof attemptNumber === 'number' ? attemptNumber : 1, ...optional, startedAt, updatedAt,
+    pid, goalId, attemptId, attemptNumber: attemptNumber ?? 1, ...optional, startedAt, updatedAt,
     ...(isCommitId(value.baseCommit) ? { baseCommit: value.baseCommit } : {}), state: isAlive(pid) ? 'running' : 'stale',
   });
 }
@@ -182,7 +183,7 @@ export function parseProviderHealth(value: unknown, now: Date): ProviderStatus[]
     const backoffUntil = optionalString(entry.backoffUntil);
     const until = backoffUntil ? Date.parse(backoffUntil) : Number.NaN;
     return [Object.freeze({
-      name, status: entry.status, consecutiveFailures: typeof entry.consecutiveFailures === 'number' ? entry.consecutiveFailures : 0,
+      name, status: entry.status, consecutiveFailures: typeof entry.consecutiveFailures === 'number' && Number.isFinite(entry.consecutiveFailures) ? entry.consecutiveFailures : 0,
       ...(backoffUntil ? { backoffUntil } : {}), ...(optionalString(entry.lastCategory) ? { lastCategory: entry.lastCategory as string } : {}),
       backingOff: Number.isFinite(until) && until > now.getTime(),
     })];
@@ -242,26 +243,52 @@ const attemptPhases: Readonly<Record<string, 'building' | 'reviewing'>> = {
   'Attempt phase: reviewing': 'reviewing',
 };
 
-// Historical only: the last terminal attempt event decides, and the phase is the latest one recorded for that attempt.
-export function lastProviderFailure(events: readonly EventRecord[]): LastProviderFailure | undefined {
+// The last terminal attempt event decides, unless a provider is still backing off: then the latest provider failure is retained.
+// The phase is the latest one recorded for that attempt.
+export function lastProviderFailure(events: readonly EventRecord[], providerBackingOff = false): LastProviderFailure | undefined {
   let index = events.length - 1;
   while (index >= 0 && events[index].kind !== 'attempt.failed' && events[index].kind !== 'attempt.succeeded') index--;
   if (index < 0) return undefined;
+  const isProviderFailure = (event: EventRecord): boolean =>
+    event.kind === 'attempt.failed' && Boolean(event.goalId && event.attemptId && event.category && providerFailureCategories.has(event.category));
+  if (providerBackingOff && !isProviderFailure(events[index])) {
+    while (index >= 0 && !isProviderFailure(events[index])) index--;
+    if (index < 0) return undefined;
+  }
   const failure = events[index];
   const { goalId, attemptId, category } = failure;
   if (failure.kind !== 'attempt.failed' || !goalId || !attemptId || !category || !providerFailureCategories.has(category)) return undefined;
   let phase: LastProviderFailure['phase'] = 'unknown';
   for (let i = index - 1; i >= 0; i--) {
     const event = events[i];
-    if (event.kind === 'attempt.failed' || event.kind === 'attempt.succeeded') break;
     if (event.goalId !== goalId || event.attemptId !== attemptId) continue;
-    if (event.kind === 'attempt.started') break;
+    if (event.kind === 'attempt.failed' || event.kind === 'attempt.succeeded' || event.kind === 'attempt.started') break;
     if (event.kind === 'attempt.phase') {
       phase = Object.hasOwn(attemptPhases, event.summary) ? attemptPhases[event.summary] : 'unknown';
       break;
     }
   }
   return Object.freeze({ goalId, category: category as LastProviderFailure['category'], phase });
+}
+
+export type ResourceAdmissionReason = 'machine' | 'quota' | 'forecast';
+export type ResourceAdmissionBlock = Readonly<{ goalId: string; reason?: ResourceAdmissionReason }>;
+
+function admissionReason(summary: unknown): ResourceAdmissionReason | undefined {
+  const match = typeof summary === 'string' ? /^(?:Attempt failed: budget-exhausted: )?Resource admission wait: (machine|quota|forecast)$/.exec(summary.trim()) : null;
+  return match ? match[1] as ResourceAdmissionReason : undefined;
+}
+
+// Uncounted admission waits are never persisted as failures, so only the latest terminal attempt event can show one.
+export function resourceAdmissionBlock(events: readonly EventRecord[]): ResourceAdmissionBlock | undefined {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.kind !== 'attempt.failed' && event.kind !== 'attempt.succeeded') continue;
+    if (event.kind !== 'attempt.failed' || !event.goalId || event.category !== 'budget-exhausted') return undefined;
+    const reason = admissionReason(event.summary);
+    return Object.freeze({ goalId: event.goalId, ...(reason && { reason }) });
+  }
+  return undefined;
 }
 
 export type OperatorStatus = Readonly<{
@@ -280,6 +307,8 @@ export type OperatorStatus = Readonly<{
   engine: Readonly<{ paused: boolean; pausedAt?: string; pauseReason?: string; draining: boolean }>;
   providers: readonly ProviderStatus[];
   lastProviderFailure?: LastProviderFailure;
+  providerBlockingUnknown?: true;
+  resourceAdmissionBlock?: ResourceAdmissionBlock;
   needsYou: readonly NeedsYouItem[];
   needsYouOverflow: number;
   warnings: readonly string[];
@@ -435,11 +464,31 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     }
   })();
   let providers: ProviderStatus[] = [];
+  const warningsBeforeHealth = warnings.length;
+  let healthRows: Record<string, unknown> = {};
   try {
     const healthRoot = readJsonFile(join(stateDir, stateFiles.providerHealth));
     if (healthRoot !== undefined) {
+      if (isRecord(healthRoot) && isRecord(healthRoot.providers)) healthRows = healthRoot.providers;
       providers = parseProviderHealth(healthRoot, now);
       if (!isRecord(healthRoot) || !isRecord(healthRoot.providers) || providers.length < Object.keys(healthRoot.providers).length) {
+        warnings.push('Invalid provider-health.json');
+      } else if (providers.some(provider => provider.backoffUntil !== undefined && !Number.isFinite(Date.parse(provider.backoffUntil)))) {
+        warnings.push('Invalid provider-health.json');
+      } else if (Object.values(healthRoot.providers).some(raw => isRecord(raw) && raw.consecutiveFailures !== undefined
+        && !(typeof raw.consecutiveFailures === 'number' && Number.isFinite(raw.consecutiveFailures)))) {
+        warnings.push('Invalid provider-health.json');
+      } else if (Object.values(healthRoot.providers).some(raw => isRecord(raw) && raw.backoffUntil !== undefined
+        && raw.backoffUntil !== null && (typeof raw.backoffUntil !== 'string' || raw.backoffUntil === ''))) {
+        warnings.push('Invalid provider-health.json');
+      } else if (providers.some(provider => {
+        if (!provider.backingOff) return false;
+        const raw = (healthRoot.providers as Record<string, unknown>)[provider.name];
+        const category = isRecord(raw) ? raw.lastCategory : undefined;
+        if (category === undefined || category === null) return false;
+        return typeof category !== 'string' || (category !== ''
+          && !(['provider-outage', 'rate-limit', 'network'] as readonly string[]).includes(category));
+      })) {
         warnings.push('Invalid provider-health.json');
       }
     }
@@ -490,7 +539,10 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     const failure = failures.get(goal.id);
     const parked = failure !== undefined && failure.count >= (goal.maxAttempts ?? defaultMaxAttempts) && !retries.has(goal.id);
     const blocked = goal.dependsOn.some(dependency => !landedIds.has(dependency) || !known.has(dependency));
-    states[goal.id] = landedIds.has(goal.id) ? 'landed'
+    // A landing whose verification handoff stopped keeps its counted failure and escalation until a retry or a passing verification clears them.
+    const handoffHeld = landedIds.has(goal.id) && escalated.has(goal.id) && !retries.has(goal.id) && failure !== undefined &&
+      Number.isSafeInteger(failure.count) && failure.count > 0 && failure.reason.startsWith(`Landing ${goal.id} `);
+    states[goal.id] = handoffHeld ? 'escalated' : landedIds.has(goal.id) ? 'landed'
       : dismissed.has(goal.id) ? 'dismissed'
         : approvals.has(goal.id) ? 'awaiting-approval'
           : active?.state === 'running' && active.goalId === goal.id ? 'running'
@@ -519,7 +571,8 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     }
   }
   const awaiting = approvalsReadable ? open.filter(approval => !decisions.has(approval.goalId)) : [];
-  const humanProposals = proposals.filter(proposal => !known.has(proposal.id) && !dismissed.has(proposal.id));
+  const landedProposalIds = new Set(history.landings.map(landing => landing.goalId));
+  const humanProposals = proposals.filter(proposal => !known.has(proposal.id) && !dismissed.has(proposal.id) && !landedProposalIds.has(proposal.id));
   const tally = {
     total: goals.length, landed: count('landed'), ready: count('ready'), blocked: count('blocked'), running: count('running'),
     parked: count('parked'), escalated: count('escalated'), dismissed: count('dismissed'), awaitingApproval: count('awaiting-approval'),
@@ -527,10 +580,26 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
   };
 
   const items = needsYouItems({ awaiting, goals, states, failures, humanProposals, invalid: goalSet.invalid, active, paused, events });
-  const limit = input.needsYouLimit ?? 5;
+  const requested = input.needsYouLimit;
+  const limit = requested === Infinity || (typeof requested === 'number' && Number.isInteger(requested) && requested >= 0) ? requested : 5;
   const first = firstTryCounts(history.landings, events);
   const rollbackTargets = new Set(history.rolledBack).size;
-  const providerFailure = lastProviderFailure(events);
+  const healthUnusable = warnings.slice(warningsBeforeHealth).includes('Invalid provider-health.json');
+  const usableBackoff = providers.some(provider => {
+    if (!provider.backingOff || provider.backoffUntil === undefined || !Number.isFinite(Date.parse(provider.backoffUntil))) return false;
+    const raw = healthRows[provider.name];
+    if (!isRecord(raw)) return false;
+    const failuresCount = raw.consecutiveFailures;
+    if (failuresCount !== undefined && !(typeof failuresCount === 'number' && Number.isFinite(failuresCount))) return false;
+    const category = raw.lastCategory;
+    return category === undefined || category === null || (typeof category === 'string'
+      && (category === '' || (['provider-outage', 'rate-limit', 'network'] as readonly string[]).includes(category)));
+  });
+  const blockingKnown = usableBackoff || providers.some(provider =>
+    provider.backingOff && provider.backoffUntil !== undefined && Number.isFinite(Date.parse(provider.backoffUntil)) && isRecord(healthRows[provider.name]));
+  const providerFailure = healthUnusable && !usableBackoff ? undefined
+    : lastProviderFailure(events, providers.some(provider => provider.backingOff));
+  const admissionBlock = resourceAdmissionBlock(events);
   return Object.freeze({
     version: 1,
     generatedAt: now.toISOString(),
@@ -549,6 +618,8 @@ export function buildOperatorStatus(input: OperatorStatusInput): OperatorStatus 
     }),
     providers: Object.freeze(providers),
     ...(providerFailure ? { lastProviderFailure: providerFailure } : {}),
+    ...(healthUnusable && !blockingKnown && lastProviderFailure(events) ? { providerBlockingUnknown: true as const } : {}),
+    ...(admissionBlock ? { resourceAdmissionBlock: admissionBlock } : {}),
     needsYou: Object.freeze(items.slice(0, limit)),
     needsYouOverflow: Math.max(0, items.length - limit),
     warnings: Object.freeze(warnings),
@@ -588,6 +659,13 @@ function workspaceObservation(input: NeedsYouInput, goalId: string): Readonly<{ 
   return { workspaceObservation: match[1] ? `${match[1]}: ${match[2]}` : 'unknown' };
 }
 
+// Journal text is untrusted, so it is redacted again on read; an empty result falls back to the default text.
+function escalationSummary(summary: unknown, category: unknown): string | undefined {
+  const text = typeof summary === 'string' ? sanitizeSummary(summary) : '';
+  if (text === '') return undefined;
+  return typeof category === 'string' && isCounted(category as FailureCategory) ? `${text} (${sanitizeSummary(category)})` : text;
+}
+
 // Ordered by what unblocks the most work soonest: reviews first, then stuck goals, then housekeeping.
 function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
   const items: NeedsYouItem[] = [];
@@ -597,7 +675,7 @@ function needsYouItems(input: NeedsYouInput): NeedsYouItem[] {
   }
   const byPriority = [...input.goals].sort((a, b) => b.priority - a.priority || a.id.localeCompare(b.id));
   const lastEscalation = new Map(input.events.filter(event => event.kind === 'goal.escalated' && event.goalId).map(event => [event.goalId,
-    typeof event.category === 'string' && isCounted(event.category as FailureCategory) ? `${event.summary} (${event.category})` : event.summary]));
+    escalationSummary(event.summary, event.category)]));
   for (const goal of byPriority.filter(goal => input.states[goal.id] === 'escalated')) {
     items.push({ kind: 'escalated', goalId: goal.id, summary: lastEscalation.get(goal.id) ?? `${goal.id} escalated for a decision`, command: operatorCommands.retry(goal.id), retryResetsFailures: true, ...countedFailures(input, goal.id), ...gitTimeout(input, goal.id), ...workspaceObservation(input, goal.id) });
   }
@@ -648,14 +726,25 @@ export function formatOperatorStatus(status: OperatorStatus): string {
     const detail = [attempt.phase, attempt.strategy, attempt.provider && attempt.model ? `${attempt.provider}/${attempt.model}` : attempt.provider].filter(Boolean).join(', ');
     lines.push(`Attempt: ${attempt.goalId} #${attempt.attemptNumber} ${attempt.state}${detail ? ` (${detail})` : ''}, updated ${attempt.updatedAt}`);
   }
+  const healthUnusable = status.warnings.includes('Invalid provider-health.json');
   const troubled = status.providers.filter(provider => provider.status !== 'ok' || provider.backingOff);
   for (const provider of troubled) {
     lines.push(`Provider: ${provider.name} ${provider.status}${provider.backingOff && provider.backoffUntil ? ` until ${provider.backoffUntil}` : ''}` +
-      `${provider.lastCategory ? ` (${provider.lastCategory})` : ''}`);
+      `${provider.lastCategory ? ` (${provider.lastCategory})` : ''}` +
+      `${provider.backingOff ? '' : healthUnusable ? ' - provider health unreadable, recovery state unknown'
+        : ' - no active backoff, recovery possible now'}`);
+  }
+  if (status.providerBlockingUnknown) {
+    lines.push('Provider recovery: unknown - provider health is unreadable and no usable backoff is recorded, so it is unclear whether a provider failure still blocks work.');
   }
   if (status.lastProviderFailure) {
     const failure = status.lastProviderFailure;
     lines.push(`Last provider failure: ${failure.goalId} ${failure.category} during ${failure.phase}`);
+  }
+  if (status.resourceAdmissionBlock) {
+    const { goalId, reason } = status.resourceAdmissionBlock;
+    const cause = reason ? `${reason} admission` : 'machine/quota admission';
+    lines.push(`Resource admission: ${goalId} blocked by ${cause} (budget-exhausted, uncounted) - wait for capacity, no failure recorded`);
   }
   if (status.readyFailures) {
     const entries = Object.entries(status.readyFailures).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));

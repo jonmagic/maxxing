@@ -13,9 +13,10 @@ import { executable, pinGit } from './native_git.ts';
 import { readGoalSource, steeringRoot, type GoalSource } from './native_goal_source.ts';
 import { NativeInferenceError, runInference } from './native_inference.ts';
 import { openOperatorGate, QueueChanged, type OperatorGate } from './native_operator_gate.ts';
+import { derivePreventionTasks, type PreventionTask } from './native_improvements.ts';
 import { readEvents } from './native_operator_state.ts';
 import { readMainLanded } from './native_loop_git.ts';
-import { boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, planTargetProposals, proposalsForHumanReview, targetProposal, type ProposedGoal, type TargetPlannerScope } from './native_planner.ts';
+import { type AttentionHint, boundedProposal, editableBudgetReason, plannerPromptData, planPrompt, planTargetProposals, proposalsForHumanReview, targetProposal, type ProposedGoal, type TargetPlannerScope } from './native_planner.ts';
 import { passAllowed, recordPass, settlePass, type PassRecord, type PassView } from './native_planner_pass.ts';
 import { sourceProfiles } from './native_profile.ts';
 import { checkSelfHealthTree, runQueue } from './native_queue.ts';
@@ -38,6 +39,8 @@ type StateIO = {
   readFailures(): string | null;
   readState(file: PlannerFile): unknown;
   writeState(file: StateFile, value: PassRecord | readonly unknown[] | FailureState): void;
+  readPreventionTasks?(): readonly PreventionTask[];
+  readAttention?(): readonly AttentionHint[];
 };
 type PlannerTree = { paths: readonly string[]; sizes: ReadonlyMap<string, number> };
 type PlannerTreeResult = PlannerTree | readonly string[];
@@ -52,6 +55,7 @@ export type PlannerIO = StateIO & {
   manifestGoals: readonly GoalContract[];
   regressionChecks?: GoalContract['checks'];
   target?: { scope: TargetPlannerScope; checks: readonly (readonly string[])[]; workspace?: boolean; sourceBudget?: number; hillIds?: readonly string[] };
+  watching?: boolean;
   evidence?(id: string, admitted?: Fields): PlanningEvidence | undefined;
   planInWorkspace?(tip: string, prompt: string): Promise<string>;
   steering?: Steering;
@@ -228,11 +232,13 @@ function readPassRecord(value: unknown): PassRecord | null {
   if (isRecord(value)) {
     const { ambitionHash, landingTip, finishedAt, emptyPasses } = value;
     if (typeof ambitionHash === 'string' && typeof landingTip === 'string' &&
-        typeof finishedAt === 'number' && typeof emptyPasses === 'number') {
+        typeof finishedAt === 'number' && Number.isFinite(finishedAt) &&
+        typeof emptyPasses === 'number' && Number.isInteger(emptyPasses) && emptyPasses >= 0) {
       return { ambitionHash, landingTip, finishedAt, emptyPasses };
     }
   }
-  throw new Error('Invalid planner.json');
+  // A corrupt pass record only holds cooldown bookkeeping; plan from a cold state.
+  return null;
 }
 
 function readList(value: unknown, file: PlannerFile): readonly unknown[] {
@@ -303,6 +309,28 @@ export function hashObjective(objective: string, steering?: Steering, sourceBudg
 }
 
 const plannerCooldownMs = 10 * 60 * 1000;
+const maxDismissedGoalIds = 20;
+// Oldest-first list of every currently dismissed ID, kept across loop ticks in this process.
+// Only the prompt output is capped, so IDs outside the window are not mistaken for new arrivals.
+let trackedDismissed: string[] = [];
+
+export function resetDismissedWindow(): void {
+  trackedDismissed = [];
+}
+
+function observeDismissed(current: ReadonlySet<string>): readonly string[] {
+  const seen = new Set(trackedDismissed);
+  trackedDismissed = [...trackedDismissed.filter(id => current.has(id)),
+    ...[...current].filter(id => !seen.has(id))];
+  return trackedDismissed.slice(-maxDismissedGoalIds);
+}
+
+const watchSignals = new WeakSet<AbortSignal>();
+
+// Only signals created by watchRepository qualify; a signal passed by a finite caller never does.
+export function isActiveWatch(signal: AbortSignal | undefined): boolean {
+  return signal !== undefined && watchSignals.has(signal) && !signal.aborted;
+}
 
 type WatchPass = { status: number; again?: boolean; wakeAt?: number };
 
@@ -377,6 +405,7 @@ export async function watchRepository(
   target?: { inputs(): string; tip(): string },
 ): Promise<number> {
   const stop = new AbortController();
+  watchSignals.add(stop.signal);
   const finish = () => stop.abort();
   process.once('SIGINT', finish);
   process.once('SIGTERM', finish);
@@ -433,9 +462,15 @@ function usableEvents<T>(events: T | undefined): T | undefined {
   return typeof sink?.emit === 'function' && typeof sink.begin === 'function' ? events : undefined;
 }
 
-function skippedPlan(reason: 'cooldown' | 'empty-pass-limit' | 'escalations-pending' | 'retry-pending' | 'budget-exhausted', events?: EngineEvents) {
+function skippedPlan(
+  reason: 'cooldown' | 'empty-pass-limit' | 'escalations-pending' | 'retry-pending' | 'budget-exhausted', events?: EngineEvents,
+  failed?: { goalId: string; category: string },
+) {
   const line = `plan skipped: ${reason}`;
-  usableEvents(events)?.emit({ kind: 'plan.skipped', category: reason, outcome: 'skipped', summary: line });
+  usableEvents(events)?.emit({
+    kind: 'plan.skipped', category: reason, outcome: 'skipped',
+    summary: failed ? `${line} (${failed.category})` : line, ...(failed && { goalId: failed.goalId }),
+  });
   return { line };
 }
 
@@ -443,8 +478,9 @@ async function runPlan(
   planner: PlannerIO, before: PassView, last: PassRecord | null, known: ReadonlySet<string>,
   landed: ReadonlySet<string>, friction: ReturnType<typeof parkedFriction>, pending: readonly unknown[],
   readTree: () => Promise<PlannerTree>, admitted: ReadonlyMap<string, Fields>, events?: EngineEvents,
-): Promise<{ line: string; wakeAt?: number; batch?: { proposals: readonly unknown[]; record: PassRecord } }> {
-  if (!planner.watch && friction.length >= 3) return skippedPlan('escalations-pending', events);
+  dismissed: ReadonlySet<string> = new Set(), recentDismissals: readonly string[] = [],
+): Promise<{ line: string; rejected?: true; wakeAt?: number; batch?: { proposals: readonly unknown[]; record: PassRecord } }> {
+  if (!planner.watch && friction.length >= 3 && !(planner.target && (planner.continuous === true || planner.watching === true))) return skippedPlan('escalations-pending', events);
   // A continuous owner revalidates each advance before another bounded batch.
   const advanced = planner.continuous && last !== null &&
     last.ambitionHash === before.ambitionHash && last.landingTip !== before.landingTip;
@@ -458,6 +494,62 @@ async function runPlan(
   const data = target ? { sourcePaths: scopedPaths } : plannerPromptData(paths, planner.manifestGoals);
   const regressionChecks = planner.regressionChecks ?? [];
   const evidence = planner.evidence;
+  let preventionTasks: PreventionTask[] = [];
+  try {
+    preventionTasks = (planner.readPreventionTasks?.() ?? []).slice(0, 3).map(({ id, failureClass, question, comparison, disproof }) =>
+      ({ id, failureClass, question, comparison, disproof }));
+  } catch {
+    preventionTasks = [];
+  }
+  let attention: AttentionHint[] = [];
+  try {
+    const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? { value: Math.min(value, 1_000_000) } : undefined;
+    const text = (value: unknown, max: number) => typeof value === 'string' && sanitizeSummary(value) ? sanitizeSummary(value).slice(0, max) : undefined;
+    const candidates = (planner.readAttention?.() ?? []).slice(0, 100).flatMap(item => {
+      if (!isRecord(item) || typeof item.id !== 'string' || typeof item.reason !== 'string') return [];
+      // Keep up to three trailing segments so duplicate basenames stay distinguishable; drop traversal and drive-like segments.
+      const suffix = typeof item.file === 'string' ? item.file.split(/[\\/]/).filter(part => part && part !== '.' && part !== '..' && !/^[A-Za-z]:$/.test(part)).slice(-3).join('/') : '';
+      const safeFile = text(suffix, 4096);
+      const file = safeFile && safeFile.length > 128 ? safeFile.slice(-128).replace(/^[^/]*\//, '') || safeFile.slice(-128) : safeFile;
+      const changes = count(item.changes);
+      const emptyMentions = count(item.emptyMentions);
+      const planningHint = text(item.planningHint, 160);
+      const researchHint = text(item.researchHint, 160);
+      return [{
+        id: sanitizeSummary(item.id).slice(0, 128), reason: sanitizeSummary(item.reason),
+        ...(file && { file }),
+        ...(changes && { changes: changes.value }),
+        ...(emptyMentions && { emptyMentions: emptyMentions.value }),
+        ...(planningHint && { planningHint }),
+        ...(researchHint && { researchHint }),
+      }];
+    });
+    // Neglected workflows (many empty mentions, little churn) first; ties keep source order.
+    const neglect = (hint: AttentionHint) => (hint.emptyMentions ?? 0) / (1 + (hint.changes ?? 0));
+    attention = candidates.map((hint, index) => ({ hint, index }))
+      .sort((a, b) => neglect(b.hint) - neglect(a.hint) || a.index - b.index)
+      .slice(0, 5).map(({ hint }) => hint);
+  } catch {
+    attention = [];
+  }
+  if (target) {
+    // Admission order is the loaded map's insertion order; only current hill IDs are ever emitted.
+    const window = [...admitted.values()].slice(-25).map(entry => entry.ambitionId);
+    const active = new Set(target.hillIds ?? []);
+    const matching = window.filter(id => typeof id === 'string' && active.has(id));
+    if (window.length) {
+      const seenHills = new Set(matching);
+      const gaps = [...active].filter(id => !seenHills.has(id)).slice(0, 5).map(id => ({
+        id,
+        reason: `No admissions for this active hill among the last 25 admissions (${matching.length} matched current hills).`,
+        planningHint: 'Search hint only: absence is not proof of unmet need, progress, a quota or authority to act.',
+        researchHint: 'Name one concrete unmet outcome here and compare it with a control hill that has recent admissions.',
+      }));
+      // The prompt keeps five hints, so reserve room for gaps rather than letting file hints crowd them out.
+      const reserved = Math.min(gaps.length, 2);
+      attention = [...attention.slice(0, 5 - reserved), ...gaps].slice(0, 5);
+    }
+  }
   if (evidence) {
     friction = friction.map(({ id, reason }) => ({
       id, reason: sanitizeSummary(reason), evidence: evidence(id, admitted.get(id)),
@@ -467,9 +559,12 @@ async function runPlan(
     objective: planner.objective, existingIds: [...known], recentLandings: [...landed], friction,
     steering: planner.steering && buildPlannerSteeringBlock(planner.steering, { recentLandings: [...landed], friction }).text,
     ...data,
+    ...(preventionTasks.length ? { preventionTasks } : {}),
     ...(target ? { targetChecks: describeTargetChecks(target.checks), workspace: target.workspace, sourceBudget: target.sourceBudget, hillIds: target.hillIds,
       held: pending.slice(-6).flatMap(item => isRecord(item) && typeof item.id === 'string'
         ? [{ id: sanitizeSummary(item.id), reason: typeof item.detail === 'string' ? sanitizeSummary(item.detail) : 'needs-human' }] : []),
+      dismissedGoalIds: recentDismissals.map(sanitizeSummary),
+      ...(attention.length ? { attention } : {}),
     } : regressionChecks.length
       ? { exampleChecks: [...plannerPromptData(paths, planner.manifestGoals).exampleChecks, ...regressionChecks] } : {}),
   }, sizes));
@@ -478,7 +573,7 @@ async function runPlan(
     ambitionHash: hashObjective(planner.readObjective() ?? '', planner.steering, planner.target?.sourceBudget),
   };
   let outcome = settlePass(before, after, raw, known, target
-    ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope, target.hillIds, landed) : undefined);
+    ? (reply, ids) => planTargetProposals(reply, ids, scopedPaths, target.scope, target.hillIds, landed, dismissed) : undefined);
   if (!target && outcome.kind === 'invalid') {
     const reviewable = proposalsForHumanReview(raw, known) ?? proposalsForHumanReview(raw, known, paths);
     if (reviewable && reviewable.goals.length !== 0) outcome = { kind: 'proposed', goals: reviewable.goals };
@@ -493,6 +588,9 @@ async function runPlan(
   }
   planner.writeState('planner.json', record);
   if (outcome.kind === 'empty') return { line: `planned none: ${outcome.reason}` };
+  if (outcome.kind === 'invalid' && target && planner.continuous === true && record.emptyPasses < 3) {
+    return { line: 'plan rejected: invalid-reply', rejected: true };
+  }
   throw new Error(outcome.kind === 'stale' ? 'Planner pass became stale' : 'Invalid planner reply');
 }
 
@@ -516,9 +614,11 @@ export async function runLoop(
   const failedThisRun = new Set<string>();
   const retryTimes = new Map<string, number>();
   const waitingForBudget = new Set<string>();
+  const failedCategory = new Map<string, string>();
   function failGoal(id: string, error: unknown) {
     const candidate = error instanceof DeferredRepair ? error.candidate : error;
     const category = classifyFailure(candidate);
+    failedCategory.set(id, category);
     if (isCounted(category)) {
       failures = recordFailure(failures, id, failureReason(candidate), failedThisRun.has(id));
       const limit = maxAttempts(id);
@@ -569,7 +669,7 @@ export async function runLoop(
   }
   async function admitProposals(
     planner: PlannerIO, proposals: readonly unknown[], record: PassRecord | null, readTree: () => Promise<PlannerTree>,
-    landed: ReadonlySet<string>, parked: ReadonlySet<string>, passId?: string,
+    landed: ReadonlySet<string>, parked: ReadonlySet<string>, passId?: string, dismissed?: ReadonlySet<string>,
   ) {
     const pending: Fields[] = [];
     const held: ProposalProvenance[] = [];
@@ -600,7 +700,7 @@ export async function runLoop(
       let bounded: ProposedGoal | undefined;
       if (record && !(typeof entryId === 'string' && reserved.has(entryId))) {
         bounded = planner.target
-          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope, planner.target.hillIds, available)
+          ? targetProposal(entry, known, (await readTree()).paths, planner.target.scope, planner.target.hillIds, available, dismissed)
           : Object.hasOwn(entry, 'contextFiles') ? boundedProposal(entry, known, (await readTree()).paths) : boundedProposal(entry, known);
       }
       const proposal = bounded && !hasInvalidExpectedOutput(bounded.checks) ? bounded : undefined;
@@ -670,6 +770,7 @@ export async function runLoop(
       }
       reconcile = false;
     }
+    const recentDismissals = observeDismissed(boundary?.dismissed ?? new Set());
     const snapshot = loopSnapshot(scheduled, landed, parked, planner?.objective);
     // Keep the order among peers, but finish ready automatic siblings before
     // opening an approval wait on a candidate pinned to the current parent.
@@ -692,7 +793,10 @@ export async function runLoop(
       if (retryable.length && (!approvalWait || retryable.some(({ id }) => !approval?.(id, admitted.get(id))))) {
         const wakeAt = Math.min(...retryable.map(({ id }) => retryTimes.get(id) ?? Infinity));
         const reason = retryable.every(({ id }) => waitingForBudget.has(id)) ? 'budget-exhausted' : 'retry-pending';
-        return { ...skippedPlan(reason, resilience?.events), status: 1,
+        const invalid = retryable.find(({ id }) => failedCategory.get(id) === 'review-invalid');
+        const failed = invalid && planner?.continuous === true
+          ? { goalId: invalid.id, category: 'review-invalid' } : undefined;
+        return { ...skippedPlan(reason, resilience?.events, failed), status: 1,
           ...(Number.isFinite(wakeAt) && { wakeAt }) };
       }
     }
@@ -711,7 +815,7 @@ export async function runLoop(
           if (result.length === 0) return { paths: result, sizes: new Map<string, number>() };
           throw new Error('Planner tree requires landing-tip byte counts');
         });
-      const { pending, added, reserved } = await admitProposals(planner, saved, current ? last : null, readTree, landed, parked);
+      const { pending, added, reserved } = await admitProposals(planner, saved, current ? last : null, readTree, landed, parked, undefined, boundary?.dismissed);
       if (added) continue;
       if (planner.continuous && plannedThisRun) {
         return { line: 'yield supervised batch', status: 0, again: landedThisRun && !failedThisRun.size };
@@ -722,15 +826,20 @@ export async function runLoop(
       let activity: ReturnType<EngineEvents['begin']> | undefined;
       try {
         const friction = parkedFriction(failures, maxAttempts).filter(({ id }) =>
-          known.has(id) && !landed.has(id) && !boundary?.dismissed.has(id));
+          known.has(id) && !landed.has(id) && !boundary?.dismissed.has(id) && !boundary?.retries.has(id));
         plan = await runPlan({ ...planner, infer(route, prompt) {
           activity = usableEvents(resilience?.events)?.begin({ goalId: 'planner', contractHash: before.ambitionHash,
             attemptId: randomUUID(), attemptNumber: 1, strategy: 'direct', phase: 'planning',
             provider: route.provider, model: route.model, baseCommit: before.landingTip });
           return planner.planInWorkspace ? planner.planInWorkspace(landingTip, prompt) : planner.infer(route, prompt);
-        } }, before, last, existing, landed, friction, pending, readTree, admitted, resilience?.events);
-        activity?.emit({ kind: 'plan.finished', outcome: 'finished', category: plan.batch ? 'proposed' : 'empty',
-          summary: plan.batch ? 'Planner returned proposals' : 'Planner returned no goals' });
+        } }, before, last, existing, landed, friction, pending, readTree, admitted, resilience?.events, boundary?.dismissed, recentDismissals);
+        if (plan.rejected) {
+          activity?.emit({ kind: 'plan.finished', outcome: 'rejected', category: 'invalid-reply',
+            summary: 'Planner reply was invalid' });
+        } else {
+          activity?.emit({ kind: 'plan.finished', outcome: 'finished', category: plan.batch ? 'proposed' : 'empty',
+            summary: plan.batch ? 'Planner returned proposals' : 'Planner returned no goals' });
+        }
       } catch (error) {
         const failure = { outcome: 'failed', category: classifyFailure(error), summary: 'Planner pass failed' };
         if (activity) activity.emit({ kind: 'plan.finished', ...failure });
@@ -744,9 +853,10 @@ export async function runLoop(
       } finally {
         activity?.close();
       }
+      if (plan.rejected) return { line: plan.line, status: 0 };
       const { line, batch } = plan;
       const passId = batch && 'pass-' + createHash('sha256').update(JSON.stringify([batch.record.ambitionHash, batch.record.landingTip, batch.record.finishedAt])).digest('hex').slice(0, 16);
-      if (batch && (await admitProposals(planner, batch.proposals, batch.record, readTree, landed, parked, passId)).added) continue;
+      if (batch && (await admitProposals(planner, batch.proposals, batch.record, readTree, landed, parked, passId, boundary?.dismissed)).added) continue;
       return { ...finishLoop(action, snapshot), line, ...(planner.continuous && plan.wakeAt ? { wakeAt: plan.wakeAt } : {}) };
     }
     if (action.kind !== 'dispatch') return finishLoop(action, snapshot);
@@ -839,6 +949,7 @@ export function repositoryLoopState(state: string, readText = readTextFile): Sta
   }
   return {
     readFailures: () => readStateFile('failures.json', readText) ?? null,
+    readPreventionTasks: () => derivePreventionTasks(state),
     readState: file => file === 'proposals.json'
       ? decodeSavedProposals(readStateFile(file, readText)) : readStateFile(file, readJson),
     writeState(file, value) {
