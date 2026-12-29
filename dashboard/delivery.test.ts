@@ -130,3 +130,11 @@ test('accepts the maximum row count', () => {
   const rows = Array.from({ length: 2047 }, (_, i) => row({ candidate: (i + 1).toString(16).padStart(40, '0') }));
   assert.equal(projectDelivery(report([row(), ...rows]), TIP, NOW)!.pending, 2048);
 });
+
+test('a retained TypeScript-only hold stays visible without asking for another decision', () => {
+  const out = projectDelivery(report([row({ stage: 'blocked', reason: 'typescript-only' })]), TIP, NOW)!;
+  assert.equal(out.pending, 1);
+  assert.equal(out.decisions, 0);
+  assert.equal(out.items[0].reason, 'Original checks require Go');
+  assert.equal(out.items[0].next, 'Keep blocked under the TypeScript-only instruction');
+});

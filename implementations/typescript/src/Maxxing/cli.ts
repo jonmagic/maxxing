@@ -24,8 +24,8 @@ const usage = `Usage: maxxing-typescript --help | --version | selfcheck
 const operatorFixtures = {
   'markdown-goals': async () => (await import('./native_markdown_goals_check.ts')).validateMarkdownGoalsFixture(),
   steering: async () => (await import('./native_steering_check.ts')).validateSteeringFixture(),
-  init: async () => (await import('./native_init_check.ts')).validateInitFixture(),
-  actions: async () => (await import('./native_actions_check.ts')).validateActionsFixture(),
+  init: async () => (await import('./native_steering_check.ts')).validateInitFixture(),
+  actions: async () => (await import('./native_steering_check.ts')).validateActionsFixture(),
   operator: async () => (await import('./native_operator_check.ts')).validateOperatorFixture(),
   integration: async () => (await import('./native_integration_check.ts')).validateIntegrationFixture(),
 };
@@ -119,21 +119,21 @@ export function dispatch(args: readonly string[]): number | Promise<number> {
     });
   }
   if (args.length === 1 && args[0] === '--fixture-native-target-gate') {
-    return import('./native_target_gate_check.ts').then(async ({ validateTargetGateFixture }) => {
+    return import('./native_target_check.ts').then(async ({ validateTargetGateFixture }) => {
       await validateTargetGateFixture();
       console.log('PASS TypeScriptNativeTargetGate');
       return 0;
     });
   }
   if (args.length === 1 && args[0] === '--fixture-native-target-git') {
-    return import('./native_target_git_check.ts').then(async ({ validateTargetGitFixture }) => {
+    return import('./native_target_check.ts').then(async ({ validateTargetGitFixture }) => {
       await validateTargetGitFixture();
       console.log('PASS TypeScriptNativeTargetGit');
       return 0;
     });
   }
   if (args.length === 1 && args[0] === '--fixture-native-target-manifest') {
-    return import('./native_target_manifest_check.ts').then(({ validateTargetManifestFixture }) => {
+    return import('./native_target_check.ts').then(({ validateTargetManifestFixture }) => {
       validateTargetManifestFixture();
       console.log('PASS TypeScriptNativeTargetManifest');
       return 0;

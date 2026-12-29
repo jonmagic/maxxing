@@ -7,7 +7,7 @@ type Rejection = { key: string; tree: string; failure: string; attempt: string }
 const limit = 64;
 const decoder = new TextDecoder('utf-8', { fatal: true });
 const sha256 = /^[a-f0-9]{64}$/;
-const treeId = /^[a-f0-9]{40}$/;
+const treeId = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const attemptId = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,255}$/;
 const digest = (value: string) => createHash('sha256').update(value, 'utf8').digest('hex');
 
@@ -17,7 +17,7 @@ function isRejection(entry: unknown): entry is Rejection {
   if (!entry || typeof entry !== 'object' || Object.keys(entry).length !== 4) return false;
   const { key, tree, failure, attempt } = entry as Record<string, unknown>;
   return typeof key === 'string' && key.length === 64 && sha256.test(key) &&
-    typeof tree === 'string' && tree.length === 40 && treeId.test(tree) &&
+    typeof tree === 'string' && (tree.length === 40 || tree.length === 64) && treeId.test(tree) &&
     typeof failure === 'string' && failure.length === 64 && sha256.test(failure) &&
     typeof attempt === 'string' && attemptId.test(attempt) && !attempt.includes('\n');
 }

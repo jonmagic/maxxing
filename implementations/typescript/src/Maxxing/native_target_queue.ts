@@ -478,6 +478,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         candidateDiff = undefined;
         const buildRequest = () => ({ goal: goal.id, contract: bounded(goalJson, 'Goal'),
           diagnostic: diagnostic ?? attempts.diagnostic(), operatorGuidance: guidance, triageGuidance, steering });
+        let repairEvidence = undefined as ((tree: string) => void) | undefined;
         const { attempt, edits } = workspaceMode ? await (async () => {
           const retrying = round !== 0 || attempts.strategy() !== 'direct';
           const available = (candidate: Route) => {
@@ -504,9 +505,14 @@ export async function runTargetQueue(repository: string, statePath: string, mani
             catch (writeError) { steps.report(`Could not save fallback receipt for ${attempt.id}: ${String(writeError)}`); }
           }
           // Usage is recorded only when the provider builder is actually invoked, never for local setup failures.
+          let reported: string | undefined;
           const observedBuilder: NonNullable<Parameters<typeof collectWorkspaceEdits>[0]['builder']> = async (...args) => {
             const started = performance.now();
-            try { return await steps.workspaceBuilder(...args); } finally {
+            try {
+              return await steps.workspaceBuilder(...args, value => {
+                reported = value === 'write-reported' || value === 'tool-failure-reported' ? value : 'unknown';
+              });
+            } finally {
               // The workspace builder reports no token counts, so they stay unreported (null).
               attempts.current()?.emit({ kind: 'inference.usage', summary: `Inference call: ${route.provider}/${route.model}`,
                 inference: { provider: route.provider, model: route.model, latencyMs: Math.round(performance.now() - started),
@@ -521,7 +527,20 @@ export async function runTargetQueue(repository: string, statePath: string, mani
               (repairTree ? 'This workspace contains the last rejected candidate. Inspect and correct its edits against the contract. The entire change will be verified again.\n' : '') +
               JSON.stringify({ ...buildRequest(), strategyInstruction: strategyInstruction(attempts.strategy()) }),
           }));
-          const edits = await (state.connectivity ? state.connectivity.call(route, buildWorkspace) : buildWorkspace());
+          const evidence = (label: string) =>
+            attempts.current()?.emit({ kind: 'workspace.evidence', summary: `Workspace evidence: ${label}` });
+          let edits: Awaited<ReturnType<typeof buildWorkspace>>;
+          try {
+            edits = await (state.connectivity ? state.connectivity.call(route, buildWorkspace) : buildWorkspace());
+          } catch (error) {
+            if (error instanceof Error && error.message === 'Workspace builder made no edits') evidence(reported ?? 'unknown');
+            throw error;
+          }
+          if (edits.length > 0) {
+            // Edits are relative to the original base, so a repair inherits them. Attribute after the tree is known.
+            if (repairTree) repairEvidence = tree => evidence(tree === repairTree ? reported ?? 'unknown' : 'edits-observed');
+            else evidence('edits-observed');
+          }
           return { attempt, edits };
           };
           if (route !== queue.openAiBuilder) {
@@ -547,6 +566,7 @@ export async function runTargetQueue(repository: string, statePath: string, mani
         const tree = await steps.scratch(store, stateDir, root => candidateGit.stage(edits, join(root, 'index')));
         candidateTree = tree;
         if (tree === git.tree) throw new EngineFailure('no-change', 'Builder proposed no effective changes');
+        repairEvidence?.(tree);
         await repair?.check(tree, attempt);
         const diff = await candidateGit.diff(tree);
         candidateDiff = diff;

@@ -41,3 +41,17 @@ node --no-addons --test implementations/typescript/supervision/delivery.test.ts 
 ```
 
 The fixture uses scripted providers and local bare repositories. It reopens the journal after private landing and again after publication before recording success. It also exercises the operator pass on both branches with an unavailable remote, failed checks and changed authority.
+
+## Reviewed recovery batches
+
+For older divergent landings the same worker can process an ordered set of independently reviewed integrations. Each plan pins the original candidates, prerequisite candidates, destination parent, patch, tree, deterministic commit, commands and review evidence. Enrollment requires a verified idle owner. Never copy a private branch wholesale onto main.
+
+On a quiet visit the operator reads main and selects at most one eligible plan. It records the attempt before rebuilding the commit from the approved patch in a disposable bare repository. Both the tree and the commit must match. It runs the combined current and historical checks and fresh health against that tree. A ready receipt only admits the revision to the existing publisher. The operator checks branch controls again and confirms ancestry on a fresh remote read before marking any member published.
+
+Interrupted checks consume an attempt. Transport errors back off, with at most three preparation attempts. A changed destination, rejected review, failed gate or incompatible historical contract stays visible for a new disposition. A later private landing cannot erase a member. The delivery journal and approved plans are separate from the running driver and from the user checkout.
+
+Run the replay fixture with the delivery tests.
+
+```sh
+node --no-addons --test implementations/typescript/supervision/*.test.ts dashboard/delivery.test.ts
+```

@@ -8,11 +8,12 @@ import { reconcileDelivery, type DeliveryItem, type DeliveryRow } from '../src/M
 import { advertised, origin, publish, run } from './publisher.ts';
 import { ancestor, integrate } from './integration.ts';
 
-export type Approval = {base:string, revision:string, members:Record<string,string>};
+export type Approval = {base:string, revision:string, members:Record<string,string>,
+  prepare?:()=>Promise<true|'checks'|'review'|'exhausted'>, certified?:()=>boolean};
 export type DeliveryHost = {
   store:string, folder:string, tip:string, items:Omit<DeliveryItem,'destination'>[],
   approvals:Approval[], historical:Record<string,DeliveryRow['reason']>, auditThrough:string, withdrawn:string[], order:string[], version:string,
-  dependencies?:Record<string,string[]>,
+  exceptions?:Record<string,string>, dependencies?:Record<string,string[]>,
   certified:(item:DeliveryItem,base:string,id:string)=>boolean,
   authorize:(branch:string)=>boolean|string, allowed:(item:DeliveryItem,base:string)=>string[],
   check:(item:DeliveryItem,source:string,temp:string,sha:string)=>Promise<boolean>,
@@ -29,7 +30,8 @@ export function atomic(path:string,value:unknown) {
 }
 const key=(item:DeliveryItem)=>item.candidate+':'+item.destination;
 function display(row:DeliveryRow) {
-  const reason=row.next==='await-verified-prerequisites'?'prerequisites':
+  const reason=row.stage==='blocked'&&row.reason==='approval'&&row.next==='retain-typescript-only-until-replacement-contract'
+    ?'typescript-only':row.next==='await-verified-prerequisites'?'prerequisites':
     row.reason==='none'?null:row.reason==='stale-remote'?'changed':
     row.reason==='transient-failure'?(row.lastAction==='confirm'?'unconfirmed':'transient'):row.reason;
   const lastAction=row.lastAction==='save'?'observe':
@@ -114,6 +116,9 @@ export async function visit(host:DeliveryHost, remote=origin) {
       if(host.withdrawn.includes(candidate)){
         mark(item,'blocked','review','inspect-rollback');
       } else if(id && histories[destination].has(id)) {
+        if(destination==='main'&&group?.prepare&&!group.certified?.()){
+          mark(item,'blocked','evidence','inspect-proof'); continue;
+        }
         if(destination==='main'&&!group&&(!row.base||!host.certified(item,row.base,id))){
           mark(item,'blocked','evidence','inspect-proof'); continue;
         }
@@ -122,6 +127,8 @@ export async function visit(host:DeliveryHost, remote=origin) {
             base:group?.base??row.base,integrated:id,confirmed:ref[destination]});
       } else if(row.stage==='published')mark(item,'blocked','evidence','inspect',id);
       else if(ids.indexOf(candidate)>through)mark(item,'blocked','review','inspect-source');
+      else if(destination==='main'&&host.exceptions?.[candidate])
+        mark(item,'blocked','approval',host.exceptions[candidate]);
       else if(destination==='main'&&!group&&host.historical[candidate])
         mark(item,'blocked',host.historical[candidate],'review-divergent-integration');
       else if(row.stage==='blocked' && row.authority!==host.version)
@@ -146,6 +153,9 @@ export async function visit(host:DeliveryHost, remote=origin) {
       for(const item of main) {
         if(!Object.hasOwn(group.members,item.candidate)||item===leader||rows[key(item)].stage==='published')continue;
         if(disposition.stage==='blocked')mark(item,'blocked',disposition.reason,disposition.next);
+        else if(group.prepare)update({...item,stage:disposition.stage,lastAction:disposition.lastAction,
+          reason:disposition.reason,next:disposition.next,attempts:disposition.attempts,retryAt:disposition.retryAt,
+          base:disposition.base,integrated:disposition.integrated});
         else if(rows[key(item)].stage==='blocked')mark(item,'awaiting-integration','none','await-group');
       }
     }
@@ -157,7 +167,7 @@ export async function visit(host:DeliveryHost, remote=origin) {
     const rank=(i:DeliveryItem)=>host.order.includes(i.candidate)?host.order.indexOf(i.candidate):host.order.length;
     const next=pending.sort((a,b)=>rank(a)-rank(b)).find(i=>
       (branch==='main'||i.candidate===host.auditThrough) &&
-      (branch!== 'main'||approvals.every(g=>!Object.hasOwn(g.members,i.candidate) || g.members[i.candidate]===g.revision)) &&
+      (branch!== 'main'||approvals.every(g=>!Object.hasOwn(g.members,i.candidate) || items.find(x=>g.members[x.candidate]===g.revision)?.candidate===i.candidate)) &&
       (rows[key(i)].stage!=='blocked'||rows[key(i)].reason==='hold'));
     if(!next)continue;
     const prior=rows[key(next)];
@@ -177,12 +187,19 @@ export async function visit(host:DeliveryHost, remote=origin) {
       contains:async(sha,id)=>ancestor(store,id,sha),
       integrate:async base=>{
         if(pin) {
-          if(group && base!==group.base || !ancestor(store,base,pin))return {blocked:'review'};
+          if(group && base!==group.base)return {blocked:'review'};
+          if(group?.prepare){
+            const result=await group.prepare();
+            if(result!==true)return {blocked:result==='exhausted'?'evidence':result};
+            if(!group.certified?.())return {blocked:'evidence'};
+          }
+          if(!ancestor(store,base,pin))return {blocked:'review'};
           return {integrated:pin};
         }
         return integrate(store,next,base,host.allowed(next,base),(repo,tree,sha)=>host.check(next,repo,tree,sha));
       },
       push:async(base,id)=>{
+        if(group?.prepare&&!group.certified?.())return {blocked:'evidence'};
         if(pin ? pin!==id || (group && group.base!==base) :
           !host.allowed(next,base).length || !host.certified(next,base,id))return {blocked:'evidence'};
         return publish(store,branch,base,id,()=>host.authorize(branch),remote);

@@ -1,3 +1,4 @@
+import { replay, type Replay } from './replay.ts';
 // Finite bridge for the existing supervised worker. The installer pins this
 // operator bundle independently of both the driver and the private campaign.
 import assert from 'node:assert/strict';
@@ -111,7 +112,7 @@ function commandsFor(item:DeliveryItem,phase:string){
   assert.deepEqual(commands,profile(item)[phase]);
   return [...new Map([...settings[phase],...commands].map(c=>[JSON.stringify(c),c])).values()];
 }
-const host:DeliveryHost={store,folder,tip,items,approvals:policy.approvals,historical:policy.pending,withdrawn,version:sha(readFileSync('approved.json')),order:policy.order,
+const host:DeliveryHost={store,folder,tip,items,approvals:policy.approvals,historical:policy.pending,withdrawn,exceptions:policy.exceptions,version:sha(readFileSync('approved.json')),order:policy.order,
   certified(item,base,id){
     if(!/^[a-f0-9]{40}$/.test(id)||!existsSync(join(folder,'verified',id)))return false;
     const proof=json(join(folder,'verified',id));
@@ -143,4 +144,61 @@ const host:DeliveryHost={store,folder,tip,items,approvals:policy.approvals,histo
     atomic(join(folder,'verified',integrated),{item,integrated,phases});
     return true;
   }};
+// The guard verifies the original attempts and any human approvals. Replays
+// also require fresh review of the exact delta against the destination.
+const proof=(name:string,hash:string)=>{
+  const bytes=readFileSync(join(folder,'proof',name));
+  assert.equal(sha(bytes),hash);
+  return bytes;
+};
+for(const plan of (policy.replays??[]) as Replay[]){
+  const {revision,base,tree,members}=plan;
+  const entry=policy.evidence[plan.id];
+  const review=JSON.parse(proof(entry.review,entry.reviewHash).toString());
+  assert(review.approved===true && review.revision===revision && review.base===base &&
+    review.tree===tree && review.patch===plan.patch);
+  assert(members.length && new Set(members).size===members.length);
+  for(const c of members)assert(ids.includes(c)&&ids.indexOf(c)<=through&&!withdrawn.includes(c)&&
+    !policy.exceptions?.[c]&&!host.approvals.some(g=>Object.hasOwn(g.members,c)));
+  assert(plan.requires.every(c=>host.approvals.some(g=>g.revision===base&&g.members[c]===base)));
+  const commands=JSON.parse(proof(entry.commands,entry.commandsHash).toString());
+  const receipt=join(folder,'verified',revision);
+  const charge=join(folder,'failed',revision+'.attempts');
+  function certified(){
+    if(!existsSync(receipt))return false;
+    const record=json(receipt);
+    return record.revision===revision && record.tree===tree && record.commands===entry.commandsHash &&
+      record.review===entry.reviewHash && git('rev-list','--parents','-1',revision)===revision+' '+base &&
+      git('rev-parse',revision+'^{tree}')===tree;
+  }
+  host.approvals.push({base,revision,members:Object.fromEntries(members.map(c=>[c,revision])),certified,
+    async prepare(){
+      if(certified())return true;
+      const attempts=existsSync(charge)?json(charge).attempts:0;
+      assert(Number.isSafeInteger(attempts)&&attempts>=0);
+      if(attempts>=3)return 'exhausted';
+      atomic(charge,{attempts:attempts+1});
+      const result=await replay(store,plan,proof(entry.patch,plan.patch),async (repo,tree)=>{
+        for(const phase of ['checks','health']){
+          const checks=commands[phase];
+          assert(checks.length>0);
+          const snapshotDir=join(repo,phase),tempDir=join(repo,phase+'-tmp');
+          await checkoutTargetTree(repo,tree,snapshotDir);
+          mkdirSync(tempDir);
+          const results=await runTargetGate({snapshotDir,tempDir,storeDir:store,stateDir:folder,
+            settings:{...settings,checks:[],health:[],[phase]:checks},timeoutMs:30000,maxOutputBytes:32768});
+          const bad=results.findIndex((r:any)=>r.termination!=='exit'||r.code!==0);
+          if(results.length!==checks.length||bad!==-1){
+            atomic(join(folder,'failed',revision),{phase,bad,count:results.length,expected:checks.length});
+            return false;
+          }
+        }
+        return true;
+      });
+      if(!result.approved || result.revision!==revision)return 'review';
+      if(!result.verified)return 'checks';
+      atomic(receipt,{revision,tree,commands:entry.commandsHash,review:entry.reviewHash});
+      return true;
+    }});
+}
 console.log(await visit(host));

@@ -18,7 +18,7 @@ const REASONS = {
   approval: 'Approval required', checks: 'Checks failed', conflict: 'Merge conflict', review: 'Review required',
   hold: 'Recheck hold', policy: 'Branch policy', evidence: 'Evidence problem', transient: 'Transient failure',
   changed: 'Destination changed', exhausted: 'Attempts exhausted', unconfirmed: 'Remote not confirmed',
-  prerequisites: 'Prerequisites missing',
+  prerequisites: 'Prerequisites missing', 'typescript-only': 'Original checks require Go',
 } as const;
 const DESTINATIONS = ['main', 'maxxing/landings'] as const;
 
@@ -46,6 +46,7 @@ function nextStep(stage: Stage, reason: Reason | null, retryAt: number): string 
     case 'conflict': return 'Resolve conflict';
     case 'review': return 'Request fresh independent review';
     case 'exhausted': case 'evidence': return 'Investigate exhausted attempts or evidence';
+    case 'typescript-only': return 'Keep blocked under the TypeScript-only instruction';
     case 'prerequisites': return 'Wait for prerequisites';
     case 'hold': return 'Wait for recheck hold';
     case 'unconfirmed': return 'Wait for remote readback';
