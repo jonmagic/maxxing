@@ -613,7 +613,8 @@ export async function validateDivergentDeliveryFixture(): Promise<void> {
   assert.deepEqual(await run(binding, { verify: 1 }), { result: 'checks', seen: ['verify'] });
   assert.deepEqual(await run(binding, { current: [false] }), { result: 'stale', seen: ['verify', 'current'] });
   assert.deepEqual(await run(binding, { current: [true, false] }), { result: 'stale', seen: ['verify', 'current', 'review', 'current'] });
-  const denied = [undefined, null, 'ok', [], { ...good, binding: 'b'.repeat(64) }, { ...good, accept: 'true' },
+  const denied = [Object.create(good), Object.defineProperty({ ...good }, 'hidden', { value: true }),
+    { ...good, [Symbol('hidden')]: true }, undefined, null, 'ok', [], { ...good, binding: 'b'.repeat(64) }, { ...good, accept: 'true' },
     { ...good, accept: false }, { ...good, reason: '  ' }, { ...good, reason: 1 }, { ...good, extra: 1 },
     { binding, accept: true }, { binding, accept: true, other: 'x' }];
   for (const verdict of denied) {
