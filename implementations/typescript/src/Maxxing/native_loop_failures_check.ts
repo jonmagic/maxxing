@@ -636,6 +636,7 @@ export async function validateLoopFailuresFixture(): Promise<void> {
     }), /Invalid failures\.json/);
   }
   await validateHandoffs();
+  await validateDivergentDeliveryFixture();
 }
 
 async function validateHandoffs(): Promise<void> {
