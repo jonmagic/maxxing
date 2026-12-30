@@ -567,3 +567,58 @@ async function validateHandoffs(): Promise<void> {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+export async function validateDivergentDeliveryFixture(): Promise<void> {
+  const { mergeDeliveryEdit, verifyDivergentDelivery } = await import('./native_delivery.ts');
+  const b = (text: string) => Buffer.from(text);
+  const [o, r, c, m] = [b('a\n'), b('b\n'), b('c\n'), b('d\n')];
+  let calls = 0;
+  const merge = (out: Buffer | undefined) => () => { calls++; return out; };
+  assert.deepEqual(mergeDeliveryEdit(o, r, c, merge(m)), m);
+  assert.equal(calls, 1);
+  const bad = [Buffer.alloc(0), Buffer.alloc(65537, 97), Buffer.from([0xff]), b('a\0'), b('x\n<<<<<<< ours\n'), b('=======\n')];
+  for (const input of bad) {
+    calls = 0;
+    assert.equal(mergeDeliveryEdit(input, r, c, merge(m)), undefined);
+    assert.equal(mergeDeliveryEdit(o, input, c, merge(m)), undefined);
+    assert.equal(mergeDeliveryEdit(o, r, input, merge(m)), undefined);
+    assert.equal(calls, 0);
+    assert.equal(mergeDeliveryEdit(o, r, c, merge(input)), undefined);
+  }
+  for (const pair of [[o, o, c], [o, r, o], [o, r, r]] as const) {
+    calls = 0;
+    assert.equal(mergeDeliveryEdit(pair[0], pair[1], pair[2], merge(m)), undefined);
+    assert.equal(calls, 0);
+  }
+  for (const same of [o, r, c, undefined]) assert.equal(mergeDeliveryEdit(o, r, c, merge(same)), undefined);
+  assert.throws(() => mergeDeliveryEdit(o, r, c, () => { throw new Error('merge'); }), /merge/);
+
+  const binding = 'a'.repeat(64);
+  const good = { binding, accept: true, reason: 'ok' };
+  const run = async (name: string, over: { verify?: unknown; current?: unknown[]; verdict?: unknown } = {}) => {
+    const seen: string[] = [];
+    const currents = over.current ?? [true, true];
+    const result = await verifyDivergentDelivery(name, {
+      verify: () => { seen.push('verify'); return 'verify' in over ? over.verify : true; },
+      current: () => { seen.push('current'); return currents[seen.filter(s => s === 'current').length - 1]; },
+      review: () => { seen.push('review'); return 'verdict' in over ? over.verdict : good; },
+    });
+    return { result, seen };
+  };
+  assert.deepEqual(await run(binding), { result: 'approved', seen: ['verify', 'current', 'review', 'current'] });
+  for (const name of ['', 'A'.repeat(64), 'a'.repeat(63), 'a'.repeat(65)]) {
+    assert.deepEqual(await run(name), { result: 'review', seen: [] });
+  }
+  assert.deepEqual(await run(binding, { verify: 1 }), { result: 'checks', seen: ['verify'] });
+  assert.deepEqual(await run(binding, { current: [false] }), { result: 'stale', seen: ['verify', 'current'] });
+  assert.deepEqual(await run(binding, { current: [true, false] }), { result: 'stale', seen: ['verify', 'current', 'review', 'current'] });
+  const denied = [undefined, null, 'ok', [], { ...good, binding: 'b'.repeat(64) }, { ...good, accept: 'true' },
+    { ...good, accept: false }, { ...good, reason: '  ' }, { ...good, reason: 1 }, { ...good, extra: 1 },
+    { binding, accept: true }, { binding, accept: true, other: 'x' }];
+  for (const verdict of denied) {
+    assert.deepEqual(await run(binding, { verdict }), { result: 'review', seen: ['verify', 'current', 'review'] });
+  }
+  await assert.rejects(verifyDivergentDelivery(binding, {
+    verify: () => { throw new Error('boom'); }, current: () => true, review: () => good,
+  }), /boom/);
+}
