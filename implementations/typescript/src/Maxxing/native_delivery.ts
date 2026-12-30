@@ -165,3 +165,49 @@ export async function reconcileDelivery(
       retryAt: now + retryDelays[failures - 1]! });
   }
 }
+
+const safeText = (value: unknown): value is Buffer => {
+  if (!Buffer.isBuffer(value) || value.length === 0 || value.length > 65536 || value.includes(0)) return false;
+  try {
+    return !/^(?:<{7,}|>{7,}|\|{7,}|={7,})/m.test(new TextDecoder('utf-8', { fatal: true }).decode(value));
+  } catch {
+    return false;
+  }
+};
+
+export function mergeDeliveryEdit(
+  original: Buffer,
+  reviewed: Buffer,
+  current: Buffer,
+  merge: () => Buffer | undefined,
+): Buffer | undefined {
+  const inputs = [original, reviewed, current];
+  if (!inputs.every(safeText)) return undefined;
+  if (original.equals(reviewed) || original.equals(current) || reviewed.equals(current)) return undefined;
+  const merged: unknown = merge();
+  if (!safeText(merged) || inputs.some((input) => input.equals(merged))) return undefined;
+  return merged;
+}
+
+export interface DivergentDeliveryIo {
+  verify(): Promise<unknown> | unknown;
+  current(): Promise<unknown> | unknown;
+  review(binding: string): Promise<unknown> | unknown;
+}
+
+export async function verifyDivergentDelivery(
+  binding: string,
+  io: DivergentDeliveryIo,
+): Promise<'approved' | 'checks' | 'review' | 'stale'> {
+  if (typeof binding !== 'string' || !/^[0-9a-f]{64}$/.test(binding)) return 'review';
+  if (await io.verify() !== true) return 'checks';
+  if (await io.current() !== true) return 'stale';
+  const verdict = await io.review(binding);
+  if (typeof verdict !== 'object' || verdict === null || Array.isArray(verdict)) return 'review';
+  const keys = Reflect.ownKeys(verdict);
+  if (keys.length !== 3 || !['binding', 'accept', 'reason'].every((key) => keys.includes(key))) return 'review';
+  const receipt = verdict as Record<string, unknown>;
+  if (receipt.binding !== binding || receipt.accept !== true
+    || typeof receipt.reason !== 'string' || receipt.reason.trim() === '') return 'review';
+  return await io.current() === true ? 'approved' : 'stale';
+}

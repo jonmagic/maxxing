@@ -16,6 +16,8 @@ export type DeliveryHost = {
   exceptions?:Record<string,string>, dependencies?:Record<string,string[]>,
   certified:(item:DeliveryItem,base:string,id:string)=>boolean,
   authorize:(branch:string)=>boolean|string, allowed:(item:DeliveryItem,base:string)=>string[],
+  divergent?:(item:DeliveryItem,base:string)=>boolean,
+  review?:(item:DeliveryItem,base:string,repo:string,tree:string,sha:string)=>Promise<true|'checks'|'review'|'hold'|'policy'|'evidence'|'stale'>,
   check:(item:DeliveryItem,source:string,temp:string,sha:string)=>Promise<boolean>,
 };
 const audit='maxxing/landings';
@@ -181,8 +183,13 @@ export async function visit(host:DeliveryHost, remote=origin) {
     if(prior.integrated && (pin ? prior.integrated!==pin : !prior.base || !host.certified(next,prior.base,prior.integrated))){
       mark(next,'blocked','evidence','inspect-proof');continue;
     }
+    let stale=false;
     await reconcileDelivery(next,prior.reason==='hold'?{...prior,stage:'awaiting-publication',reason:'none'}:prior,{
-      save:async row=>{update(row);commit()},
+      save:async row=>{
+        update(stale?{...next,stage:'awaiting-integration',lastAction:'observe',reason:'stale-remote',
+          next:'reintegrate',attempts:0,retryAt:0}:row);
+        commit();
+      },
       remote:async()=>read(branch),
       contains:async(sha,id)=>ancestor(store,id,sha),
       integrate:async base=>{
@@ -196,7 +203,10 @@ export async function visit(host:DeliveryHost, remote=origin) {
           if(!ancestor(store,base,pin))return {blocked:'review'};
           return {integrated:pin};
         }
-        return integrate(store,next,base,host.allowed(next,base),(repo,tree,sha)=>host.check(next,repo,tree,sha));
+        const result=await integrate(store,next,base,host.allowed(next,base),(repo,tree,sha)=>host.check(next,repo,tree,sha),
+          host.review && ((repo,tree,sha)=>host.review!(next,base,repo,tree,sha)),host.divergent?.(next,base));
+        stale=result.blocked==='stale';
+        return result;
       },
       push:async(base,id)=>{
         if(group?.prepare&&!group.certified?.())return {blocked:'evidence'};

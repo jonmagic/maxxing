@@ -24,7 +24,7 @@ The offline target integration fixture supplied a conversion and a dependent lab
 
 ## What owns recovery now
 
-The portfolio worker reserves the existing MAXXING slot on an ordinary visit, on a changed private tip and after a restart. It also checks when no goal is ready. An enrolled operator runs one finite pass through local admission. A pass can publish a contiguous audit range and one main integration. It never starts another worker or promotes a driver. A planner, builder or reviewer cannot run the publisher from the private target.
+The portfolio worker reserves the existing MAXXING slot on an ordinary visit, on a changed private tip and after a restart. It also checks when no goal is ready. An enrolled operator runs one finite pass under project admission. A visit that may need an independent integration review uses live admission. Quiet observations stay local. A pass can publish a contiguous audit range and one main integration. It never starts another worker or promotes a driver. A planner, builder or reviewer cannot run the publisher from the private target.
 
 The worker pins the operator package separately from the driver. Under the project lease it checks registry membership, holds, the authorized state fingerprint, private history, receipts and approvals. An operator policy binds the repository, approved integrations, their parent revisions and verification evidence. The publisher reads the remote and rechecks authorization before the push. The credential helper runs only for the trusted Git transport. Protection or a requirement for a pull request stops direct publication for an operator decision.
 
@@ -41,6 +41,14 @@ node --no-addons --test implementations/typescript/supervision/delivery.test.ts 
 ```
 
 The fixture uses scripted providers and local bare repositories. It reopens the journal after private landing and again after publication before recording success. It also exercises the operator pass on both branches with an unavailable remote, failed checks and changed authority.
+
+## Divergent TypeScript integrations
+
+On two successive visits the old operator classified independent edits near opposite ends of the same file as a conflict. The disposable regression in `supervision/divergence.test.ts` reproduces that case. A changed file no longer requires a batch plan when the original goal and its evidence remain eligible.
+
+For divergent regular text files the enrolled operator runs Git's three-way file merge on the destination, private parent and reviewed blob in a disposable bare repository. It never uses the user's checkout. A content conflict, mode change, deletion, add/add collision, unsafe file or ambiguous result stops the integration. Changed declared context also requires review. Earlier exceptions, held goals and explicit base restrictions retain their existing boundaries.
+
+The operator runs the combined checks and fresh health against the integrated tree. The existing independent reviewer receives the goal, reviewed patch, relevant destination changes, proposed delta and verification identity without tools. Unreadable or oversized evidence stops the attempt. An affirmative verdict is bound to the original landing, actual parent, tree, commit, commands and reviewer route. The worker rechecks main around review and again before publication. A changed destination invalidates that approval for the new base. The trusted publisher still needs fresh authorization and remote confirmation. No worker can resolve a real conflict by choosing a side.
 
 ## Reviewed recovery batches
 
