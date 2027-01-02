@@ -1,3 +1,5 @@
+import { obstruction } from '../implementations/typescript/supervision/obstruction.ts';
+
 const STALE_MS = 10 * 60 * 1000;
 const MAX_ROWS = 2048;
 const HEX = /^[0-9a-f]{40}$/;
@@ -32,7 +34,14 @@ export type DeliveryItem = {
 };
 export type DeliveryView = {
   stale: boolean; observedAt: number; main: string; audit: string; pending: number; decisions: number; items: DeliveryItem[];
+  obstacle?: { goalId:string; affected:number; landedAt:number; action:string; owner:string; next:string; check:string };
 };
+
+const dispositions = {
+  goal: 'Inspect proposed goal', proposal: 'Review protected change proposal',
+  evidence: 'Supply requested evidence', wait: 'Wait for changed evidence',
+  interrupted: 'Inspect interrupted investigation', invalid: 'Inspect invalid reply', stale: 'Inspect changed evidence',
+} as const;
 
 const own = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 const isTime = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
@@ -60,7 +69,7 @@ function nextStep(stage: Stage, reason: Reason | null, retryAt: number): string 
 }
 
 // Returns null for anything missing, malformed, mismatched or unsafe.
-export function projectDelivery(input: unknown, tip: string, now: number): DeliveryView | null {
+export function projectDelivery(input: unknown, tip: string, now: number, receipt?: unknown): DeliveryView | null {
   if (!isId(tip) || !isTime(now)) return null;
   if (typeof input !== 'object' || input === null || Array.isArray(input)) return null;
   const r = input as Record<string, unknown>;
@@ -106,7 +115,23 @@ export function projectDelivery(input: unknown, tip: string, now: number): Deliv
 
   items.sort((a, b) => a.landedAt - b.landedAt || (a.candidate < b.candidate ? -1 : a.candidate > b.candidate ? 1 : 0)
     || (a.destination < b.destination ? -1 : 1));
+  let obstacle: DeliveryView['obstacle'];
+  if (now-r.observedAt<=STALE_MS && (r.inspection!==undefined || r.rows.every(row=>row?.contractHash))) {
+    try {
+      const root=obstruction(input,tip,now);
+      if (root) {
+        const saved=receipt as {key?:unknown;kind?:unknown}|undefined;
+        const kind=saved?.key===root.key && isKey(dispositions,saved.kind) ? saved.kind : undefined;
+        const decision=root.reason==='policy'||root.reason==='approval';
+        obstacle={goalId:root.goalId,affected:root.affected,landedAt:root.landedAt,
+          action:ACTIONS[root.lastAction as Action],check:root.check==='unspecified'?root.reason:root.check,
+          owner:decision?'Project owner':kind && kind!=='wait'?'Delivery operator':'MAXXING',
+          next:decision?'Await policy decision':kind?dispositions[kind]:'Check planning eligibility'};
+      }
+    } catch {return null;}
+  }
   return {
+    ...(obstacle && {obstacle}),
     stale: now - r.observedAt > STALE_MS, observedAt: r.observedAt, main: r.main.slice(0, 12), audit: r.audit.slice(0, 12),
     pending: items.length, decisions: items.filter((i) => i.decision).length, items,
   };

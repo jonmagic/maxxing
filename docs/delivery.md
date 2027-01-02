@@ -63,3 +63,19 @@ Run the replay fixture with the delivery tests.
 ```sh
 node --no-addons --test implementations/typescript/supervision/*.test.ts dashboard/delivery.test.ts
 ```
+
+## Investigate a stopped delivery
+
+An enrolled supervisor can give its existing read-only planner one investigation when ordinary planning has reached its empty-pass limit. Standalone queues do not read delivery state. The trusted operator records the first failed source check in the report. A source stop covers the remaining uninspected prefix followers on both branches. A separate destination failure or an explicit policy hold retains its own disposition.
+
+The [projection](../implementations/typescript/supervision/obstruction.ts) validates the tip, both rows for each candidate, freshness and confirmation identities. The [investigation](../implementations/typescript/supervision/investigation.ts) also checks the identities against verified landings. Its input contains check and action codes, destination names, the first candidate, counts and a bounded sample of goal IDs. It excludes the raw failure, matching text, repository contents and operator instructions. A missing or expired observation cannot establish successful delivery.
+
+The host must use the same selection at admission and execution. Keep ready goals, outstanding decisions, holds, path recovery, cooldown, health, project leases and provider limits in force. Persist the selected key and prompt digest in the existing turn before inference. Check the input again before accepting a result. The key covers the obstructing change, destinations, last action and check. Revisits, newer timestamps, additional followers and a restart cannot fund another call. A different first stop can qualify after cooldown. A clean report rests. Never change the mission or clear ordinary pass counts to wake the planner.
+
+The private turn retains the decision, rationale, proposed next action and wake condition. A proposed goal, evidence request, justified wait or protected repair proposal has no execution authority. The trusted delivery operator can inspect the proposal and pursue a separately authorized reviewed change. The dashboard receives only a matching key and fixed disposition category. Interruption after reservation spends the opportunity even when no answer survived. Keep the original turn for inspection.
+
+Run the delivery tests above and the focused replay from the repository root.
+
+```sh
+node --no-addons --test implementations/typescript/supervision/investigation.test.ts implementations/typescript/supervision/obstruction.test.ts dashboard/delivery.test.ts
+```

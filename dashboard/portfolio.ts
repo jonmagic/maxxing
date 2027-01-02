@@ -227,7 +227,9 @@ export async function collectPortfolio(root: string) {
           const report = await readBounded(join(base,'delivery/delivery.json'), 1024*1024, true);
           if (head && head.startsWith(last.commit) && report) {
             const input = parseJson(report) as {rows: {candidate:string}[]};
-            const view = projectDelivery(input, head, observed);
+            const receipt = await readBounded(join(state,'delivery-decision.json'),1024,true)
+              .then(raw=>raw ? parseJson(raw) : undefined).catch(()=>undefined);
+            const view = projectDelivery(input, head, observed, receipt);
             if (view) {
               const candidates = new Set(input.rows.map(r => r.candidate));
               if (candidates.size * 2 === input.rows.length &&

@@ -138,3 +138,26 @@ test('a retained TypeScript-only hold stays visible without asking for another d
   assert.equal(out.items[0].reason, 'Original checks require Go');
   assert.equal(out.items[0].next, 'Keep blocked under the TypeScript-only instruction');
 });
+
+import { obstruction } from '../implementations/typescript/supervision/obstruction.ts';
+
+test('one delivery obstacle with a bound operator handoff, with no private prose or control',()=>{
+  const input=report([TIP,id('f')].flatMap((candidate,i)=>['main','maxxing/landings'].map(destination=>
+    row({candidate,destination,attemptId:'1'.repeat(32),contractHash:'2'.repeat(64),goalId:'goal-'+i,
+      landedAt:NOW-100+i,attempts:0,stage:'blocked',reason:'review',next:'inspect-source'}))),
+    {tip:id('f'),inspection:{candidate:TIP,check:'parent'}});
+  const key=obstruction(input,id('f'),NOW)!.key;
+  const view=projectDelivery(input,id('f'),NOW,{kind:'proposal',key,next:'PRIVATE'})!;
+  assert.equal(view.obstacle?.affected,2);
+  assert.equal(view.obstacle?.owner,'Delivery operator');
+  assert.equal(view.decisions,0);
+  assert(!JSON.stringify(view).includes('PRIVATE'));
+  assert.equal(projectDelivery(input,id('f'),NOW,{kind:'proposal',key:'stale'})?.obstacle?.owner,'MAXXING');
+  assert.equal(projectDelivery(input,id('f'),NOW+600001)?.obstacle,undefined);
+});
+
+test('withdrawn landing remains visible when a reversal is outside the delivery rows',()=>{
+  const data=report(['main','maxxing/landings'].map(destination=>row({destination,attemptId:'1'.repeat(32),
+    contractHash:'2'.repeat(64),attempts:0,stage:'blocked',reason:'review',next:'inspect-rollback'})));
+  assert.equal(projectDelivery(data,TIP,NOW)?.obstacle?.check,'rollback');
+});

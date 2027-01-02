@@ -86,6 +86,11 @@ function describe(lane: Lane): [string,Stage | null,string,string] {
   if (lane.worker === 'retry-wait') return ['wait',null,'Retry pending',wake];
   if (lane.engine === 'backoff' || lane.worker === 'provider-cooldown') return ['wait',null,'Provider cooldown',wake];
   if (lane.delivery === null || lane.delivery?.stale) return ['wait','Land','Delivery unconfirmed','Waiting for fresh GitHub evidence'];
+  if (lane.delivery?.obstacle) {
+    const root=lane.delivery.obstacle;
+    return [lane.delivery.decisions?'stop':'wait','Land',
+      root.affected+' '+(root.affected===1?'change':'changes')+' blocked',root.owner+' · '+root.next];
+  }
   if (lane.delivery?.pending) return [lane.delivery.decisions ? 'stop' : 'wait','Land',
     lane.delivery.pending+' outstanding deliveries',lane.delivery.items[0].next];
   if (lane.worker === 'planner-cooldown') return ['wait','Plan','Planning cooldown',wake];
@@ -164,6 +169,7 @@ function alerts(data: Portfolio) {
       notes.push(notice(name+' · Project operator to verify and integrate the private landing.'));
     if (lane.delivery === null || lane.delivery?.stale) notes.push(notice(name+' · GitHub delivery needs a fresh check.'));
     else if (lane.delivery?.decisions) decisions.push(notice(name+' · '+lane.delivery.decisions+' delivery decisions. See project details.'));
+    else if (lane.delivery?.obstacle) notes.push(notice(name+' · '+lane.delivery.obstacle.owner+' · '+lane.delivery.obstacle.next));
     else if (lane.delivery?.pending) notes.push(notice(name+' · '+lane.delivery.pending+' deliveries pending.'));
     if (readyForIdeas(lane)) ideas.push(notice('Ask MAXXING to queue the next goal for '+name+'.'));
     if (lane.attempt && !lane.attempt.live) notes.push(notice(name+' has a stale attempt.'));
@@ -269,6 +275,9 @@ function renderLane(lane: Lane, data: Portfolio, now: number) {
     if (lane.delivery) {
       const proof = lane.delivery;
       field(proof.stale ? 'GitHub · stale' : 'GitHub', 'main '+proof.main+' · maxxing/landings '+proof.audit+' · checked '+age(now,proof.observedAt));
+      const root=proof.obstacle;
+      if (root) field('First obstacle · '+root.goalId,[root.affected+' affected',age(now,root.landedAt),
+        root.action,root.check,root.owner,root.next].join(' · '));
       for (const item of proof.items) {
         field(item.goalId+' · '+item.destination, [item.candidate,age(now,item.landedAt),item.stage,
           item.lastAction==='Pushed' ? 'Push attempted' : item.lastAction,

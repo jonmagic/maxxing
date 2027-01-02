@@ -12,6 +12,7 @@ export type Approval = {base:string, revision:string, members:Record<string,stri
   prepare?:()=>Promise<true|'checks'|'review'|'exhausted'>, certified?:()=>boolean};
 export type DeliveryHost = {
   store:string, folder:string, tip:string, items:Omit<DeliveryItem,'destination'>[],
+  inspection?:{candidate:string,check:'change-set'|'review'|'parent'|'metadata'|'scope'|'patch-proof'|'privacy'},
   approvals:Approval[], historical:Record<string,DeliveryRow['reason']>, auditThrough:string, withdrawn:string[], order:string[], version:string,
   exceptions?:Record<string,string>, dependencies?:Record<string,string[]>,
   certified:(item:DeliveryItem,base:string,id:string)=>boolean,
@@ -90,7 +91,7 @@ export async function visit(host:DeliveryHost, remote=origin) {
       assert(row.integrated && histories[item.destination].has(row.integrated));
       return display({...row,confirmed:ref[item.destination]});
     });
-    atomic(report,{version:1,tip,observedAt,main:ref.main,audit:ref[audit],rows:evidence});
+    atomic(report,{version:1,tip,observedAt,main:ref.main,audit:ref[audit],inspection:host.inspection,rows:evidence});
   }
   function mark(item:DeliveryItem,stage:DeliveryRow['stage'],reason:DeliveryRow['reason'],next:string,integrated?:string){
     update({...item,stage,reason,next,integrated,attempts:0,retryAt:0,lastAction:stage==='published'?'confirm':'observe',

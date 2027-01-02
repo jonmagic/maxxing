@@ -47,3 +47,5 @@ The read-only [improvement report](../implementations/typescript/src/Maxxing/nat
 The [explicit Git sync commands](../implementations/typescript/src/Maxxing/native_remote_sync.ts) verify a prospective fast-forward and its health before moving a ref. [Issue intake](../implementations/typescript/src/Maxxing/native_issue_intake.ts) reads a labeled issue and drafts a contract for a person to review; it never schedules the draft.
 
 The [local review draft](../implementations/typescript/src/Maxxing/native_review_draft.ts) matches a pinned range of target commits to their contracts, authorized paths, reviewed diffs and verification receipts. [Preparing a draft](../implementations/typescript/README.md#prepare-a-local-review-draft) does not publish the changes.
+
+The TypeScript supervisor can project a [delivery obstruction](../implementations/typescript/supervision/obstruction.ts) into a [bounded planning decision](../implementations/typescript/supervision/investigation.ts). The [operator contract](delivery.md#investigate-a-stopped-delivery) describes the charge, restart and proposal boundaries.
