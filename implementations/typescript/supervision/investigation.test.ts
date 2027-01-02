@@ -17,6 +17,22 @@ const view=(check:string,at=now)=>observed(sample(check,at),tip,at,[landing])!;
 const spent={emptyPasses:3,lastPass:1,held:false,active:false,approval:false,invalid:false,backoff:false,
   ready:0,blocked:0,escalated:0,pending:0,verified:true,unchanged:true,interrupted:false,failures:0,lastLaunch:0};
 
+test('other blocked changes are separate from the private review gate and prompt revisions grant no retry',()=>{
+  for(const check of ['change-set','review','parent','metadata','scope','patch-proof','privacy']){
+    const obstacle=view(check);
+    const {selection,prompt}=request(obstacle);
+    const {evidence}=JSON.parse(prompt);
+    assert.equal(evidence.otherBlockedChanges,0);
+    assert(!('independent' in evidence));
+    assert.equal(evidence.deliveryStopReason,'review');
+    assert.equal(evidence.sourceReviewGate,check==='change-set'?'unobserved':check==='review'?'failed':'passed');
+    const prior={key:selection.key,input:'0'.repeat(64)};
+    assert.notEqual(selection.input,prior.input);
+    const charged={action:{investigation:prior},phase:'planning',started:1,outcome:{at:2}};
+    assert.equal(eligible(obstacle,[charged],1,now),undefined);
+  }
+});
+
 test('ordinary work and holds take precedence. A paid key survives interruption, restart, resolution and recurrence',async()=>{
   assert.equal(decide(spent,now),'rest');
   assert.equal(decide({...spent,ready:1},now),'dispatch');
