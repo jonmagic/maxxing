@@ -53,6 +53,7 @@ function profile(item:DeliveryItem){
 const sensitive=/\/Users\/|BEGIN [A-Z ]*PRIVATE KEY|github_pat_|gh[pousr]_[A-Za-z0-9]|https?:\/\/[^/\s]+@|[\w.+-]+@[\w.-]+\.[a-z]{2,}|\x00/i;
 let through=ids.indexOf(policy.inspected);
 assert(through>=history);
+let inspection:DeliveryHost['inspection'];
 for(let n=through+1;n<ids.length;n++){
   if(withdrawn.includes(ids[n]) || reversals.has(ids[n]))break;
   const item={...items.find(i=>i.candidate===ids[n])!,destination:'main'};
@@ -64,12 +65,16 @@ for(let n=through+1;n<ids.length;n++){
   const diff=readFileSync(file(item,'candidate.diff'));
   const verdict=parseJson(readFileSync(file(item,existsSync(file(item,'review-retry.json'))?'review-retry.json':'review.json'),'utf8'));
   let edits;
-  try { edits=changes(store,candidate); } catch { break; }
-  if(verdict.accept!==true||!verdict.reason?.trim()||git('rev-parse',candidate+'^')!==ids[n-1]||
-     !raw.startsWith(wanted)||!/^\nAmbition-Id: [a-z0-9-]+$/.test(raw.slice(wanted.length))||
-     !edits.every(x=>cfg.editable.includes(x.path)&&/^implementations\/typescript\/src\/Maxxing\/native_[a-z0-9_]+\.ts$/.test(x.path))||
-     !diff.equals(run(store,['diff','--binary','--full-index','--no-renames',candidate+'^',candidate]))||
-     sensitive.test(diff.toString()))break;
+  try { edits=changes(store,candidate); } catch { inspection={candidate,check:'change-set'};break; }
+  // Preserve the short circuit and order of the publication checks. Only
+  // the first failed check crosses the reporting boundary, never its input.
+  const check = verdict.accept!==true||!verdict.reason?.trim() ? 'review'
+    : git('rev-parse',candidate+'^')!==ids[n-1] ? 'parent'
+    : !raw.startsWith(wanted)||!/^\nAmbition-Id: [a-z0-9-]+$/.test(raw.slice(wanted.length)) ? 'metadata'
+    : !edits.every(x=>cfg.editable.includes(x.path)&&/^implementations\/typescript\/src\/Maxxing\/native_[a-z0-9_]+\.ts$/.test(x.path)) ? 'scope'
+    : !diff.equals(run(store,['diff','--binary','--full-index','--no-renames',candidate+'^',candidate])) ? 'patch-proof'
+    : sensitive.test(diff.toString()) ? 'privacy' : undefined;
+  if(check){inspection={candidate,check};break;}
   through=n;
 }
 for(const group of policy.approvals) {
@@ -150,7 +155,7 @@ const host:DeliveryHost={store,folder,tip,items,approvals:policy.approvals,histo
       (proof.review ? certifiedReview(item,base,id,proof.review) :
         (policy.bases[item.candidate]===base || !divergent(item,base)) && run(store,['diff','--no-renames','--binary','--full-index',base,id]).equals(readFileSync(file(item,'candidate.diff'))));
   },
-  auditThrough:ids[through],authorize,allowed,dependencies,
+  auditThrough:ids[through],inspection,authorize,allowed,dependencies,
   divergent,
   async check(item,repo,tree,integrated){
     const phases=await verify(item,repo,tree,integrated);

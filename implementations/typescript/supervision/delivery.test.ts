@@ -13,6 +13,8 @@ import { mkdirSync } from 'node:fs';
 import { runTargetGate } from '../src/Maxxing/native_target_gate.ts';
 import { integrate, ancestor } from './integration.ts';
 import { advertised, publish } from './publisher.ts';
+import { eligible, investigate, observed } from './investigation.ts';
+import { parseJson } from '../src/Maxxing/native_contracts.ts';
 
 test('bounded retry, changed refs, approval, checks and confirmation', validateDeliveryFixture);
 
@@ -104,6 +106,49 @@ test('two verified private landings recover on quiet visits through the trusted 
     const store = join(root,'published.git');
     git('init','-q','--bare','--template=','--initial-branch=main',store);
     git('--git-dir='+store,'fetch','-q','--no-tags','--no-write-fetch-head',target,'main:main');
+    // Keep the mission and verification receipts fixed. A verified prefix
+    // ends at the import, with both later landings behind its boundary.
+    git('--git-dir='+remote,'fetch','-q','--no-tags',repo,'main:refs/heads/maxxing/landings');
+    const folder=join(root,'observations');
+    mkdirSync(folder);
+    const items=[{candidate:initial,goalId:'seed',attemptId:'0'.repeat(32),contractHash:'0'.repeat(64),landedAt:1},
+      ...packet.commits.map(({commit,goalId,attemptId,contractHash},i)=>({candidate:commit,goalId,attemptId,contractHash,landedAt:i+2}))];
+    const forbidden=():never=>{throw Error('observation reached publication')};
+    const host:DeliveryHost={folder,store,items,tip:head,auditThrough:initial,version:'1'.repeat(64),
+      inspection:{candidate:items[1].candidate,check:'scope'},
+      approvals:[{base:initial,revision:initial,members:{[initial]:initial}}],historical:{},withdrawn:[],order:[],
+      authorize:forbidden,allowed:forbidden,certified:forbidden,check:forbidden};
+    await visit(host,remote);
+    const report=JSON.parse(readFileSync(join(folder,'delivery.json'),'utf8'));
+    assert.equal(report.rows.filter(r=>r.next==='inspect-source').length,4);
+    const passPath=join(privateState,'planner.json');
+    const spent={...JSON.parse(readFileSync(passPath,'utf8')),landingTip:head,emptyPasses:3,finishedAt:1};
+    writeJsonAtomic(passPath,spent);
+    let calls=0;
+    assert.equal(await runTargetLoop(target,privateState,manifest,rules,undefined,async()=>{calls++;return '{"goals":[],"reason":"idle"}'}),0);
+    assert.equal(calls,0);
+    assert.deepEqual(JSON.parse(readFileSync(passPath,'utf8')),spent);
+    const current=()=>observed(report,head,Date.now(),items);
+    const selected=eligible(current(),[],spent.finishedAt,Date.now())!;
+    assert.equal(current()!.affected,2);
+    let charged=false, saved=false;
+    assert.equal(await investigate(selected,{current,parse:parseJson,
+      charge(){charged=true;},
+      async infer(prompt){
+        assert(charged);
+        calls++;
+        const {evidence}=JSON.parse(prompt);
+        assert.equal(evidence.goalId,items[1].goalId);
+        assert.deepEqual(evidence.followers,[items[2].goalId]);
+        return JSON.stringify({kind:'proposal',key:evidence.key,why:evidence.check,next:'Inspect the scope receipt',wake:'Reviewed correction'});
+      },
+      save(result){assert.equal(result.why,'scope');saved=true;},
+    }),'proposal');
+    assert(saved);
+    assert.equal(calls,1);
+    assert.deepEqual(JSON.parse(readFileSync(passPath,'utf8')),spent);
+    assert.equal(advertised(remote,'maxxing/landings'),initial);
+    assert.equal(advertised(remote,'main'),initial);
     let pushes=0, checks=0, saves=0;
     for(const {commit:candidate,goalId,attemptId,contractHash,files} of packet.commits) {
       const item={candidate,goalId,attemptId,contractHash,destination:'main',landedAt:1};

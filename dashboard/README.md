@@ -214,3 +214,5 @@ The server shortens your home directory to `~`, bounds and redacts displayed str
 - [`app.ts`](app.ts) renders the snapshot in the browser using the same types.
 - [`index.html`](index.html) holds the page shell and styles.
 - [`status.test.ts`](status.test.ts) holds the tests. Run it with `node --test dashboard/status.test.ts`.
+
+For supervised delivery, **First obstacle** counts affected changes across destinations. It shows the oldest direct blocker, age, last action, check, owner and next event. A proposal belongs to the delivery operator. Only a policy or approval decision requires owner attention. The private explanation stays in the worker turn. A stale report cannot present a current decision.
